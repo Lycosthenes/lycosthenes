@@ -1,0 +1,609 @@
+package api
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"biliup-clip/backend/internal/config"
+	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/pkg/bilibili"
+	"biliup-clip/backend/internal/pkg/steam"
+	"biliup-clip/backend/internal/service"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+type Server struct {
+	cfg           *config.Config
+	db            *gorm.DB
+	bili          *bilibili.Client
+	steam         *steam.Client
+	mediaCache    *service.MediaCacheService
+	consensus     *service.ConsensusService
+	syncSvc       *service.StreamSyncService
+	aiSvc         *service.AIAutoTagService
+	alertSvc      *service.AlertService
+	limiter       *ipRateLimiter
+	respCache     *responseCache
+	randomPool    *randomClipPoolCache
+	sessionsCache *sessionsSnapshotCache
+	adminToken    string
+	ipHashSalt    string
+	startedAt     time.Time
+}
+
+func loadOrGenerateSetting(db *gorm.DB, key, envVal, prefix string) (string, bool) {
+	if v := strings.TrimSpace(envVal); v != "" {
+		return v, false
+	}
+	var s model.AppSetting
+	if err := db.Where("key = ?", key).First(&s).Error; err == nil && strings.TrimSpace(s.Value) != "" {
+		return strings.TrimSpace(s.Value), false
+	}
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	gen := prefix + hex.EncodeToString(buf)
+	_ = db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+	}).Create(&model.AppSetting{Key: key, Value: gen}).Error
+	return gen, true
+}
+
+func NewServer(
+	cfg *config.Config,
+	db *gorm.DB,
+	bili *bilibili.Client,
+	steamClient *steam.Client,
+	mediaCache *service.MediaCacheService,
+	consensus *service.ConsensusService,
+	syncSvc *service.StreamSyncService,
+	aiSvc *service.AIAutoTagService,
+) *Server {
+	adminToken, adminCreated := loadOrGenerateSetting(db, SettingKeyAdminToken, cfg.AdminToken, "bclip-admin-")
+	ipSalt, _ := loadOrGenerateSetting(db, SettingKeyIPHashSalt, cfg.IPHashSalt, "salt-")
+	if adminCreated {
+		log.Printf("🔑 [Admin] 已自动生成并持久化本地管理员密钥（可在 .env 中通过 ADMIN_TOKEN 覆盖）: %s", adminToken)
+	}
+	srv := &Server{
+		cfg:           cfg,
+		db:            db,
+		bili:          bili,
+		steam:         steamClient,
+		mediaCache:    mediaCache,
+		consensus:     consensus,
+		syncSvc:       syncSvc,
+		aiSvc:         aiSvc,
+		alertSvc:      service.NewAlertService(db),
+		limiter:       newIPRateLimiter(60, time.Minute),
+		respCache:     newResponseCache(),
+		randomPool:    newRandomClipPoolCache(),
+		sessionsCache: newSessionsSnapshotCache(),
+		adminToken:    adminToken,
+		ipHashSalt:    ipSalt,
+		startedAt:     time.Now(),
+	}
+	srv.respCache.OnInvalidate(srv.randomPool.Invalidate)
+	srv.respCache.OnInvalidate(srv.sessionsCache.Invalidate)
+	if aiSvc != nil {
+		aiSvc.SetLoadShotFunc(srv.loadOrFetchPartVideoshot)
+		aiSvc.SetAlertService(srv.alertSvc)
+	}
+	if syncSvc != nil {
+		syncSvc.SetAlertService(srv.alertSvc)
+		syncSvc.SetAIAutoTagService(aiSvc)
+	}
+	if n := srv.backfillManualCoveredDrafts(); n > 0 {
+		log.Printf("🧹 [Unconfirmed] 启动同步消解 %d 条已被人工切片覆盖的历史未知游戏草稿", n)
+	}
+	return srv
+}
+
+const ctxKeyAdminEnabled = "biliup_admin_enabled"
+
+func (s *Server) Router() *gin.Engine {
+	return s.RouterWithMode(true)
+}
+
+// accessLogMiddleware 输出精简、无 ANSI 乱码的面向运维访问日志：
+// 静默跳过健康检查、静态资源及 2xx 高频后台轮询，仅记录报错（>=400）、慢请求（>=1s）和写操作。
+func accessLogMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		path := c.Request.URL.Path
+		method := c.Request.Method
+		c.Next()
+
+		status := c.Writer.Status()
+		latency := time.Since(start)
+
+		isErr := status >= 400
+		isSlow := latency >= time.Second
+		isWrite := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
+
+		if !isErr && !isSlow {
+			if path == "/api/v1/health" ||
+				strings.HasPrefix(path, "/assets/") ||
+				strings.HasPrefix(path, "/covers/") ||
+				path == "/logo.png" || path == "/favicon.png" || path == "/favicon.ico" || path == "/apple-touch-icon.png" {
+				return
+			}
+			// 高频只读轮询（任务中心 4s 轮询、健康心跳、首页静态只读请求）正常返回时不刷屏
+			if !isWrite {
+				return
+			}
+		}
+
+		// 公网未开后台端口时对 /admin 返回 404 是预期隔离，仅在非 404 或异常时重点突出
+		tag := "HTTP"
+		if status >= 500 {
+			tag = "HTTP ERR"
+		} else if status >= 400 {
+			tag = "HTTP WARN"
+		} else if isSlow {
+			tag = "HTTP SLOW"
+		}
+		log.Printf("[%s %d] %s %s (%s) ip=%s", tag, status, method, path, latency.Round(time.Millisecond), c.ClientIP())
+	}
+}
+
+func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
+	r := gin.New()
+	r.Use(gin.Recovery())
+	r.Use(accessLogMiddleware())
+	r.Use(func(c *gin.Context) {
+		c.Set(ctxKeyAdminEnabled, adminEnabled)
+		c.Next()
+	})
+	r.Use(corsMiddleware())
+	r.Use(gzipMiddleware())
+	r.Use(s.cacheInvalidationMiddleware())
+
+	// 同源游戏封面静态路由（优先读持久化 data/covers/，回退读 frontend/dist/covers/；同时支持 HEAD 避免落入 SPA index.html）
+	r.GET("/covers/:filename", s.handleGetCover)
+	r.HEAD("/covers/:filename", s.handleGetCover)
+
+	// 站点品牌图标静态路由（优先读持久化 data/branding/，回退读 frontend/dist/ 内通用默认图标）
+	for _, brandFile := range []string{"logo.png", "favicon.png", "favicon.ico", "apple-touch-icon.png"} {
+		bf := brandFile
+		r.GET("/"+bf, func(c *gin.Context) { s.handleServeBrandAsset(c, bf) })
+		r.HEAD("/"+bf, func(c *gin.Context) { s.handleServeBrandAsset(c, bf) })
+	}
+
+	// 动态域名注入的伴侣油猴脚本路由（自托管任意域名零手动改代码即用）
+	r.GET("/userscript/biliup-clip-helper.user.js", s.handleServeUserscript)
+
+	v1 := r.Group("/api/v1")
+	{
+		v1.GET("/health", func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		})
+		v1.GET("/site/info", s.handleSiteInfo)
+		v1.GET("/proxy/image", s.handleProxyImage)
+
+		// B站账号登录 / Cookie 管理（仅在启用后台的本机管理端口注册，公网端口彻底返回 404）
+		v1.GET("/bili/auth/status", s.handleBiliAuthStatus)
+		if adminEnabled {
+			v1.GET("/bili/auth/qrcode", s.adminOnlyMiddleware(), s.handleBiliAuthQRCode)
+			v1.GET("/bili/auth/qrcode/poll", s.adminOnlyMiddleware(), s.handleBiliAuthQRPoll)
+			v1.POST("/bili/auth/cookie", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleBiliAuthSetCookie)
+			v1.POST("/bili/auth/logout", s.adminOnlyMiddleware(), s.handleBiliAuthLogout)
+		}
+
+		// 直播场次（支持官方+第三方多源共存、以及无官方仅第三方留档的场次）
+		v1.GET("/sessions", s.handleListSessions)
+		v1.POST("/sessions/lookup", s.handleLookupSessionsByBVIDs)
+		v1.GET("/sessions/tagged-index", s.handleTaggedSessionsIndex)
+		v1.GET("/sessions/:id", s.handleGetSession)
+
+		// 跨环境身份识别与加密漫游接口（换电脑/清浏览器恢复同一贡献者身份）
+		v1.GET("/identity/me", s.handleIdentityMe)
+		v1.POST("/identity/bind", s.writeLimitMiddleware(), s.handleIdentityBind)
+		v1.POST("/identity/recover", s.writeLimitMiddleware(), s.handleIdentityRecover)
+
+		// 管理员专属后台数据查看与修改接口（仅本机管理端口挂载，公网端口物理不存在 -> 404）
+		if adminEnabled {
+			admin := v1.Group("/admin", func(c *gin.Context) {
+				setPrivateNoStore(c)
+				c.Next()
+			}, s.adminOnlyMiddleware())
+			{
+				admin.GET("/overview", s.handleAdminOverview)
+				admin.GET("/analytics", s.handleAdminAnalytics)
+				admin.GET("/health-check", s.handleAdminHealthCheck)
+				admin.GET("/site-settings", s.handleAdminGetSiteSettings)
+				admin.PATCH("/site-settings", s.handleAdminUpdateSiteSettings)
+				admin.GET("/system/status", s.handleAdminSystemStatus)
+				admin.GET("/backup/sqlite", s.handleAdminBackupSQLite)
+				admin.POST("/system/cleanup-thumbs", s.handleAdminCleanupOrphanThumbs)
+				admin.GET("/conflicts", s.handleAdminListConflicts)
+				admin.POST("/conflicts/resolve", s.handleAdminResolveConflict)
+				admin.GET("/segments", s.handleAdminListSegments)
+				admin.POST("/segments/batch", s.handleAdminBatchSegments)
+				admin.GET("/segments/trash", s.handleAdminListTrashSegments)
+				admin.DELETE("/segments/trash/purge", s.handleAdminPurgeTrash)
+				admin.PATCH("/segments/:uuid", s.handleAdminPatchSegment)
+				admin.DELETE("/segments/:uuid", s.handleDeleteSegment)
+				admin.POST("/segments/:uuid/restore", s.handleAdminRestoreSegment)
+				admin.POST("/segments/:uuid/lock", s.handleLockSegment)
+				admin.GET("/claims", s.handleAdminListClaims)
+				admin.POST("/claims/:id/revert", s.handleAdminRevertClaim)
+				admin.GET("/ai-jobs", s.handleAdminListAIJobs)
+				admin.POST("/ai-jobs/:sessionId/drafts/:draftId/dismiss", s.handleAdminDismissUnconfirmedDraft)
+				admin.DELETE("/ai-jobs/:sessionId", s.handleAdminDeleteSessionAIJobs)
+				admin.GET("/vision/tasks", s.handleAdminVisionTasks)
+				admin.GET("/vision/labels", s.handleAdminVisionLabels)
+				admin.GET("/datasets/labels", s.handleAdminVisionLabels)
+				admin.GET("/ai/config", s.handleAdminGetAIConfig)
+				admin.PATCH("/ai/config", s.handleAdminPatchAIConfig)
+				admin.POST("/ai/test", s.handleAdminTestAI)
+				admin.GET("/ai/usage", s.handleAdminGetAIUsage)
+				admin.POST("/ai/reset-breaker", s.handleAdminResetAIBreaker)
+				admin.GET("/alerts", s.handleAdminListAlerts)
+				admin.POST("/alerts/:id/ack", s.handleAdminAckAlert)
+				admin.POST("/alerts/ack-all", s.handleAdminAckAllAlerts)
+				admin.GET("/alerts/channels", s.handleAdminGetAlertChannels)
+				admin.PATCH("/alerts/channels", s.handleAdminPatchAlertChannels)
+				admin.POST("/alerts/test", s.handleAdminTestAlertChannels)
+				admin.GET("/sources/config", s.handleAdminGetSourcesConfig)
+				admin.PATCH("/sources/config", s.handleAdminPatchSourcesConfig)
+				admin.GET("/tasks/overview", s.handleAdminTasksOverview)
+				admin.GET("/tasks/ai", s.handleAdminListTaskAIJobs)
+				admin.GET("/tasks/ai/:id/drafts", s.handleAdminGetAIJobDrafts)
+				admin.POST("/tasks/ai/enqueue", s.handleAdminEnqueueAITasks)
+				admin.POST("/tasks/ai/pause", s.handleAdminSetAIQueuePause)
+				admin.POST("/tasks/ai/clear-queued", s.handleAdminClearQueuedAITasks)
+				admin.POST("/tasks/ai/retry-failed", s.handleAdminRetryFailedAITasks)
+				admin.POST("/tasks/ai/:id/cancel", s.handleAdminCancelAITask)
+				admin.POST("/tasks/ai/:id/retry", s.handleAdminRetryAITask)
+				admin.GET("/tasks/sync-runs", s.handleAdminListSyncTaskRuns)
+				admin.GET("/votes", s.handleAdminListVotes)
+				admin.GET("/contributors", s.handleAdminListContributors)
+				admin.PATCH("/contributors/:userId", s.handleAdminPatchContributor)
+				admin.POST("/contributors/:userId/nuke", s.handleAdminNukeContributor)
+				admin.GET("/ip-clusters", s.handleAdminIPClusters)
+				admin.POST("/ip-clusters/:ipHash/shadowban", s.handleAdminShadowbanIPCluster)
+				admin.POST("/sessions/merge", s.handleAdminMergeSessions)
+				admin.POST("/sessions/auto-merge", s.handleAdminAutoMergeSplitSessions)
+				admin.POST("/sessions/split", s.handleAdminSplitVideoToNewSession)
+				admin.POST("/sessions/cleanup-empty", s.handleAdminCleanupEmptySessions)
+				admin.PATCH("/sessions/:id", s.handleAdminPatchSession)
+				admin.POST("/sessions/:id/refresh", s.handleAdminRefreshSession)
+				admin.POST("/sessions/:id/recompute-offsets", s.handleAdminRecomputeSessionOffsets)
+				admin.POST("/sessions/:id/bind-video", s.handleAdminBindVideoToSession)
+				admin.PATCH("/videos/:bvid", s.handleAdminPatchVideo)
+				admin.POST("/videos/:bvid/refresh", s.handleAdminRefreshVideo)
+				admin.DELETE("/videos/:bvid", s.handleAdminDeleteVideo)
+				admin.GET("/sync/policy", s.handleAdminGetSyncPolicy)
+				admin.PATCH("/sync/policy", s.handleAdminPatchSyncPolicy)
+				admin.POST("/sync/trigger", s.handleAdminTriggerSync)
+				admin.GET("/games", s.handleAdminListGames)
+				admin.POST("/games", s.handleAdminCreateGame)
+				admin.GET("/games/duplicates", s.handleAdminDetectDuplicateGames)
+				admin.POST("/games/merge/preview", s.handleAdminMergeGamesPreview)
+				admin.POST("/games/merge", s.handleAdminMergeGames)
+				admin.POST("/games/batch", s.handleAdminBatchGames)
+				admin.POST("/games/enrich/preview", s.handleAdminEnrichGamesPreview)
+				admin.POST("/games/enrich/apply", s.handleAdminEnrichGamesApply)
+				admin.PATCH("/games/:id", s.handleAdminPatchGame)
+				admin.DELETE("/games/:id", s.handleAdminDeleteGame)
+				admin.POST("/games/:id/cover", s.handleAdminUploadGameCover)
+				admin.GET("/feedback", s.handleAdminListFeedback)
+				admin.PATCH("/feedback/:id", s.handleAdminPatchFeedback)
+				admin.GET("/guestbook", s.handleAdminListGuestbook)
+				admin.PATCH("/guestbook/settings", s.handleAdminUpdateGuestbookSettings)
+				admin.PATCH("/guestbook/:id", s.handleAdminPatchGuestbookMessage)
+				admin.DELETE("/guestbook/:id", s.handleAdminDeleteGuestbookMessage)
+				admin.GET("/audit-logs", s.handleAdminAuditLogs)
+				admin.GET("/export", s.handleAdminExportSnapshot)
+			}
+		}
+
+		// AI 视觉自动分析打标 & 外部离线解析导入（草稿预览只读开放；触发/导入/审核仅本机管理端口挂载）
+		v1.GET("/ai/status", s.handleAIStatus)
+		v1.GET("/sessions/:id/ai-drafts", s.handleGetSessionAIDrafts)
+		if adminEnabled {
+			v1.POST("/sessions/:id/ai-analyze", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleStartSessionAIAnalysis)
+			v1.POST("/sessions/:id/ai-prepare", s.adminOnlyMiddleware(), s.handlePrepareSessionAISheets)
+			v1.POST("/sessions/:id/ai-drafts/import", s.adminOnlyMiddleware(), s.handleImportSessionAIDrafts)
+			v1.POST("/sessions/:id/ai-drafts/adopt", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleAdoptSessionAIDrafts)
+			v1.POST("/sessions/:id/ai-drafts/:draftId/dismiss", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleDismissSessionAIDraft)
+			v1.PATCH("/sessions/:id/ai-drafts/:draftId", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleUpdateSessionAIDraft)
+		}
+
+		// 视频、全分P贯通雪碧图与多源时间轴对齐接口（主动导入/同步/改偏移等运维操作仅本机管理端口注册，公网返回 404）
+		v1.GET("/videos", s.handleListVideos)
+		v1.GET("/videos/:bvid", s.handleGetVideo)
+		v1.GET("/videos/:bvid/timeline-shots", s.handleGetVideoTimelineShots)
+		v1.POST("/videos/:bvid/videoshot-cache", s.writeLimitMiddleware(), s.handleCacheVideoShots)
+		v1.GET("/videos/:bvid/parts/:cid/videoshot", s.handleGetVideoshot)
+		v1.GET("/sync/status", s.handleSyncStatus)
+		if adminEnabled {
+			v1.POST("/videos/import", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleImportVideo)
+			v1.POST("/videos/:bvid/align", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleAlignVideo)
+			v1.POST("/videos/:bvid/auto-align", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleAutoVisualAlign)
+			v1.POST("/videos/sync-up", s.adminOnlyMiddleware(), s.writeLimitMiddleware(), s.handleSyncUPVideos)
+		}
+
+		// 游戏字典与 Steam 海报墙接口
+		v1.GET("/games", s.handleListGamesGallery)
+		v1.GET("/games/search", s.handleSearchGames)
+		v1.GET("/games/random-clip", s.handleRandomGameClip)
+		v1.GET("/games/random-deck", s.handleRandomGameDeck)
+		v1.GET("/games/:id", s.handleGetGameDetail)
+		v1.POST("/games/steam", s.writeLimitMiddleware(), s.handleEnsureSteamGame)
+		v1.POST("/games/custom", s.writeLimitMiddleware(), s.handleCreateCustomGame)
+
+		// 众包帮认未知游戏（待确认片段列表、4帧预览图、热心观众认领提交）
+		v1.GET("/unconfirmed-drafts", s.handleListUnconfirmedDrafts)
+		v1.GET("/unconfirmed-thumbs/:filename", s.handleGetUnconfirmedThumb)
+		v1.POST("/unconfirmed-drafts/:sessionId/:draftId/identify", s.writeLimitMiddleware(), s.handleIdentifyUnconfirmedDraft)
+
+		// SponsorBlock 式众包片段与投票接口（公网严格禁绝 DELETE/LOCK 指令，仅本机管理端口允许删除与锁定）
+		v1.GET("/segments", s.handleGetSegments)
+		v1.POST("/segments", s.writeLimitMiddleware(), s.handleCreateSegment)
+		v1.POST("/segments/:uuid/vote", s.writeLimitMiddleware(), s.handleVoteSegment)
+
+		// 用户纠错反馈提交通道（游戏详情页公开展示脱敏纠错与同感 +1，忽略/回复/处理仅限本机后台）
+		v1.POST("/feedback", s.writeLimitMiddleware(), s.handleCreateFeedback)
+		v1.POST("/feedback/:id/agree", s.writeLimitMiddleware(), s.handleAgreeFeedback)
+
+		// 临时公开使用反馈留言区（公网仅允许查看与发表，删除/置顶/隐藏/回复/关闭开关仅限本机管理端口）
+		v1.GET("/guestbook", s.handleListGuestbook)
+		v1.POST("/guestbook", s.writeLimitMiddleware(), s.handleCreateGuestbookMessage)
+
+		// 贡献榜 & 年度直播报告（公开只读）
+		v1.GET("/contributors", s.handleListContributors)
+		v1.GET("/contributors/leaderboard", s.handleGetContributorLeaderboard)
+		v1.GET("/annual-report", s.handleGetAnnualReport)
+	}
+
+	// 可选：单端口模式直接托管打包后的 Vue 前端 dist/（便于一键内网穿透或单二进制部署）
+	if distDir := strings.TrimSpace(s.cfg.StaticDistDir); distDir != "" {
+		if st, err := os.Stat(distDir); err == nil && st.IsDir() {
+			r.NoRoute(func(c *gin.Context) {
+				reqPath := c.Request.URL.Path
+				if strings.HasPrefix(reqPath, "/api/") {
+					c.JSON(http.StatusNotFound, gin.H{"error": "API route not found"})
+					return
+				}
+				if strings.HasPrefix(reqPath, "/covers/") {
+					c.Status(http.StatusNotFound)
+					return
+				}
+				if !adminEnabled && (reqPath == "/admin" || strings.HasPrefix(reqPath, "/admin/")) {
+					c.String(http.StatusNotFound, "404 page not found")
+					return
+				}
+				clean := filepath.Clean(strings.TrimPrefix(reqPath, "/"))
+				candidate := filepath.Join(distDir, clean)
+				if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+					if strings.HasPrefix(clean, "assets/") || strings.HasPrefix(clean, "assets\\") {
+						c.Header("Cache-Control", "public, max-age=31536000, immutable")
+					} else if strings.HasPrefix(clean, "covers/") || strings.HasPrefix(clean, "covers\\") ||
+						clean == "logo.png" || clean == "favicon.png" || clean == "favicon.ico" || clean == "apple-touch-icon.png" {
+						c.Header("Cache-Control", "public, max-age=86400")
+					} else if clean == "index.html" {
+						setPublicEdgeCache(c, 60)
+					}
+					c.File(candidate)
+					return
+				}
+				setPublicEdgeCache(c, 60)
+				c.File(filepath.Join(distDir, "index.html"))
+			})
+		}
+	}
+
+	return r
+}
+
+func (s *Server) handleSiteInfo(c *gin.Context) {
+	adminEnabled := c.GetBool(ctxKeyAdminEnabled)
+	// 禁止 CDN 边缘缓存站内实时统计（特别是 unconfirmed_count / segments），依靠进程内 respCache（写操作即刻失效）避免公网回弹旧数字
+	c.Header("Cache-Control", "no-cache")
+	c.Header("CDN-Cache-Control", "no-store")
+	cacheKey := "site_info:pub"
+	if adminEnabled {
+		cacheKey = "site_info:adm"
+	}
+	if s.respCache != nil {
+		if cached, ok := s.respCache.Get(cacheKey); ok {
+			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
+			return
+		}
+	}
+
+	var sessionCount, videoCount, gameCount, humanSegCount int64
+	s.db.Model(&model.StreamSession{}).Count(&sessionCount)
+	s.db.Model(&model.Video{}).Count(&videoCount)
+	s.db.Model(&model.Game{}).Where("type != ?", model.GameTypeCategory).Count(&gameCount)
+	s.db.Model(&model.Segment{}).Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).Count(&humanSegCount)
+
+	// 计入已在主页陈列馆公开展示的 AI 已确认切片（跳过已有正式人工片段的场次，避免重复统计）
+	var allGames []model.Game
+	s.db.Find(&allGames)
+	nonCategoryIDs := make(map[uint]bool, len(allGames))
+	for _, g := range allGames {
+		if g.Type != model.GameTypeCategory {
+			nonCategoryIDs[g.ID] = true
+		}
+	}
+	var humanSids []uint
+	s.db.Model(&model.Segment{}).Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).Distinct("session_id").Pluck("session_id", &humanSids)
+	humanSidSet := make(map[uint]bool, len(humanSids))
+	for _, sid := range humanSids {
+		humanSidSet[sid] = true
+	}
+	pendingAIDrafts, _ := s.loadGalleryAIDrafts(allGames)
+	var aiVisibleCount int64
+	for _, entry := range pendingAIDrafts {
+		if humanSidSet[entry.SessionID] {
+			continue
+		}
+		if nonCategoryIDs[entry.GameID] {
+			aiVisibleCount++
+		}
+	}
+
+	// 统一调用 collectActiveUnconfirmedDrafts 统计剩余「未知游戏（待确认）」数量，保证与帮认列表 100% 一致
+	activeUnconfirmed, _, _ := s.collectActiveUnconfirmedDrafts()
+	unconfirmedCount := int64(len(activeUnconfirmed))
+
+	totalVisibleSegments := humanSegCount + aiVisibleCount
+	rtCfg := s.loadSiteRuntimeSettings()
+	payload, err := json.Marshal(gin.H{
+		"target_up_mid":       s.cfg.TargetUPMID,
+		"target_up_name":      s.cfg.TargetUPName,
+		"site_title":          rtCfg.SiteTitle,
+		"gallery_title":       rtCfg.GalleryTitle,
+		"official_series_id":  s.cfg.OfficialSeriesID,
+		"backup_up_mid":       s.cfg.BackupUPMID,
+		"backup_up_name":      s.cfg.BackupUPName,
+		"backup_title_filter": s.cfg.BackupTitleFilter,
+		"backup_sources":      s.cfg.BackupSources,
+		"pure_data_mode":      s.cfg.PureDataMode,
+		"admin_enabled":       adminEnabled,
+		"guestbook_mode":      rtCfg.GuestbookMode,
+		"readonly_mode":       rtCfg.ReadonlyMode,
+		"min_trust_write":     rtCfg.MinTrustWrite,
+		"announcement":        rtCfg.Announcement,
+		"announcement_level":  rtCfg.AnnouncementLevel,
+		"stats": gin.H{
+			"sessions":          sessionCount,
+			"videos":            videoCount,
+			"games":             gameCount,
+			"segments":          totalVisibleSegments,
+			"unconfirmed_count": unconfirmedCount,
+		},
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if s.respCache != nil {
+		s.respCache.Set(cacheKey, payload, 30*time.Second)
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+}
+
+func (s *Server) handleServeBrandAsset(c *gin.Context, filename string) {
+	candidates := []string{
+		filepath.Join(s.cfg.EffectiveDataDir(), "branding", filename),
+	}
+	if distDir := strings.TrimSpace(s.cfg.StaticDistDir); distDir != "" {
+		candidates = append(candidates, filepath.Join(distDir, filename))
+	}
+	candidates = append(candidates,
+		filepath.Join("..", "frontend", "public", filename),
+		filepath.Join("frontend", "public", filename),
+	)
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			c.Header("Cache-Control", "public, max-age=86400")
+			c.File(p)
+			return
+		}
+	}
+	c.Status(http.StatusNotFound)
+}
+
+func (s *Server) extractPublicUserID(c *gin.Context) string {
+	priv := strings.TrimSpace(c.GetHeader("X-Private-User-ID"))
+	if len(priv) < 8 {
+		return ""
+	}
+	return service.HashPrivateUserID(priv)
+}
+
+func (s *Server) isAdmin(c *gin.Context) bool {
+	if !c.GetBool(ctxKeyAdminEnabled) {
+		return false
+	}
+	if s.adminToken == "" {
+		return false
+	}
+	token := strings.TrimSpace(c.GetHeader("X-Admin-Token"))
+	if token == "" || len(token) != len(s.adminToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.adminToken)) == 1
+}
+
+func corsMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		// 允许网站前端及 B站油猴脚本 (https://www.bilibili.com) 跨域请求
+		origin := c.GetHeader("Origin")
+		if origin == "" {
+			origin = "*"
+		}
+		c.Header("Access-Control-Allow-Origin", origin)
+		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Private-User-ID, X-Admin-Token")
+		c.Header("Access-Control-Max-Age", "86400")
+		if c.Request.Method == http.MethodOptions {
+			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
+		c.Next()
+	}
+}
+
+// 轻量级 IP 写操作限流器，防止恶意刷片段或刷票
+type ipBucket struct {
+	count   int
+	resetAt time.Time
+}
+
+type ipRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*ipBucket
+	limit   int
+	window  time.Duration
+}
+
+func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
+	return &ipRateLimiter{
+		buckets: make(map[string]*ipBucket),
+		limit:   limit,
+		window:  window,
+	}
+}
+
+func (l *ipRateLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := time.Now()
+	b, ok := l.buckets[ip]
+	if !ok || now.After(b.resetAt) {
+		l.buckets[ip] = &ipBucket{count: 1, resetAt: now.Add(l.window)}
+		return true
+	}
+	if b.count >= l.limit {
+		return false
+	}
+	b.count++
+	return true
+}
+
+func (s *Server) writeLimitMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !s.limiter.allow(c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "操作过于频繁，请稍后再试"})
+			return
+		}
+		c.Next()
+	}
+}

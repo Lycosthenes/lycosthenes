@@ -1,0 +1,30 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Env & Secrets
+.env
+.env.*
+!.env.example
+
+# Backend runtime & binaries
+backend/bin/
+backend/data/
+backend/server
+backend/daily-sync
+backend/history-sync
+*.db
+*.db-shm
+*.db-wal
+logs/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+frontend/public/covers/
+!frontend/src/lib/
+!frontend/src/lib/**

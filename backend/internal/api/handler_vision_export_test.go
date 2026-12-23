@@ -1,0 +1,115 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"biliup-clip/backend/internal/model"
+)
+
+func TestAdminVisionExportEndpoints(t *testing.T) {
+	srv, db := setupDataAuditTestServer(t)
+	srv.adminToken = "test-admin-token"
+
+	g1 := model.Game{Name: "杂谈 / 读评论", Type: "category"}
+	g2 := model.Game{Name: "黑神话：悟空", NameEN: "Black Myth: Wukong", Type: "game", ReleaseDate: "2024-08-20"}
+	if err := db.Create(&g1).Error; err != nil {
+		t.Fatalf("create g1: %v", err)
+	}
+	if err := db.Create(&g2).Error; err != nil {
+		t.Fatalf("create g2: %v", err)
+	}
+
+	s1 := model.StreamSession{StreamDate: "2026-05-01", Title: "Tagged Session"}
+	s2 := model.StreamSession{StreamDate: "2026-05-02", Title: "Pending Session"}
+	db.Create(&s1)
+	db.Create(&s2)
+
+	v1 := model.Video{SessionID: s1.ID, BVID: "BV1TAGGED001", SourceType: model.SourceOfficial, Variant: model.VariantOfficial, Title: "Tagged Video", Duration: 7200}
+	v2 := model.Video{SessionID: s2.ID, BVID: "BV1PENDING02", SourceType: model.SourceOfficial, Variant: model.VariantOfficial, Title: "Pending Video", Duration: 3600}
+	db.Create(&v1)
+	db.Create(&v2)
+
+	db.Create(&model.VideoPart{
+		VideoID:       v2.ID,
+		BVID:          v2.BVID,
+		CID:           10002,
+		Page:          1,
+		Duration:      3600,
+		PartTitle:     "P1",
+		VideoshotJSON: `{"img_x_len":10,"img_y_len":10,"img_x_size":160,"img_y_size":90,"image":["https://example.com/s0.jpg"],"index":[0,10,20]}`,
+	})
+
+	db.Create(&model.Segment{
+		SessionID: s1.ID,
+		GameID:    g2.ID,
+		StartTime: 100,
+		EndTime:   1800,
+		Score:     1,
+	})
+
+	router := srv.RouterWithMode(true)
+
+	// 1. Unauthorized request must fail
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/admin/vision/tasks", nil)
+	wUnauth := httptest.NewRecorder()
+	router.ServeHTTP(wUnauth, reqUnauth)
+	if wUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without admin token, got %d", wUnauth.Code)
+	}
+
+	// 2. GET /api/v1/admin/vision/tasks?mode=pending should only return s2
+	reqTasks := httptest.NewRequest(http.MethodGet, "/api/v1/admin/vision/tasks?mode=pending&limit=10", nil)
+	reqTasks.Header.Set("X-Admin-Token", srv.adminToken)
+	wTasks := httptest.NewRecorder()
+	router.ServeHTTP(wTasks, reqTasks)
+	if wTasks.Code != http.StatusOK {
+		t.Fatalf("expected 200 for tasks, got %d: %s", wTasks.Code, wTasks.Body.String())
+	}
+	var tasksResp struct {
+		Total int `json:"total"`
+		Tasks []struct {
+			SessionID uint   `json:"session_id"`
+			BVID      string `json:"bvid"`
+			Parts     []struct {
+				CID       int64 `json:"cid"`
+				Videoshot *struct {
+					Images []string `json:"image"`
+				} `json:"videoshot"`
+			} `json:"parts"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(wTasks.Body.Bytes(), &tasksResp); err != nil {
+		t.Fatalf("decode tasks: %v", err)
+	}
+	if tasksResp.Total != 1 || len(tasksResp.Tasks) != 1 || tasksResp.Tasks[0].SessionID != s2.ID {
+		t.Fatalf("expected only pending session s2 (id=%d), got %+v", s2.ID, tasksResp)
+	}
+	if len(tasksResp.Tasks[0].Parts) != 1 || tasksResp.Tasks[0].Parts[0].Videoshot == nil || len(tasksResp.Tasks[0].Parts[0].Videoshot.Images) != 1 {
+		t.Fatalf("expected parsed videoshot metadata in part, got %+v", tasksResp.Tasks[0].Parts)
+	}
+
+	// 3. GET /api/v1/admin/vision/labels should return games catalog and s1 interval
+	reqLabels := httptest.NewRequest(http.MethodGet, "/api/v1/admin/vision/labels", nil)
+	reqLabels.Header.Set("X-Admin-Token", srv.adminToken)
+	wLabels := httptest.NewRecorder()
+	router.ServeHTTP(wLabels, reqLabels)
+	if wLabels.Code != http.StatusOK {
+		t.Fatalf("expected 200 for labels, got %d: %s", wLabels.Code, wLabels.Body.String())
+	}
+	var labelsResp struct {
+		Games     map[string]visionGameExport       `json:"games"`
+		Intervals map[string][]visionIntervalExport `json:"intervals"`
+	}
+	if err := json.Unmarshal(wLabels.Body.Bytes(), &labelsResp); err != nil {
+		t.Fatalf("decode labels: %v", err)
+	}
+	if len(labelsResp.Games) < 2 {
+		t.Fatalf("expected >=2 games, got %d", len(labelsResp.Games))
+	}
+	if len(labelsResp.Intervals) != 1 {
+		t.Fatalf("expected 1 labeled session interval, got %+v", labelsResp.Intervals)
+	}
+}

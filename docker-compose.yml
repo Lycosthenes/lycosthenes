@@ -1,0 +1,62 @@
+services:
+  app:
+    image: ghcr.io/lycosthenes/lycosthenes:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lycosthenes
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # 如未配置 DATABASE_URL，默认使用持久化卷中的 SQLite WAL (/data/biliup_clip.db)
+      DATABASE_URL: ${DATABASE_URL:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      IP_HASH_SALT: ${IP_HASH_SALT:-}
+      # 首次启动数据源引导（留空默认零预置，启动后在 127.0.0.1:31630/admin 管理后台配置并热生效）
+      TARGET_UP_MID: ${TARGET_UP_MID:-}
+      TARGET_UP_NAME: ${TARGET_UP_NAME:-}
+      OFFICIAL_SERIES_ID: ${OFFICIAL_SERIES_ID:-}
+      BACKUP_SOURCES_JSON: ${BACKUP_SOURCES_JSON:-}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+    ports:
+      # 公网观众访问端口（物理隔离，不含 /admin 与 DELETE 接口）
+      - "${PUBLIC_PORT:-31629}:213"
+      # 站长管理后台端口（默认仅绑定宿主机 127.0.0.1，严禁直接暴露到公网）
+      - "127.0.0.1:${ADMIN_HOST_PORT:-31630}:214"
+    volumes:
+      - lycosthenes_data:/data
+    extra_hosts:
+      # 允许容器内访问宿主机本地服务（如 Ollama 或 External 外部识别服务）
+      - "host.docker.internal:host-gateway"
+
+  # 可选：高并发或偏好 PostgreSQL 时启用：docker compose --profile postgres up -d
+  postgres:
+    image: postgres:16-alpine
+    container_name: lycosthenes-postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lycosthenes}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lycosthenes_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-lycosthenes}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lycosthenes} -d ${POSTGRES_DB:-lycosthenes}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  lycosthenes_data:
+  pg_data:
