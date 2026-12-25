@@ -109,3 +109,37 @@ func TestAIQueueRetryLineageAndUnresolvedFailed(t *testing.T) {
 		t.Fatalf("unexpected 3rd attempt job: %+v", third)
 	}
 }
+
+func TestAIQueueSkipsCanceledAndDuplicateJobsBeforePausing(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	db := openTestDBForAI(t)
+	svc := NewAIAutoTagService(&config.Config{}, db, nil, nil, nil)
+	svc.SetLoadShotFunc(func(context.Context, *model.VideoPart) (*bilibili.VideoshotData, error) {
+		t.Error("disabled engine must not load sprites")
+		return nil, nil
+	})
+	queued := []model.AIAnalysisJob{
+		{SessionID: 1, Status: AIJobStatusQueued},
+		{SessionID: 2, Status: AIJobStatusQueued},
+		{SessionID: 3, Status: AIJobStatusQueued},
+	}
+	if err := db.Create(&queued).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CancelJob(queued[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.maxConcurrency = 2
+	svc.runningSess[queued[1].SessionID] = 100
+	svc.dispatchQueue()
+	if state := svc.GetQueueState(); !state.Paused || state.QueuedCount != 1 || state.RunningCount != 1 {
+		t.Fatalf("unexpected queue state: %+v", state)
+	}
+	for i, want := range []string{AIJobStatusCanceled, AIJobStatusCanceled, AIJobStatusQueued} {
+		job, err := svc.GetLatestJob(queued[i].SessionID)
+		if err != nil || job == nil || job.Status != want {
+			t.Fatalf("job %d: got %+v, %v, want %s", i, job, err, want)
+		}
+	}
+}

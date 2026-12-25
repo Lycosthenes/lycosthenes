@@ -36,50 +36,31 @@ import {
   setAdminToken,
   setNickname,
   setPrivateUserID,
-  type BiliAuthStatus,
   type BiliQRCodeSession,
   type IdentityProfile,
-  type SiteInfo,
 } from '../api/client'
-import { getBiliBridge, isBiliBridgeAvailable, syncIdentityToUserscript } from '../lib/biliBridge'
+import { isBiliBridgeAvailable, syncIdentityToUserscript } from '../lib/biliBridge'
+import { useIdentityStore, useSiteStore } from '../stores/appStore'
 import { isMobileDevice } from '../utils/biliLink'
-
-const SITE_INFO_CACHE_KEY = 'biliup_site_info_cache_v1'
-function loadCachedSiteInfo(): SiteInfo | null {
-  try {
-    const raw = localStorage.getItem(SITE_INFO_CACHE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as SiteInfo
-    if (parsed && typeof parsed.target_up_name === 'string') return parsed
-  } catch {
-    // ignore storage errors
-  }
-  return null
-}
-function saveCachedSiteInfo(info: SiteInfo) {
-  try {
-    localStorage.setItem(SITE_INFO_CACHE_KEY, JSON.stringify(info))
-  } catch {
-    // ignore storage quota errors
-  }
-}
+import MyFeedbackWidget from './MyFeedbackWidget.vue'
 
 const router = useRouter()
 const isMobile = isMobileDevice()
-const site = ref<SiteInfo | null>(loadCachedSiteInfo())
-const dismissedAnnouncement = ref('')
-
-function syncDocumentTitle(info: SiteInfo | null) {
-  if (typeof document === 'undefined') return
-  const title = (info?.site_title || info?.target_up_name || '').trim()
-  if (title) {
-    document.title = title
-  }
-}
-syncDocumentTitle(site.value)
-const identity = ref<IdentityProfile | null>(null)
-const bridgeConnected = ref(false)
-const bridgeVersion = ref('')
+const {
+  siteInfo: site,
+  dismissedAnnouncement,
+  ensureSiteInfo,
+  dismissAnnouncement,
+} = useSiteStore()
+const {
+  identity,
+  biliAuth,
+  bridgeConnected,
+  bridgeVersion,
+  loadIdentity,
+  loadBiliAuth,
+  refreshBridgeStatus,
+} = useIdentityStore()
 
 // 身份弹窗状态
 const showIdentityModal = ref(false)
@@ -105,7 +86,6 @@ const adminMsg = ref('')
 const adminErr = ref('')
 
 // B站登录 / Cookie 状态（仅管理员且非纯数据模式下展示）
-const biliAuth = ref<BiliAuthStatus | null>(null)
 const showBiliModal = ref(false)
 const biliTab = ref<'qr' | 'cookie'>('qr')
 const qrSession = ref<BiliQRCodeSession | null>(null)
@@ -118,75 +98,21 @@ const biliError = ref('')
 const biliSuccess = ref('')
 let qrPollTimer: number | undefined
 
-function refreshBridgeStatus() {
-  const b = getBiliBridge()
-  bridgeConnected.value = Boolean(b?.biliGetJson)
-  bridgeVersion.value = b?.version || ''
-}
-
 async function fetchIdentity() {
-  try {
-    identity.value = await api.getIdentityMe()
-    if (identity.value.nickname && !getNickname()) {
-      setNickname(identity.value.nickname)
-    }
-  } catch {
-    // ignore offline startup
-  }
+  await loadIdentity(true)
 }
 
 async function fetchBiliStatus() {
-  try {
-    biliAuth.value = await api.getBiliAuthStatus()
-  } catch {
-    // ignore offline startup
-  }
-}
-
-function handleBridgeEvent() {
-  refreshBridgeStatus()
-}
-
-function handleIdentityChangedEvent() {
-  fetchIdentity().then(() => {
-    if (identity.value?.is_admin && !site.value?.pure_data_mode) {
-      fetchBiliStatus()
-    }
-  })
-}
-
-function handleSiteInfoRefresh() {
-  api
-    .getSiteInfo()
-    .then((res) => {
-      site.value = res
-      saveCachedSiteInfo(res)
-      syncDocumentTitle(res)
-    })
-    .catch(() => {})
+  await loadBiliAuth()
 }
 
 onMounted(async () => {
   getOrCreatePrivateUserID()
   refreshBridgeStatus()
-  window.addEventListener('biliup:bridge-ready', handleBridgeEvent)
-  window.addEventListener('biliup:identity-changed', handleIdentityChangedEvent)
-  window.addEventListener('biliup-unconfirmed-updated', handleSiteInfoRefresh)
-  window.addEventListener('biliup:site-info-updated', handleSiteInfoRefresh)
-  await Promise.all([
-    api
-      .getSiteInfo()
-      .then((res) => {
-        site.value = res
-        saveCachedSiteInfo(res)
-        syncDocumentTitle(res)
-      })
-      .catch(() => {}),
-    fetchIdentity(),
-  ])
+  await Promise.all([ensureSiteInfo(), loadIdentity()])
   // 仅管理员在非纯数据模式下查询后端 B站登录态，避免公网访客触发服务端请求 B站接口
   if (identity.value?.is_admin && !site.value?.pure_data_mode) {
-    fetchBiliStatus()
+    void fetchBiliStatus()
   }
   // 二次延迟检测油猴脚本（部分浏览器扩展在 DOMContentLoaded 后注入）
   window.setTimeout(refreshBridgeStatus, 800)
@@ -194,10 +120,6 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopQRPolling()
-  window.removeEventListener('biliup:bridge-ready', handleBridgeEvent)
-  window.removeEventListener('biliup:identity-changed', handleIdentityChangedEvent)
-  window.removeEventListener('biliup-unconfirmed-updated', handleSiteInfoRefresh)
-  window.removeEventListener('biliup:site-info-updated', handleSiteInfoRefresh)
 })
 
 function openModal(initialTab: 'local' | 'roam' | 'admin' = 'local') {
@@ -453,36 +375,40 @@ async function handleBiliLogout() {
 </script>
 
 <template>
-  <header class="shrink-0 sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
-    <!-- 站点级应急维护条 / 顶部公告横幅（由本机管理后台实时开关） -->
-    <div
-      v-if="site?.readonly_mode"
-      class="bg-rose-500/15 border-b border-rose-500/35 text-rose-200 text-xs px-4 py-1.5 text-center"
-    >
-      <span class="font-semibold">🔒 站点维护只读模式：</span>当前暂不接收新打标/认领/留言提交，浏览和跳转功能不受影响。
-    </div>
-    <div
-      v-if="site?.announcement && dismissedAnnouncement !== site.announcement"
-      class="border-b text-xs px-4 py-1.5"
-      :class="
-        site.announcement_level === 'warning'
-          ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
-          : site.announcement_level === 'success'
-            ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
-            : 'bg-sky-500/15 border-sky-500/35 text-sky-200'
-      "
-    >
-      <div class="max-w-7xl mx-auto flex items-center justify-between gap-3">
-        <span class="truncate sm:whitespace-normal">📢 {{ site.announcement }}</span>
-        <button
-          @click="dismissedAnnouncement = site.announcement || ''"
-          class="shrink-0 opacity-75 hover:opacity-100 cursor-pointer"
-          title="本次会话隐藏公告"
-        >
-          <X class="w-3.5 h-3.5" />
-        </button>
+  <!-- 站点级应急维护条 / 顶部公告横幅（位于吸顶导航栏上方，移动端完整折行且下滑浏览时不挡屏） -->
+  <div
+    v-if="site?.readonly_mode"
+    class="shrink-0 bg-rose-500/15 border-b border-rose-500/35 text-rose-200 text-xs leading-relaxed px-4 py-2 text-center"
+  >
+    <span class="font-semibold">🔒 站点维护只读模式：</span>当前暂不接收新打标/认领/留言提交，浏览和跳转功能不受影响。
+  </div>
+  <div
+    v-if="site?.announcement && dismissedAnnouncement !== site.announcement"
+    class="shrink-0 border-b text-xs leading-relaxed px-3.5 sm:px-4 py-2"
+    :class="
+      site.announcement_level === 'warning'
+        ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+        : site.announcement_level === 'success'
+          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+          : 'bg-sky-500/15 border-sky-500/35 text-sky-200'
+    "
+  >
+    <div class="max-w-7xl mx-auto flex items-start justify-between gap-2.5 sm:gap-3">
+      <div class="flex items-start gap-1.5 min-w-0 flex-1">
+        <span class="shrink-0 leading-relaxed" aria-hidden="true">📢</span>
+        <span class="whitespace-normal break-words min-w-0">{{ site.announcement }}</span>
       </div>
+      <button
+        @click="dismissAnnouncement"
+        class="shrink-0 -mr-1 -mt-0.5 p-1.5 rounded-md opacity-75 hover:opacity-100 hover:bg-white/10 transition cursor-pointer"
+        aria-label="本次会话隐藏公告"
+        title="本次会话隐藏公告"
+      >
+        <X class="w-3.5 h-3.5" />
+      </button>
     </div>
+  </div>
+  <header class="shrink-0 sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
     <div class="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
       <div class="flex items-center gap-5 min-w-0">
         <RouterLink to="/" class="flex items-center gap-2.5 group shrink-0">
@@ -514,18 +440,17 @@ async function handleBiliLogout() {
             直播回放
           </RouterLink>
           <RouterLink
-            v-if="!isMobile"
             to="/identify"
-            class="hidden md:flex px-3 py-1.5 rounded-md text-sm font-medium transition items-center gap-1.5"
+            class="px-3 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-1.5"
             active-class="bg-violet-500/20 text-violet-300"
           >
             <HelpCircle class="w-4 h-4 text-violet-400" />
-            <span>帮认游戏</span>
+            <span>协作广场</span>
             <span
-              v-if="site?.stats?.unconfirmed_count"
+              v-if="site?.stats?.collab_task_count || site?.stats?.unconfirmed_count"
               class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-violet-500/25 text-violet-200 border border-violet-400/35 leading-none"
             >
-              {{ site.stats.unconfirmed_count }}
+              {{ site?.stats?.collab_task_count ?? site?.stats?.unconfirmed_count }}
             </span>
           </RouterLink>
           <RouterLink
@@ -600,6 +525,9 @@ async function handleBiliLogout() {
           </span>
         </button>
 
+        <!-- 我的纠错反馈回执 & 站长处理通知（仅提交过反馈的用户可见） -->
+        <MyFeedbackWidget />
+
         <!-- 贡献者身份 & 信任等级徽章 -->
         <button
           @click="openModal('local')"
@@ -621,13 +549,26 @@ async function handleBiliLogout() {
       </div>
     </div>
 
-    <!-- 移动端导航（纯浏览模式，不展示打标/认领入口） -->
+    <!-- 移动端导航（支持陈列馆 / 回放 / 协作广场轻量认领与同感 / 提建议） -->
     <div class="sm:hidden flex border-t border-slate-800/80 bg-slate-900/60">
       <RouterLink to="/" class="flex-1 py-2 text-center text-xs font-medium" active-class="text-sky-400 bg-sky-500/10">
         游戏陈列馆
       </RouterLink>
       <RouterLink to="/videos" class="flex-1 py-2 text-center text-xs font-medium" active-class="text-sky-400 bg-sky-500/10">
         直播回放
+      </RouterLink>
+      <RouterLink
+        to="/identify"
+        class="flex-1 py-2 text-center text-xs font-medium inline-flex items-center justify-center gap-1"
+        active-class="text-violet-300 bg-violet-500/15"
+      >
+        <span>协作广场</span>
+        <span
+          v-if="site?.stats?.collab_task_count || site?.stats?.unconfirmed_count"
+          class="px-1 py-0.2 rounded-full text-[9px] font-bold bg-violet-500/30 text-violet-200"
+        >
+          {{ site?.stats?.collab_task_count ?? site?.stats?.unconfirmed_count }}
+        </span>
       </RouterLink>
       <RouterLink
         v-if="site?.guestbook_mode !== 'hidden'"

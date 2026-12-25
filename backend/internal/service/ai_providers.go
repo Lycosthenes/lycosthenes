@@ -33,6 +33,7 @@ func (e *upstreamAIError) Error() string {
 
 // ExternalAnalyzePart 描述传递给外部识别引擎的单个分P时间轴与雪碧图目录元数据
 type ExternalAnalyzePart struct {
+	BVID        string                  `json:"bvid,omitempty"`
 	Page        int                     `json:"page"`
 	CID         int64                   `json:"cid"`
 	Duration    int                     `json:"duration"`
@@ -623,6 +624,35 @@ func (a *AIAutoTagService) callExternalAnalyze(
 		return nil, fmt.Errorf("外部识别引擎返回 JSON 解析失败: %w", err)
 	}
 	return &parsed, nil
+}
+
+// TestAssistConnection 测试 external 模式下挂接的辅助视觉 LLM 连通性
+func (a *AIAutoTagService) TestAssistConnection(ctx context.Context, override *AIConfig) AITestResult {
+	saved := a.LoadAIConfig()
+	cfg := saved
+	if override != nil {
+		merged := *override
+		if strings.TrimSpace(merged.AssistAPIKey) == "" || strings.TrimSpace(merged.AssistAPIKey) == maskSecretKeepEnds(saved.AssistAPIKey) {
+			merged.AssistAPIKey = saved.AssistAPIKey
+		}
+		cfg = normalizeAIConfig(merged)
+	}
+	ap := strings.ToLower(strings.TrimSpace(cfg.AssistProvider))
+	if ap != AIProviderOpenAI && ap != AIProviderAnthropic {
+		return AITestResult{
+			Provider: ap,
+			Model:    cfg.AssistModel,
+			Endpoint: cfg.AssistBaseURL,
+			Message:  "尚未选择辅助视觉 LLM（请选择 OpenAI 兼容或 Anthropic Claude）",
+		}
+	}
+	sub := cfg
+	sub.Provider = ap
+	sub.BaseURL = cfg.AssistBaseURL
+	sub.APIKey = cfg.AssistAPIKey
+	sub.Model = cfg.AssistModel
+	sub = normalizeAIConfig(sub)
+	return a.TestProviderConnection(ctx, &sub)
 }
 
 // TestProviderConnection 测试当前已保存（或临时传入）的识别引擎连通性

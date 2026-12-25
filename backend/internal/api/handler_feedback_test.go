@@ -28,22 +28,28 @@ func setupFeedbackTestServer(t *testing.T) (*Server, *gin.Engine, *gorm.DB) {
 		&model.AppSetting{},
 		&model.Contributor{},
 		&model.Game{},
+		&model.GameIDRedirect{},
 		&model.StreamSession{},
 		&model.Video{},
 		&model.VideoPart{},
 		&model.Segment{},
+		&model.AIAnalysisJob{},
 		&model.FeedbackReport{},
 		&model.FeedbackAgreement{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	consensus := service.NewConsensusService(db)
 	srv := &Server{
-		cfg:       &config.Config{AdminToken: "test-admin"},
-		db:        db,
-		consensus: service.NewConsensusService(db),
-		respCache: newResponseCache(),
+		cfg:         &config.Config{AdminToken: "test-admin"},
+		db:          db,
+		consensus:   consensus,
+		feedbackSvc: service.NewFeedbackService(db, consensus),
+		respCache:   newResponseCache(),
 	}
 	r := gin.New()
+	r.Use(srv.cacheInvalidationMiddleware())
+	r.GET("/api/v1/feedback/mine", srv.handleListMyFeedback)
 	r.POST("/api/v1/feedback", srv.handleCreateFeedback)
 	r.POST("/api/v1/feedback/:id/agree", srv.handleAgreeFeedback)
 	return srv, r, db
@@ -136,5 +142,115 @@ func TestPublicSegmentFeedbackAndAgreeFlow(t *testing.T) {
 	}
 	if list[1].Status != "resolved" || list[1].AdminNote != "已往回调 5 分钟" {
 		t.Fatalf("expected resolved feedback with admin_note second, got %+v", list[1])
+	}
+}
+
+func TestMyFeedbackTracksGameRelocation(t *testing.T) {
+	_, r, db := setupFeedbackTestServer(t)
+
+	gameA := model.Game{Type: "steam", Name: "酒鬼女神的酒诡"}
+	gameB := model.Game{Type: "steam", Name: "加尔巴泰因: 冒险者公会事务所"}
+	db.Create(&gameA)
+	db.Create(&gameB)
+
+	sess := model.StreamSession{StreamDate: "2026-10-06", Title: "【直播回放】2026年10月06日"}
+	db.Create(&sess)
+	db.Create(&model.Video{BVID: "BV16JpA6iEDD", Title: sess.Title, SourceType: "official", SessionID: sess.ID})
+
+	// 场景 1：AI 草稿原识别为游戏 A，用户提交反馈后，管理员用人工切片覆盖为游戏 B
+	draftsRaw, _ := json.Marshal([]model.AIDraftSegment{
+		{
+			ID:            "draft-1",
+			StartTime:     74,
+			EndTime:       4970,
+			Kind:          "game",
+			GameName:      gameA.Name,
+			MatchedGameID: &gameA.ID,
+			Status:        "pending",
+		},
+	})
+	db.Create(&model.AIAnalysisJob{
+		SessionID:  sess.ID,
+		BVID:       "BV16JpA6iEDD",
+		Status:     "done",
+		DraftsJSON: string(draftsRaw),
+	})
+
+	privUser := "priv-user-reloc-001"
+	pubUser := service.HashPrivateUserID(privUser)
+	db.Create(&model.FeedbackReport{
+		SessionID:   sess.ID,
+		BVID:        "BV16JpA6iEDD",
+		SegmentUUID: "ai-draft-draft-1",
+		Category:    "wrong_game",
+		Message:     "加尔巴泰因：冒险者公会事务所",
+		SubmitterID: pubUser,
+		Status:      "resolved",
+		AdminNote:   "已修正",
+	})
+
+	// 管理员新增覆盖该时段的人工切片，归属到游戏 B
+	db.Create(&model.Segment{
+		UUID:        "seg-new-b",
+		SessionID:   sess.ID,
+		BVID:        "BV16JpA6iEDD",
+		StartTime:   57,
+		EndTime:     5004,
+		GameID:      gameB.ID,
+		SubmitterID: "admin",
+	})
+
+	// 场景 2：用户在游戏 A 的人工切片提交反馈（记录了原 game_id=A），管理员直接改了该切片的 game_id=B
+	segEdit := model.Segment{
+		UUID:        "seg-edited-a-to-b",
+		SessionID:   sess.ID,
+		BVID:        "BV16JpA6iEDD",
+		StartTime:   6000,
+		EndTime:     9000,
+		GameID:      gameB.ID,
+		SubmitterID: "admin",
+	}
+	db.Create(&segEdit)
+	db.Create(&model.FeedbackReport{
+		SessionID:   sess.ID,
+		GameID:      gameA.ID,
+		BVID:        "BV16JpA6iEDD",
+		SegmentUUID: segEdit.UUID,
+		Category:    "wrong_game",
+		Message:     "应为游戏 B",
+		SubmitterID: pubUser,
+		Status:      "resolved",
+		AdminNote:   "已更正游戏",
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/feedback/mine", nil)
+	req.Header.Set("X-Private-User-ID", privUser)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Items []MyFeedbackDTO `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(resp.Items) != 2 {
+		t.Fatalf("expected 2 feedback items, got %d", len(resp.Items))
+	}
+	for _, it := range resp.Items {
+		if !it.GameChanged {
+			t.Fatalf("expected game_changed=true for feedback #%d (%s), got %+v", it.ID, it.SegmentUUID, it)
+		}
+		if it.OriginalGameID != gameA.ID || it.OriginalGameName != gameA.Name {
+			t.Fatalf("expected original game A (%d), got (%d, %s)", gameA.ID, it.OriginalGameID, it.OriginalGameName)
+		}
+		if it.CurrentGameID != gameB.ID || it.CurrentGameName != gameB.Name {
+			t.Fatalf("expected current game B (%d), got (%d, %s)", gameB.ID, it.CurrentGameID, it.CurrentGameName)
+		}
+		if it.TargetGameID != gameB.ID || it.TargetGameName != gameB.Name {
+			t.Fatalf("expected target game B (%d), got (%d, %s)", gameB.ID, it.TargetGameID, it.TargetGameName)
+		}
 	}
 }

@@ -1,12 +1,14 @@
 name: CI
 
 on:
-  push:
-    branches: [main, master]
-    paths-ignore: ['**.md']
+  # Pushes, tags and manual releases call this workflow from docker-publish.
+  workflow_call:
   pull_request:
     branches: [main, master]
     paths-ignore: ['**.md']
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -20,6 +22,8 @@ jobs:
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
+      - name: Vet backend
+        run: go vet ./...
       - name: Run Go tests
         run: go test -race ./...
       - name: Build binaries
@@ -45,5 +49,7 @@ jobs:
           cache-dependency-path: frontend/pnpm-lock.yaml
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Run frontend tests
+        run: pnpm test
       - name: Typecheck & build
         run: pnpm build

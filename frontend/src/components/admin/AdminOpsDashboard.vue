@@ -20,6 +20,7 @@ import {
   type AdminHealthCheckReport,
   type AdminSiteSettings,
   type AdminSystemStatus,
+  type AdminUIPreferenceStats,
   type SyncPolicy,
   type SyncStatus,
 } from '../../api/client'
@@ -51,6 +52,7 @@ const settings = ref<AdminSiteSettings>({
 const sysStatus = ref<AdminSystemStatus | null>(null)
 const analytics = ref<AdminAnalyticsPayload | null>(null)
 const health = ref<AdminHealthCheckReport | null>(null)
+const uiPrefStats = ref<AdminUIPreferenceStats | null>(null)
 
 // 主动同步策略与连载追踪状态
 const syncPolicy = ref<SyncPolicy>({
@@ -97,17 +99,19 @@ const maxDailyActivity = computed(() => {
 async function loadAll() {
   loading.value = true
   try {
-    const [cfg, st, an, sp] = await Promise.all([
+    const [cfg, st, an, sp, pref] = await Promise.all([
       api.admin.getSiteSettings(),
       api.admin.getSystemStatus(),
       api.admin.getAnalytics(),
       api.admin.getSyncPolicy(),
+      api.admin.getUIPreferenceStats('game_timeline_view').catch(() => null),
     ])
     settings.value = cfg
     sysStatus.value = st
     analytics.value = an
     syncPolicy.value = sp.policy
     syncStatus.value = sp.status
+    uiPrefStats.value = pref
   } catch (e: any) {
     emit('toast', { type: 'err', text: e.message || '加载运维面板失败' })
   } finally {
@@ -675,6 +679,68 @@ onMounted(loadAll)
               </div>
               <a :href="`/workbench/${v.bvid}`" target="_blank" class="text-sky-400 hover:underline shrink-0">去对齐</a>
             </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4.5 游戏场次时间线 50/50 A/B 视图偏好统计 -->
+    <div v-if="uiPrefStats" class="rounded-2xl bg-slate-900 border border-sky-500/25 p-5 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 class="text-sm font-bold text-white flex items-center gap-2">
+            <Sparkles class="w-4 h-4 text-sky-400" />
+            游戏场次时间线 50/50 A/B 视图偏好统计
+          </h3>
+          <p class="text-[11px] text-slate-400 mt-0.5">
+            按匿名去重浏览器（ClientHash）统计首次冷启 50/50 随机落点与用户最终偏好，判断真实观众更爱「🌌 光轨」还是「🎛️ 热力尺」。
+          </p>
+        </div>
+        <div class="text-xs font-mono text-slate-300 flex items-center gap-3">
+          <span>累计去重 UV：<strong class="text-white">{{ uiPrefStats.overall.total_uv }}</strong></span>
+          <span>近7日活跃：<strong class="text-sky-300">{{ uiPrefStats.overall.recent_7d_uv }}</strong></span>
+          <span>主动切换：<strong class="text-amber-300">{{ uiPrefStats.overall.manual_switch_uv }}</strong></span>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        <div
+          v-for="row in [
+            { label: '全站汇总', data: uiPrefStats.overall },
+            { label: '桌面端 Desktop', data: uiPrefStats.desktop },
+            { label: '手机端 Mobile', data: uiPrefStats.mobile },
+          ]"
+          :key="row.label"
+          class="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5"
+        >
+          <div class="flex items-center justify-between">
+            <span class="font-semibold text-slate-200">{{ row.label }}</span>
+            <span class="font-mono text-[11px] text-slate-400">{{ row.data.total_uv }} UV</span>
+          </div>
+
+          <div class="h-2.5 rounded-full bg-slate-800 overflow-hidden flex">
+            <div
+              class="bg-sky-400 h-full transition-all"
+              :style="{ width: `${row.data.total_uv > 0 ? row.data.rail_pct : 50}%` }"
+            />
+            <div
+              class="bg-emerald-400 h-full transition-all"
+              :style="{ width: `${row.data.total_uv > 0 ? row.data.heatmap_pct : 50}%` }"
+            />
+          </div>
+
+          <div class="flex items-center justify-between font-mono text-[11.5px]">
+            <span class="text-sky-300">
+              光轨 {{ row.data.rail_uv }} ({{ row.data.rail_pct.toFixed(1) }}%)
+            </span>
+            <span class="text-emerald-300">
+              热力尺 {{ row.data.heatmap_uv }} ({{ row.data.heatmap_pct.toFixed(1) }}%)
+            </span>
+          </div>
+
+          <div class="pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400 font-mono">
+            <span>光轨→热力: <strong class="text-emerald-300">{{ row.data.rail_to_heatmap }}</strong></span>
+            <span>热力→光轨: <strong class="text-sky-300">{{ row.data.heatmap_to_rail }}</strong></span>
           </div>
         </div>
       </div>

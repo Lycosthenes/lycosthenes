@@ -7,11 +7,8 @@ import (
 	"log"
 	"time"
 
-	"biliup-clip/backend/internal/api"
-	"biliup-clip/backend/internal/config"
-	"biliup-clip/backend/internal/database"
+	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/model"
-	"biliup-clip/backend/internal/pkg/bilibili"
 	"biliup-clip/backend/internal/service"
 )
 
@@ -23,26 +20,17 @@ func main() {
 	cacheShots := flag.Bool("cache-shots", true, "Pre-cache videoshot metadata for newly synced latest sessions")
 	flag.Parse()
 
-	cfg := config.Load()
 	// 仅本机离线定时同步任务临时允许请求 B站拉取最新录播；线上 Web 服务由自身启动参数控制
-	cfg.PureDataMode = false
-
-	db, err := database.Init(cfg)
+	rt, err := bootstrap.InitRuntime(bootstrap.Options{
+		ForceDirectBili: true,
+		LogPrefix:       "[daily-sync]",
+	})
 	if err != nil {
-		log.Fatalf("[daily-sync] init db failed: %v", err)
+		log.Fatalf("[daily-sync] init runtime failed: %v", err)
 	}
-	api.LoadPersistedSourcesConfig(db, cfg)
-
-	savedCookie := database.GetSetting(db, api.SettingKeyBiliCookie)
-	initialCookie := cfg.BiliCookie
-	if savedCookie != "" {
-		initialCookie = savedCookie
-		log.Println("[daily-sync] restored Bilibili Cookie from local app_settings")
-	}
-
-	biliClient := bilibili.NewClient(initialCookie)
-	consensusSvc := service.NewConsensusService(db)
-	syncSvc := service.NewStreamSyncService(cfg, db, biliClient, consensusSvc)
+	db := rt.DB
+	biliClient := rt.BiliClient
+	syncSvc := rt.SyncSvc
 
 	timeout := 15 * time.Minute
 	if *fullReconcile {

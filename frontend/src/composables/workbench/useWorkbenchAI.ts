@@ -1,0 +1,165 @@
+import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
+import { api, getNickname, type AIAnalysisJob, type AIDraftSegment, type GameItem, type StreamSession, type VideoItem } from '../../api/client'
+
+interface Options {
+  session: Readonly<Ref<StreamSession | null>>
+  video: Readonly<Ref<VideoItem | null>>
+  showToast: (text: string, type?: 'info' | 'success' | 'warn') => void
+  refreshAllSessions: () => Promise<void>
+  reloadSegments: () => Promise<void>
+  onDismiss: (draftId: string) => void
+}
+
+export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, reloadSegments, onDismiss }: Options) {
+  const aiJob = ref<AIAnalysisJob | null>(null)
+  const startingAI = ref(false)
+  const adoptingAI = ref(false)
+  const editingDraftForPicker = ref<AIDraftSegment | null>(null)
+  let aiPollTimer: number | undefined
+  const pendingAIDrafts = computed(() =>
+    (aiJob.value?.drafts || []).filter((d) => d.status === 'pending')
+  )
+  const highConfPendingDrafts = computed(() =>
+    pendingAIDrafts.value.filter((d) => d.confidence >= 75)
+  )
+  const isAIRunning = computed(() => startingAI.value || aiJob.value?.status === 'running')
+
+  let generation = 0
+  let poll = 0
+
+  function stopPolling() {
+    clearTimeout(aiPollTimer)
+    poll++
+  }
+
+  function reset() {
+    generation++
+    stopPolling()
+    aiJob.value = null
+    editingDraftForPicker.value = null
+    startingAI.value = false
+    adoptingAI.value = false
+  }
+
+  watch(session, reset, { flush: 'sync' })
+  onScopeDispose(reset)
+
+  function schedulePoll(delay: number) {
+    stopPolling()
+    aiPollTimer = window.setTimeout(fetchSessionAIDrafts, delay)
+  }
+
+  async function fetchSessionAIDrafts() {
+    if (!session.value?.id || session.value.id < 0) return
+    stopPolling()
+    const request = poll
+    try {
+      const { job } = await api.getSessionAIDrafts(session.value.id)
+      if (request !== poll) return
+      const previous = aiJob.value?.status
+      aiJob.value = job
+      if (job?.status === 'running') {
+        schedulePoll(2000)
+      } else if (previous === 'running' && job?.status === 'done') {
+        showToast('自动分段完成：已将 ' + job.drafts.length + ' 个分段同步至右侧本场共享时间轴', 'success')
+        void refreshAllSessions()
+      }
+    } catch {
+      if (request === poll && aiJob.value?.status === 'running') schedulePoll(3000)
+    }
+  }
+
+  async function triggerAIAnalysis(ignoreBudget = false): Promise<void> {
+    if (!session.value || isAIRunning.value) return
+    startingAI.value = true
+    const current = generation
+    try {
+      const res = await api.startSessionAIAnalysis(session.value.id, video.value?.bvid, ignoreBudget)
+      if (current !== generation) return
+      stopPolling()
+      aiJob.value = res.job
+      showToast('已启动 AI 视觉分段分析，进度显示在右侧时间轴顶部...', 'info')
+      schedulePoll(1800)
+    } catch (e: any) {
+      if (current !== generation) return
+      const msg = e?.message || '启动 AI 分析失败'
+      if (!ignoreBudget && (msg.includes('上限') || msg.includes('预算') || msg.includes('熔断'))) {
+        const confirmed = window.confirm(`${msg}\n\n是否忽略本次预算/熔断限制，强行运行这一场分析？`)
+        if (confirmed) {
+          startingAI.value = false
+          return await triggerAIAnalysis(true)
+        }
+      }
+      showToast(msg, 'warn')
+    } finally {
+      if (current === generation) startingAI.value = false
+    }
+  }
+
+  async function adoptAIDrafts(draftIds?: string[], minConfidence = 0) {
+    if (!session.value || adoptingAI.value) return
+    adoptingAI.value = true
+    const current = generation
+    try {
+      const res = await api.adoptSessionAIDrafts(session.value.id, {
+        draft_ids: draftIds,
+        min_confidence: minConfidence,
+        nickname: getNickname(),
+      })
+      if (current !== generation) return
+      stopPolling()
+      aiJob.value = res.job
+      await reloadSegments()
+      if (current !== generation) return
+      refreshAllSessions()
+      window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+      if (res.adopted_count > 0) {
+        showToast(`✓ 已正式采纳并入库 ${res.adopted_count} 个片段（已同步至本场时间轴与首页陈列馆）`, 'success')
+      } else {
+        showToast('没有符合条件的待审核草稿可采纳', 'info')
+      }
+    } catch (e: any) {
+      if (current !== generation) return
+      showToast(e.message || '采纳草稿失败', 'warn')
+    } finally {
+      if (current === generation) adoptingAI.value = false
+    }
+  }
+
+  async function dismissAIDraft(draftId: string) {
+    if (!session.value) return
+    const current = generation
+    try {
+      const res = await api.dismissSessionAIDraft(session.value.id, draftId)
+      if (current !== generation) return
+      stopPolling()
+      aiJob.value = res.job
+      onDismiss(draftId)
+      refreshAllSessions()
+      window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+    } catch (e: any) {
+      if (current !== generation) return
+      showToast(e.message || '操作失败', 'warn')
+    }
+  }
+
+  async function updateDraftGame(draft: AIDraftSegment, game: GameItem) {
+    if (!session.value) return
+    const current = generation
+    try {
+      const { job } = await api.updateSessionAIDraft(session.value.id, draft.id, { game_id: game.id })
+      if (current !== generation) return
+      stopPolling()
+      aiJob.value = job
+      window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+      showToast('已将分段游戏更换为「' + game.name + '」', 'success')
+    } catch (error: any) {
+      if (current === generation) showToast(error.message || '更新分段游戏失败', 'warn')
+    }
+  }
+
+  return {
+    aiJob, startingAI, adoptingAI, editingDraftForPicker, pendingAIDrafts, highConfPendingDrafts,
+    isAIRunning, fetchSessionAIDrafts, triggerAIAnalysis, adoptAIDrafts, dismissAIDraft, updateDraftGame,
+  }
+}

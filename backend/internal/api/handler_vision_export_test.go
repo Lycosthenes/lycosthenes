@@ -113,3 +113,57 @@ func TestAdminVisionExportEndpoints(t *testing.T) {
 		t.Fatalf("expected 1 labeled session interval, got %+v", labelsResp.Intervals)
 	}
 }
+
+func TestAdminVisionTasksSequentialThirdPartyChain(t *testing.T) {
+	srv, db := setupDataAuditTestServer(t)
+	srv.adminToken = "test-admin-token"
+
+	s := model.StreamSession{StreamDate: "2018-01-12", Title: "【1.12 Stick Fight】"}
+	db.Create(&s)
+
+	v1 := model.Video{SessionID: s.ID, BVID: "BV1SPLIT0001", OwnerMID: 7026006, SourceType: model.SourceThirdParty, Variant: model.VariantClean, Title: "【1.12 Stick Fight】", Duration: 3600, OffsetSec: 0}
+	v2 := model.Video{SessionID: s.ID, BVID: "BV1SPLIT0002", OwnerMID: 7026006, SourceType: model.SourceThirdParty, Variant: model.VariantClean, Title: "【1.12 MC】", Duration: 5400, OffsetSec: 3600}
+	db.Create(&v1)
+	db.Create(&v2)
+
+	db.Create(&model.VideoPart{VideoID: v1.ID, BVID: v1.BVID, CID: 20001, Page: 1, Duration: 3600, PartTitle: "P1"})
+	db.Create(&model.VideoPart{VideoID: v2.ID, BVID: v2.BVID, CID: 20002, Page: 1, Duration: 2400, PartTitle: "MC-1"})
+	db.Create(&model.VideoPart{VideoID: v2.ID, BVID: v2.BVID, CID: 20003, Page: 2, Duration: 3000, PartTitle: "MC-2"})
+
+	router := srv.RouterWithMode(true)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/vision/tasks?mode=month&month=2018-01&include_tagged=true", nil)
+	req.Header.Set("X-Admin-Token", srv.adminToken)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		Tasks []struct {
+			SessionID uint             `json:"session_id"`
+			Duration  int              `json:"duration"`
+			OffsetSec float64          `json:"offset_sec"`
+			Parts     []visionTaskPart `json:"parts"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(resp.Tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(resp.Tasks))
+	}
+	task := resp.Tasks[0]
+	if task.Duration != 9000 || task.OffsetSec != 0 || len(task.Parts) != 3 {
+		t.Fatalf("expected flattened 3-part chain dur=9000 offset=0, got dur=%d offset=%.1f parts=%+v", task.Duration, task.OffsetSec, task.Parts)
+	}
+	if task.Parts[0].BVID != "BV1SPLIT0001" || task.Parts[0].StartOffset != 0 {
+		t.Fatalf("unexpected part 0: %+v", task.Parts[0])
+	}
+	if task.Parts[1].BVID != "BV1SPLIT0002" || task.Parts[1].StartOffset != 3600 {
+		t.Fatalf("unexpected part 1: %+v", task.Parts[1])
+	}
+	if task.Parts[2].BVID != "BV1SPLIT0002" || task.Parts[2].StartOffset != 6000 {
+		t.Fatalf("unexpected part 2: %+v", task.Parts[2])
+	}
+}

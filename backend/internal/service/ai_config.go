@@ -56,6 +56,14 @@ type AIConfig struct {
 	CustomPrompt string `json:"custom_prompt"` // 可选：补充主播常用游戏黑话/识别规则（仅 LLM 生效）
 	TimeoutSec   int    `json:"timeout_sec"`   // 单次分析超时秒数（默认 360s）
 
+	// 引擎 + LLM 级联协同配置（当主引擎为 external 时生效，可选挂接辅助视觉 LLM）
+	AssistProvider      string `json:"assist_provider,omitempty"`       // "" | disabled | openai | anthropic
+	AssistBaseURL       string `json:"assist_base_url,omitempty"`       // 辅助视觉 LLM Base URL
+	AssistAPIKey        string `json:"assist_api_key,omitempty"`        // 辅助视觉 LLM API Key（GET 接口脱敏展示）
+	AssistModel         string `json:"assist_model,omitempty"`          // 辅助视觉 LLM 模型名
+	AssistMinConfidence int    `json:"assist_min_confidence,omitempty"` // 低于此置信度或未知段触发 LLM 定向补盲（默认 65）
+	AssistOnLowRes      bool   `json:"assist_on_low_res"`               // 检测到 160x90 低清雪碧图时直接路由给辅助 LLM
+
 	// 自动触发策略
 	AutoTagEnabled   bool `json:"auto_tag_enabled"`    // 后台同步新场次后是否自动发起 AI 分析
 	AutoTagMaxPerDay int  `json:"auto_tag_max_per_day"` // 自动触发每日独立场次上限（0 表示跟随 daily_max_jobs）
@@ -83,8 +91,10 @@ type AIConfig struct {
 // AIConfigView 为管理后台前端展示用的脱敏配置视图
 type AIConfigView struct {
 	AIConfig
-	HasAPIKey    bool   `json:"has_api_key"`
-	APIKeyMasked string `json:"api_key_masked,omitempty"`
+	HasAPIKey          bool   `json:"has_api_key"`
+	APIKeyMasked       string `json:"api_key_masked,omitempty"`
+	HasAssistAPIKey    bool   `json:"has_assist_api_key"`
+	AssistAPIKeyMasked string `json:"assist_api_key_masked,omitempty"`
 }
 
 // AIQuotaPeriodUsage 单个时间窗口（今日 / 本月）的汇总用量
@@ -179,6 +189,32 @@ func normalizeAIConfig(c AIConfig) AIConfig {
 	c.Model = strings.TrimSpace(c.Model)
 	c.CustomPrompt = strings.TrimSpace(c.CustomPrompt)
 
+	c.AssistProvider = strings.ToLower(strings.TrimSpace(c.AssistProvider))
+	switch c.AssistProvider {
+	case AIProviderOpenAI, AIProviderAnthropic:
+	default:
+		c.AssistProvider = ""
+	}
+	c.AssistBaseURL = strings.TrimRight(strings.TrimSpace(c.AssistBaseURL), "/")
+	c.AssistAPIKey = strings.TrimSpace(c.AssistAPIKey)
+	c.AssistModel = strings.TrimSpace(c.AssistModel)
+	if c.AssistProvider != "" {
+		if c.AssistModel == "" {
+			switch c.AssistProvider {
+			case AIProviderOpenAI:
+				c.AssistModel = "gpt-4o-mini"
+			case AIProviderAnthropic:
+				c.AssistModel = "claude-sonnet-5-5"
+			}
+		}
+		if c.AssistProvider == AIProviderOpenAI && c.AssistBaseURL == "" {
+			c.AssistBaseURL = "https://api.openai.com/v1"
+		}
+	}
+	if c.AssistMinConfidence < 30 || c.AssistMinConfidence > 95 {
+		c.AssistMinConfidence = 65
+	}
+
 	if c.Model == "" {
 		switch c.Provider {
 		case AIProviderOpenAI:
@@ -268,8 +304,34 @@ func isLocalLoopbackURL(raw string) bool {
 		strings.Contains(low, "://host.docker.internal")
 }
 
+// AssistLLMConfig 当主引擎为 external 且已配置辅助视觉 LLM 时，构造可直接供 callVisionLLMJSON 使用的完整配置
+func (c AIConfig) AssistLLMConfig() (AIConfig, bool) {
+	if c.Provider != AIProviderExternal {
+		return AIConfig{}, false
+	}
+	ap := strings.ToLower(strings.TrimSpace(c.AssistProvider))
+	if ap != AIProviderOpenAI && ap != AIProviderAnthropic {
+		return AIConfig{}, false
+	}
+	sub := c
+	sub.Provider = ap
+	sub.BaseURL = c.AssistBaseURL
+	sub.APIKey = c.AssistAPIKey
+	sub.Model = c.AssistModel
+	sub = normalizeAIConfig(sub)
+	if !sub.IsConfigured() {
+		return AIConfig{}, false
+	}
+	return sub, true
+}
+
+func (c AIConfig) HasAssistLLM() bool {
+	_, ok := c.AssistLLMConfig()
+	return ok
+}
+
 func (c AIConfig) EstimateCost(inTok, outTok int64) float64 {
-	if c.Provider == AIProviderExternal {
+	if c.Provider == AIProviderExternal && !c.HasAssistLLM() {
 		return 0
 	}
 	cost := (float64(inTok)/1_000_000.0)*c.InputPricePer1M + (float64(outTok)/1_000_000.0)*c.OutputPricePer1M
@@ -299,11 +361,14 @@ func (a *AIAutoTagService) LoadAIConfig() AIConfig {
 func (a *AIAutoTagService) LoadAIConfigView() AIConfigView {
 	c := a.LoadAIConfig()
 	view := AIConfigView{
-		AIConfig:     c,
-		HasAPIKey:    c.APIKey != "",
-		APIKeyMasked: maskSecretKeepEnds(c.APIKey),
+		AIConfig:           c,
+		HasAPIKey:          c.APIKey != "",
+		APIKeyMasked:       maskSecretKeepEnds(c.APIKey),
+		HasAssistAPIKey:    c.AssistAPIKey != "",
+		AssistAPIKeyMasked: maskSecretKeepEnds(c.AssistAPIKey),
 	}
-	view.APIKey = "" // 绝不向前端回传明文 Key
+	view.APIKey = ""       // 绝不向前端回传明文 Key
+	view.AssistAPIKey = "" // 绝不向前端回传辅助 LLM 明文 Key
 	return view
 }
 
@@ -323,6 +388,11 @@ func (a *AIAutoTagService) persistAIConfig(c AIConfig) error {
 
 // SaveAIConfig 保存管理员提交的 AI 配置；若 api_key 留空且未显式要求清空，则保留已有 Key
 func (a *AIAutoTagService) SaveAIConfig(incoming AIConfig, clearAPIKey bool) (AIConfigView, error) {
+	return a.SaveAIConfigWithOptions(incoming, clearAPIKey, false)
+}
+
+// SaveAIConfigWithOptions 支持独立清空主引擎 Key 或辅助视觉 LLM Key
+func (a *AIAutoTagService) SaveAIConfigWithOptions(incoming AIConfig, clearAPIKey bool, clearAssistAPIKey bool) (AIConfigView, error) {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
 
@@ -332,6 +402,11 @@ func (a *AIAutoTagService) SaveAIConfig(incoming AIConfig, clearAPIKey bool) (AI
 		merged.APIKey = ""
 	} else if strings.TrimSpace(merged.APIKey) == "" || strings.TrimSpace(merged.APIKey) == maskSecretKeepEnds(cur.APIKey) {
 		merged.APIKey = cur.APIKey
+	}
+	if clearAssistAPIKey {
+		merged.AssistAPIKey = ""
+	} else if strings.TrimSpace(merged.AssistAPIKey) == "" || strings.TrimSpace(merged.AssistAPIKey) == maskSecretKeepEnds(cur.AssistAPIKey) {
+		merged.AssistAPIKey = cur.AssistAPIKey
 	}
 	// 保留当前熔断器运行时状态（除非显式通过 reset-breaker 解除或更换了 provider/key）
 	providerChanged := strings.ToLower(strings.TrimSpace(merged.Provider)) != cur.Provider
@@ -507,7 +582,7 @@ func (a *AIAutoTagService) GetQuotaSnapshot() AIQuotaSnapshot {
 	}
 	snap.Percents.DailyJobs = pct(float64(snap.Today.Jobs), float64(cfg.DailyMaxJobs))
 	snap.Percents.MonthlyJobs = pct(float64(snap.Month.Jobs), float64(cfg.MonthlyMaxJobs))
-	if cfg.Provider != AIProviderExternal {
+	if cfg.Provider != AIProviderExternal || cfg.HasAssistLLM() {
 		snap.Percents.DailyTokens = pct(float64(snap.Today.TotalTokens), float64(cfg.DailyMaxTokens))
 		snap.Percents.MonthlyTokens = pct(float64(snap.Month.TotalTokens), float64(cfg.MonthlyMaxTokens))
 		snap.Percents.DailyBudget = pct(snap.Today.Cost, cfg.DailyBudget)
@@ -555,6 +630,7 @@ func firstExceededLimitReason(cfg AIConfig, snap AIQuotaSnapshot) string {
 	if cfg.MonthlyMaxJobs > 0 && snap.Month.Jobs >= cfg.MonthlyMaxJobs {
 		return fmt.Sprintf("已达本月场次上限 (%d/%d 场)", snap.Month.Jobs, cfg.MonthlyMaxJobs)
 	}
+	// 当主引擎为 external（$0 本地引擎）时，Token/费用预算超限仅自动停用辅助 LLM，不阻断主引擎运行
 	if cfg.Provider != AIProviderExternal {
 		if cfg.DailyMaxTokens > 0 && snap.Today.TotalTokens >= cfg.DailyMaxTokens {
 			return fmt.Sprintf("已达今日 Token 上限 (%d/%d)", snap.Today.TotalTokens, cfg.DailyMaxTokens)
@@ -627,7 +703,7 @@ func (a *AIAutoTagService) CheckQuotaAfterJob() {
 		{"今日分析场次", "day_jobs:" + dayKey, snap.Percents.DailyJobs, fmt.Sprintf("%d / %d 场", snap.Today.Jobs, cfg.DailyMaxJobs)},
 		{"本月分析场次", "month_jobs:" + monthKey, snap.Percents.MonthlyJobs, fmt.Sprintf("%d / %d 场", snap.Month.Jobs, cfg.MonthlyMaxJobs)},
 	}
-	if cfg.Provider != AIProviderExternal {
+	if cfg.Provider != AIProviderExternal || cfg.HasAssistLLM() {
 		items = append(items,
 			checkItem{"今日 Token 用量", "day_tokens:" + dayKey, snap.Percents.DailyTokens, fmt.Sprintf("%d / %d", snap.Today.TotalTokens, cfg.DailyMaxTokens)},
 			checkItem{"本月 Token 用量", "month_tokens:" + monthKey, snap.Percents.MonthlyTokens, fmt.Sprintf("%d / %d", snap.Month.TotalTokens, cfg.MonthlyMaxTokens)},

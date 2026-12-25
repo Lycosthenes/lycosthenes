@@ -1,0 +1,143 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	"biliup-clip/backend/internal/model"
+)
+
+// 两条识别路径只返回草稿和计费信息，任务状态、熔断与额度由调度层统一处理。
+type analysisResult struct {
+	Provider, Model, Summary    string
+	Drafts                      []model.AIDraftSegment
+	FramesAnalyzed, SheetsCount int
+	InputTokens, OutputTokens   int64
+	EstimatedCost               float64
+}
+
+type analysisProgress func(stage string, progress int)
+
+// 调用者持有 a.mu，确保任务对取消操作可见时已经注册了取消函数。
+func (a *AIAutoTagService) startAnalysisLocked(jobID uint, sess model.StreamSession, targetVideo model.Video, aiCfg AIConfig, opts AnalysisOptions) {
+	timeout := time.Duration(aiCfg.TimeoutSec) * time.Second
+	if timeout < 60*time.Second {
+		timeout = 6 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+
+	a.runningSess[sess.ID] = jobID
+	a.cancelFuncs[jobID] = cancel
+	go func() {
+		defer cancel()
+		a.runAnalysisJob(ctx, jobID, sess, targetVideo, aiCfg, opts)
+		a.mu.Lock()
+		delete(a.cancelFuncs, jobID)
+		delete(a.runningSess, sess.ID)
+		a.mu.Unlock()
+		// 完成后尝试自动拉起下一条排队任务
+		a.dispatchQueue()
+	}()
+}
+
+func (a *AIAutoTagService) runAnalysisJob(ctx context.Context, jobID uint, sess model.StreamSession, targetVideo model.Video, aiCfg AIConfig, opts AnalysisOptions) {
+	jobStart := time.Now()
+
+	// 1. 整理全分P时间轴与先验信息（同场存在多段接续官方回放或顺延串联第三方拆稿时自动串联全部 BV）
+	analysisVideos := selectAnalysisVideos(sess.Videos, targetVideo.BVID)
+	if len(analysisVideos) == 0 {
+		analysisVideos = []model.Video{targetVideo}
+	}
+	for i := range analysisVideos {
+		EnrichVideoTimeline(&analysisVideos[i])
+		sort.Slice(analysisVideos[i].Parts, func(aIdx, bIdx int) bool {
+			return analysisVideos[i].Parts[aIdx].Page < analysisVideos[i].Parts[bIdx].Page
+		})
+	}
+	if len(analysisVideos) > 1 {
+		bvs := make([]string, 0, len(analysisVideos))
+		for _, v := range analysisVideos {
+			bvs = append(bvs, v.BVID)
+		}
+		log.Printf("🤖 [AI] 开始任务 #%d | %s (串联 %d 段回放: %s) | 引擎 %s / %s",
+			jobID, sess.StreamDate, len(analysisVideos), strings.Join(bvs, "+"), aiCfg.Provider, aiCfg.Model)
+	} else {
+		log.Printf("🤖 [AI] 开始任务 #%d | %s (%s) | 引擎 %s / %s", jobID, sess.StreamDate, analysisVideos[0].BVID, aiCfg.Provider, aiCfg.Model)
+	}
+
+	report := func(stage string, progress int) {
+		a.updateRunningJob(jobID, map[string]any{"stage": stage, "progress": progress})
+	}
+	var result analysisResult
+	var err error
+	if aiCfg.Provider == AIProviderExternal {
+		result, err = a.recognizeExternal(ctx, &sess, analysisVideos, aiCfg, opts, report)
+	} else {
+		result, err = a.recognizeLLM(ctx, &sess, analysisVideos, aiCfg, opts, "", report)
+	}
+	a.finishAnalysisJob(jobID, &sess, result, err, jobStart)
+}
+
+// 取消和正常结束竞争同一次状态转换，只有完成转换的一方才能产生后续副作用。
+func (a *AIAutoTagService) updateRunningJob(jobID uint, updates map[string]any) bool {
+	tx := a.db.Model(&model.AIAnalysisJob{}).Where("id = ? AND status = ?", jobID, AIJobStatusRunning).Updates(updates)
+	if tx.Error != nil {
+		log.Printf("[AI] 更新任务 #%d 失败: %v", jobID, tx.Error)
+		return false
+	}
+	return tx.RowsAffected == 1
+}
+
+func (a *AIAutoTagService) finishAnalysisJob(jobID uint, sess *model.StreamSession, result analysisResult, err error, started time.Time) {
+	var drafts []byte
+	if err == nil {
+		drafts, err = json.Marshal(result.Drafts)
+	}
+	if err != nil {
+		kind, msg := "", err.Error()
+		var upstream *upstreamAIError
+		if errors.As(err, &upstream) {
+			kind, msg = upstream.Kind, upstream.Message
+		}
+		if !a.updateRunningJob(jobID, map[string]any{
+			"status": AIJobStatusFailed, "stage": "分析失败",
+			"error_kind": kind, "error_msg": msg, "finished_at": time.Now(),
+		}) {
+			return
+		}
+		log.Printf("❌ [AI] 失败任务 #%d | 场次 #%d | 原因(%s): %s", jobID, sess.ID, kind, msg)
+		if kind != "" {
+			a.recordJobFailure(kind, msg)
+		}
+		return
+	}
+	if !a.updateRunningJob(jobID, map[string]any{
+		"provider":        result.Provider,
+		"model":           result.Model,
+		"status":          AIJobStatusDone,
+		"stage":           fmt.Sprintf("分析完成：共生成 %d 个草稿片段（请预览并一键采纳）", len(result.Drafts)),
+		"progress":        100,
+		"summary":         result.Summary,
+		"drafts_json":     string(drafts),
+		"frames_analyzed": result.FramesAnalyzed,
+		"sheets_count":    result.SheetsCount,
+		"input_tokens":    result.InputTokens,
+		"output_tokens":   result.OutputTokens,
+		"estimated_cost":  result.EstimatedCost,
+		"error_kind":      "",
+		"error_msg":       "",
+		"finished_at":     time.Now(),
+	}) {
+		return
+	}
+	a.recordJobSuccess()
+	a.CheckQuotaAfterJob()
+	log.Printf("✅ [AI] 完成任务 #%d | %s | %s/%s | 草稿 %d 段 | Tokens %d+%d | 耗时 %s",
+		jobID, sess.StreamDate, result.Provider, result.Model, len(result.Drafts), result.InputTokens, result.OutputTokens, time.Since(started).Round(time.Millisecond))
+}

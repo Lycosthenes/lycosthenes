@@ -77,22 +77,6 @@ func (s *Server) getOrInitContributor(tx *gorm.DB, pubUserID, nickname, ipHash s
 	return &contrib, nil
 }
 
-// computeVoteWeight 按信任等级计算单票权重（Lv.0 新手极低权重，废除小号恶意踩票）
-func computeVoteWeight(trustLevel int, isAdmin bool, direction int) int {
-	if isAdmin || trustLevel >= model.TrustAdmin {
-		return 10
-	}
-	switch trustLevel {
-	case model.TrustTrusted:
-		return 6
-	case model.TrustRegular:
-		return 2
-	default:
-		// Lv.0 新手：赞/踩均仅计 1 权重（无法单人把正常 2 权重切片踩到 HideScoreThreshold=-4 以下）
-		return 1
-	}
-}
-
 // checkNewbieQuota 对 Lv.0 新手执行沙盒限速（每小时最多 8 条切片 / 25 次投票）
 func (s *Server) checkNewbieQuota(pubUserID string, isSegment bool) error {
 	since := time.Now().Add(-1 * time.Hour)

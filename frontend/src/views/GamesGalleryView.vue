@@ -15,15 +15,26 @@ import {
   Dices,
   BarChart3,
   X,
+  History,
+  ArrowLeftRight,
+  Play,
 } from 'lucide-vue-next'
 import { api, type GameAppearance, type GameChildBrief, type GameItem } from '../api/client'
+import { useSiteStore } from '../stores/appStore'
 import { isMobileViewport } from '../utils/biliLink'
 import { getGameRarity, parsePlatforms, shuffleWithSeed, type GameRarityKey } from '../utils/gameMeta'
 import { matchLocalGameScore } from '../utils/recentGames'
+import {
+  formatRelativeWatchTime,
+  getRecentWatchRecords,
+  removeGameWatchRecord,
+  type GameWatchRecord,
+} from '../utils/watchHistory'
 import GameDetailContent from '../components/games/GameDetailContent.vue'
 import HoloGameCard from '../components/games/HoloGameCard.vue'
 import GameChronicleTimeline from '../components/games/GameChronicleTimeline.vue'
 import RandomClipModal from '../components/games/RandomClipModal.vue'
+import WatchProgressSyncModal from '../components/games/WatchProgressSyncModal.vue'
 
 defineOptions({ name: 'GamesGalleryView' })
 
@@ -64,21 +75,8 @@ type CardSortMode = 'random' | 'recent' | 'hours' | 'sessions'
 const allGamesCatalog = ref<GameItem[]>([])
 const loading = ref(true)
 const DEFAULT_GALLERY_TITLE = '直播游戏陈列馆'
-
-function loadCachedGalleryTitle(): string {
-  try {
-    const raw = localStorage.getItem('biliup_site_info_cache_v1')
-    if (raw) {
-      const parsed = JSON.parse(raw) as { gallery_title?: string }
-      if (parsed?.gallery_title?.trim()) return parsed.gallery_title.trim()
-    }
-  } catch {
-    // ignore
-  }
-  return DEFAULT_GALLERY_TITLE
-}
-
-const galleryTitle = ref<string>(loadCachedGalleryTitle())
+const { siteInfo, ensureSiteInfo } = useSiteStore()
+const galleryTitle = computed(() => siteInfo.value?.gallery_title?.trim() || DEFAULT_GALLERY_TITLE)
 
 // 年度报告入口（A3）：按钮常驻，顶部轻量横幅仅在 12 月 15 日及之后展示，且每位访客每年只出现一次
 const currentYear = new Date().getFullYear()
@@ -105,15 +103,6 @@ function dismissAnnualReportBanner() {
     // ignore
   }
 }
-
-async function refreshGalleryTitle() {
-  try {
-    const info = await api.getSiteInfo()
-    galleryTitle.value = info.gallery_title?.trim() || DEFAULT_GALLERY_TITLE
-  } catch {
-    // keep current title
-  }
-}
 const searchQuery = ref('')
 const selectedGenre = ref('')
 const selectedPlatform = ref('')
@@ -131,10 +120,30 @@ const showRandomModal = ref(false)
 const randomModalRef = ref<{ warmup?: () => void } | null>(null)
 
 const activeGame = ref<GameItem | null>(null)
+const activeAutoLocateLast = ref(false)
 const activeChildren = ref<GameChildBrief[]>([])
 const activeSubTags = ref<Array<{ tag: string; count: number }>>([])
 const appearances = ref<GameAppearance[]>([])
 const loadingDetail = ref(false)
+const showWatchSyncModal = ref(false)
+
+const recentWatchRecords = computed(() => getRecentWatchRecords(8))
+
+function openFromWatchHistory(rec: GameWatchRecord) {
+  if (shouldUseDetailPage()) {
+    router.push({ path: `/games/${rec.game_id}`, query: { locate: 'last' } })
+    return
+  }
+  const hit = allGamesCatalog.value.find((g) => g.id === rec.game_id)
+  const fallback: GameItem = hit || {
+    id: rec.game_id,
+    type: 'steam',
+    name: rec.game_name || `游戏 #${rec.game_id}`,
+    color: '#1e3a8a',
+    header_image: rec.header_image,
+  }
+  void openGameDetail(fallback, { autoLocateLast: true })
+}
 
 // 渐进分批挂载（首屏 48 张秒开，向下滚动距底 600px 无感续加载；筛选/搜索仍对全量实时生效）
 const RENDER_BATCH_SIZE = 48
@@ -201,15 +210,14 @@ watch(activeGame, (val) => {
 
 onMounted(() => {
   loadGames()
-  refreshGalleryTitle()
+  void ensureSiteInfo()
   evaluateAnnualReportBanner()
   window.addEventListener('keydown', onModalKeydown)
-  window.addEventListener('biliup:site-info-updated', refreshGalleryTitle)
 })
 
 onActivated(() => {
   setupLoadMoreObserver()
-  refreshGalleryTitle()
+  void ensureSiteInfo()
 })
 
 onUnmounted(() => {
@@ -218,7 +226,6 @@ onUnmounted(() => {
     loadMoreObserver = null
   }
   window.removeEventListener('keydown', onModalKeydown)
-  window.removeEventListener('biliup:site-info-updated', refreshGalleryTitle)
   if (typeof document !== 'undefined') {
     document.body.style.overflow = ''
   }
@@ -373,11 +380,16 @@ function rarityPillClass(key: 'all' | GameRarityKey): string {
     : 'bg-slate-950/75 text-slate-300 border-slate-800 hover:border-slate-600 hover:text-white'
 }
 
-async function openGameDetail(g: GameItem) {
+async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) {
   if (shouldUseDetailPage()) {
-    router.push(`/games/${g.id}`)
+    router.push(
+      opts?.autoLocateLast
+        ? { path: `/games/${g.id}`, query: { locate: 'last' } }
+        : `/games/${g.id}`
+    )
     return
   }
+  activeAutoLocateLast.value = Boolean(opts?.autoLocateLast)
   const targetId = g.id
   const cached = api.peekGameDetailCache(targetId)
   if (cached) {
@@ -510,9 +522,9 @@ async function openGameDetail(g: GameItem) {
         v-if="showAnnualReportBanner"
         class="mt-3 rounded-xl bg-gradient-to-r from-sky-500/15 via-indigo-500/10 to-amber-500/15 border border-sky-400/35 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
       >
-        <div class="flex items-center gap-2 text-xs text-slate-200 min-w-0">
-          <Sparkles class="w-4 h-4 text-amber-300 shrink-0" />
-          <span class="truncate sm:whitespace-normal">
+        <div class="flex items-start gap-2 text-xs leading-relaxed text-slate-200 min-w-0 flex-1">
+          <Sparkles class="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+          <span class="whitespace-normal break-words">
             <strong class="text-white">{{ currentYear }} 年度直播报告已出炉</strong>
             <span class="text-slate-300"> — 看看主播今年最沉迷哪款游戏、最长单场坐牢纪录与历年变化</span>
           </span>
@@ -685,6 +697,77 @@ async function openGameDetail(g: GameItem) {
       </div>
     </div>
 
+    <!-- 最近观看 · 继续追更（纯浏览器本地记录，仅当有观看记录时展示） -->
+    <section
+      v-if="recentWatchRecords.length > 0"
+      class="mb-4 sm:mb-5 rounded-2xl bg-slate-900/80 border border-sky-400/20 px-3.5 py-2.5 sm:px-4 sm:py-3"
+    >
+      <div class="flex items-center justify-between gap-2 mb-2">
+        <div class="flex items-center gap-1.5 text-xs font-bold text-slate-200">
+          <History class="w-3.5 h-3.5 text-sky-400" />
+          <span>最近观看 · 继续追更</span>
+          <span class="text-[10.5px] font-normal text-slate-500 hidden sm:inline">仅存于本机浏览器</span>
+        </div>
+        <button
+          type="button"
+          @click="showWatchSyncModal = true"
+          class="px-2 py-0.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-300 hover:text-white inline-flex items-center gap-1 transition cursor-pointer"
+        >
+          <ArrowLeftRight class="w-3 h-3 text-sky-400" />
+          <span>导出 / 导入</span>
+        </button>
+      </div>
+
+      <div class="flex items-stretch gap-2.5 overflow-x-auto no-scrollbar pb-0.5">
+        <div
+          v-for="rec in recentWatchRecords"
+          :key="rec.game_id"
+          @click="openFromWatchHistory(rec)"
+          class="group relative shrink-0 w-52 sm:w-56 rounded-xl bg-slate-950/90 hover:bg-slate-900 border border-slate-800 hover:border-sky-400/45 p-2 flex items-center gap-2.5 transition cursor-pointer"
+        >
+          <div class="w-16 h-10 rounded-lg bg-slate-800 overflow-hidden shrink-0 relative">
+            <img
+              v-if="rec.header_image"
+              :src="rec.header_image"
+              :alt="rec.game_name"
+              loading="lazy"
+              decoding="async"
+              class="w-full h-full object-cover"
+            />
+            <div v-else class="w-full h-full flex items-center justify-center text-[10px] text-slate-400 px-1 text-center">
+              {{ rec.game_name.slice(0, 4) }}
+            </div>
+            <div class="absolute inset-0 bg-black/25 flex items-center justify-center opacity-80 group-hover:opacity-100 transition">
+              <Play class="w-3.5 h-3.5 text-white fill-current drop-shadow" />
+            </div>
+          </div>
+
+          <div class="min-w-0 flex-1 pr-4">
+            <div class="text-xs font-bold text-slate-100 truncate">{{ rec.game_name }}</div>
+            <div class="text-[10.5px] font-mono text-sky-300 truncate mt-0.5">
+              看到 {{ rec.last_stream_date }}
+            </div>
+            <div class="text-[10px] text-slate-500 flex items-center gap-1.5 mt-0.5">
+              <span>{{ formatRelativeWatchTime(rec.watched_at) }}</span>
+              <span v-if="rec.watched_uuids.length > 0" class="text-emerald-400 font-mono">
+                · 已看{{ rec.watched_uuids.length }}段
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            @click.stop="removeGameWatchRecord(rec.game_id)"
+            aria-label="移出最近观看"
+            title="从本机记录移除"
+            class="absolute top-1.5 right-1.5 w-5 h-5 rounded-md text-slate-500 hover:text-white hover:bg-slate-800 flex items-center justify-center opacity-70 sm:opacity-0 group-hover:opacity-100 transition cursor-pointer"
+          >
+            <X class="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+    </section>
+
     <!-- 首屏加载骨架屏（匹配紧凑磁贴比例，消除黑屏等待感与跳动） -->
     <div
       v-if="loading && allGamesCatalog.length === 0"
@@ -780,11 +863,11 @@ async function openGameDetail(g: GameItem) {
       @select="openGameDetail"
     />
 
-    <!-- 游戏出场场次 & 多源对齐空降弹窗（顶边锚定 + 纯 GPU 缩放淡入，消除高度跳动） -->
+    <!-- 游戏出场场次 & 多源对齐空降弹窗（桌面左右分栏全高 + 纯 GPU 缩放淡入） -->
     <Transition name="game-modal">
       <div
         v-if="activeGame"
-        class="fixed inset-0 z-50 bg-slate-950/80 flex items-start justify-center pt-[6vh] px-4 pb-4"
+        class="fixed inset-0 z-50 bg-slate-950/80 flex items-start justify-center pt-[4vh] px-4 pb-4"
         @click.self="activeGame = null"
       >
         <GameDetailContent
@@ -793,6 +876,7 @@ async function openGameDetail(g: GameItem) {
           :sub-tags="activeSubTags"
           :appearances="appearances"
           :loading="loadingDetail"
+          :auto-locate-last="activeAutoLocateLast"
           mode="modal"
           @close="activeGame = null"
         />
@@ -806,6 +890,9 @@ async function openGameDetail(g: GameItem) {
       @close="showRandomModal = false"
       @open-game="openGameDetail"
     />
+
+    <!-- 跨设备本地观看进度迁移弹窗 -->
+    <WatchProgressSyncModal :open="showWatchSyncModal" @close="showWatchSyncModal = false" />
   </div>
 </template>
 

@@ -26,11 +26,15 @@ const (
 	VideoSyncLocked   = "locked"   // 人工锁定：完全跳过自动轮询与状态改写
 )
 
-// SessionCompletenessStatus 场次级两态完整度（区分「更新中/待官方」与「确实缺源/时长异常」）
+// HistoricalOfficialStartDate 官方账号 13046 最早直播回放归档日期；早于此日期的仅第三方录播属于「历史录播归档」而非异常缺源
+const HistoricalOfficialStartDate = "2021-09-02"
+
+// SessionCompletenessStatus 场次级完整度（区分「更新中/待官方」「历史归档」与「确实缺源/时长异常」）
 const (
 	SessionCompletenessLiveUpdating      = "live_updating"
 	SessionCompletenessWaitingOfficial   = "waiting_official"
 	SessionCompletenessComplete          = "complete"
+	SessionCompletenessHistoricalArchive = "historical_archive"
 	SessionCompletenessMissingOfficial   = "missing_official"
 	SessionCompletenessMissingThirdParty = "missing_third_party"
 	SessionCompletenessDurationMismatch  = "duration_mismatch"
@@ -322,6 +326,7 @@ type SystemAlert struct {
 type FeedbackReport struct {
 	ID          uint      `gorm:"column:id;primaryKey" json:"id"`
 	SessionID   uint      `gorm:"column:session_id;index" json:"session_id"`
+	GameID      uint      `gorm:"column:game_id;index" json:"game_id,omitempty"`
 	BVID        string    `gorm:"column:bvid;index;size:32" json:"bvid"`
 	SegmentUUID string    `gorm:"column:segment_uuid;index;size:64" json:"segment_uuid,omitempty"`
 	Category    string    `gorm:"column:category;index;size:32;not null" json:"category"` // too_early | too_late | wrong_end | wrong_game | source_issue | wrong_time | split_session | other
@@ -329,11 +334,15 @@ type FeedbackReport struct {
 	SubmitterID string    `gorm:"column:submitter_id;index;size:64" json:"submitter_id"`
 	Nickname    string    `gorm:"column:nickname;size:64" json:"nickname,omitempty"`
 	IPHash      string    `gorm:"column:ip_hash;size:64" json:"-"`
-	AgreeCount  int       `gorm:"column:agree_count;default:0" json:"agree_count"`
-	Status      string    `gorm:"column:status;index;size:24;default:'open'" json:"status"` // open | resolved | ignored
-	AdminNote   string    `gorm:"column:admin_note;type:text" json:"admin_note,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	AgreeCount          int       `gorm:"column:agree_count;default:0" json:"agree_count"`
+	Status              string    `gorm:"column:status;index;size:24;default:'open'" json:"status"` // open | resolved | ignored
+	AdminNote           string    `gorm:"column:admin_note;type:text" json:"admin_note,omitempty"`
+	ProposedSegmentUUID string    `gorm:"column:proposed_segment_uuid;size:64" json:"proposed_segment_uuid,omitempty"`
+	ProposedGameName    string    `gorm:"column:proposed_game_name;size:256" json:"proposed_game_name,omitempty"`
+	ProposedBy          string    `gorm:"column:proposed_by;size:64" json:"-"`
+	ResolvedBy          string    `gorm:"column:resolved_by;index;size:64" json:"-"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
 }
 
 // FeedbackAgreement 记录观众对某条公开纠错反馈的「同感 +1」（唯一索引防止重复刷票）
@@ -390,3 +399,42 @@ type GameIDRedirect struct {
 	MergedAt  time.Time `gorm:"column:merged_at;index" json:"merged_at"`
 }
 
+// UIPreferenceStat 记录访客对 UI 视图方案（如游戏时间线：光轨 vs 热力尺）的去重最终偏好（零个人隐私、不存明文 IP）
+type UIPreferenceStat struct {
+	ID            uint      `gorm:"primaryKey" json:"id"`
+	Feature       string    `gorm:"column:feature;size:64;not null;uniqueIndex:idx_ui_pref_feature_client" json:"feature"`
+	ClientHash    string    `gorm:"column:client_hash;size:64;not null;uniqueIndex:idx_ui_pref_feature_client" json:"client_hash"`
+	InitialChoice string    `gorm:"column:initial_choice;size:32;not null" json:"initial_choice"`
+	CurrentChoice string    `gorm:"column:current_choice;size:32;not null;index" json:"current_choice"`
+	Device        string    `gorm:"column:device;size:16;not null;index" json:"device"` // desktop | mobile
+	SwitchCount   int       `gorm:"column:switch_count;default:0" json:"switch_count"`
+	IPHash        string    `gorm:"column:ip_hash;size:64;index" json:"-"`
+	CreatedAt     time.Time `gorm:"index" json:"created_at"`
+	UpdatedAt     time.Time `gorm:"index" json:"updated_at"`
+}
+
+// UnconfirmedRequest 社区发布的「帮认游戏」求助片段（独立于 AIAnalysisJob，防止重跑 AI 覆盖人工求助）
+type UnconfirmedRequest struct {
+	ID                 uint       `gorm:"column:id;primaryKey" json:"id"`
+	DraftID            string     `gorm:"column:draft_id;uniqueIndex;size:64;not null" json:"draft_id"` // 如 "u-a1b2c3d4"
+	SessionID          uint       `gorm:"column:session_id;index;not null" json:"session_id"`
+	BVID               string     `gorm:"column:bvid;index;size:32" json:"bvid"`
+	StartTime          float64    `gorm:"column:start_time;not null" json:"start_time"`
+	EndTime            float64    `gorm:"column:end_time;not null" json:"end_time"`
+	ClueNote           string     `gorm:"column:clue_note;type:text" json:"clue_note,omitempty"`
+	ThumbFile          string     `gorm:"column:thumb_file;size:128" json:"thumb_file,omitempty"`
+	SourceKind         string     `gorm:"column:source_kind;size:24;default:'community'" json:"source_kind"` // community | returned
+	OriginSegmentUUID  string     `gorm:"column:origin_segment_uuid;size:64" json:"origin_segment_uuid,omitempty"`
+	SubmitterID        string     `gorm:"column:submitter_id;index;size:64" json:"submitter_id"`
+	Nickname           string     `gorm:"column:nickname;size:64" json:"nickname,omitempty"`
+	IPHash             string     `gorm:"column:ip_hash;index;size:64" json:"-"`
+	ShadowHidden       bool       `gorm:"column:shadow_hidden;index;default:false" json:"-"`
+	Status             string     `gorm:"column:status;index;size:24;default:'open'" json:"status"` // open | claimed | dismissed | covered
+	ClaimedGameID      uint       `gorm:"column:claimed_game_id;index" json:"claimed_game_id,omitempty"`
+	ClaimedGameName    string     `gorm:"column:claimed_game_name;size:256" json:"claimed_game_name,omitempty"`
+	ClaimedSegmentUUID string     `gorm:"column:claimed_segment_uuid;size:64" json:"claimed_segment_uuid,omitempty"`
+	ClaimedBy          string     `gorm:"column:claimed_by;index;size:64" json:"claimed_by,omitempty"`
+	ClaimedAt          *time.Time `gorm:"column:claimed_at" json:"claimed_at,omitempty"`
+	CreatedAt          time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+}

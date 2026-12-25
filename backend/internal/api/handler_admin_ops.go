@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -68,17 +69,18 @@ func (s *Server) loadSiteRuntimeSettings() siteRuntimeSettings {
 	if level != "warning" && level != "success" {
 		level = "info"
 	}
+	targetUPName := strings.TrimSpace(s.cfg.TargetUPNameSnapshot())
 	siteTitle := s.getAppSettingValue(SettingKeySiteTitle)
 	if siteTitle == "" {
-		siteTitle = strings.TrimSpace(s.cfg.TargetUPName)
+		siteTitle = targetUPName
 	}
 	if siteTitle == "" {
 		siteTitle = "BiliUPVideoClip"
 	}
 	galleryTitle := s.getAppSettingValue(SettingKeySiteGalleryTitle)
 	if galleryTitle == "" {
-		if up := strings.TrimSpace(s.cfg.TargetUPName); up != "" && up != "BiliUPVideoClip" {
-			galleryTitle = up + " 游戏陈列馆"
+		if targetUPName != "" && targetUPName != "BiliUPVideoClip" {
+			galleryTitle = targetUPName + " 游戏陈列馆"
 		} else {
 			galleryTitle = DefaultGalleryTitle
 		}
@@ -197,9 +199,7 @@ func (s *Server) handleAdminUpdateSiteSettings(c *gin.Context) {
 		_ = s.upsertAppSetting(SettingKeySiteGalleryTitle, gt)
 		changes = append(changes, "gallery_title="+gt)
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateSiteSettingsCaches()
 	s.writeAuditLog(c, "update_site_settings", "site", "global", strings.Join(changes, " "))
 	c.JSON(http.StatusOK, s.loadSiteRuntimeSettings())
 }
@@ -207,24 +207,24 @@ func (s *Server) handleAdminUpdateSiteSettings(c *gin.Context) {
 // ======================= P0-①: 重叠冲突检测与一键裁决 =======================
 
 type conflictSegmentView struct {
-	UUID               string  `json:"uuid"`
-	SessionID          uint    `json:"session_id"`
-	BVID               string  `json:"bvid"`
-	StartTime          float64 `json:"start_time"`
-	EndTime            float64 `json:"end_time"`
-	GameID             uint    `json:"game_id"`
-	GameName           string  `json:"game_name"`
-	GameColor          string  `json:"game_color"`
-	SubTag             string  `json:"sub_tag,omitempty"`
-	Note               string  `json:"note,omitempty"`
-	SubmitterID        string  `json:"submitter_id"`
-	SubmitterNickname  string  `json:"submitter_nickname,omitempty"`
-	SubmitterTrust     int     `json:"submitter_trust_level"`
-	Upvotes            int     `json:"upvotes"`
-	Downvotes          int     `json:"downvotes"`
-	Score              int     `json:"score"`
-	Locked             bool    `json:"locked"`
-	CreatedAt          string  `json:"created_at"`
+	UUID              string  `json:"uuid"`
+	SessionID         uint    `json:"session_id"`
+	BVID              string  `json:"bvid"`
+	StartTime         float64 `json:"start_time"`
+	EndTime           float64 `json:"end_time"`
+	GameID            uint    `json:"game_id"`
+	GameName          string  `json:"game_name"`
+	GameColor         string  `json:"game_color"`
+	SubTag            string  `json:"sub_tag,omitempty"`
+	Note              string  `json:"note,omitempty"`
+	SubmitterID       string  `json:"submitter_id"`
+	SubmitterNickname string  `json:"submitter_nickname,omitempty"`
+	SubmitterTrust    int     `json:"submitter_trust_level"`
+	Upvotes           int     `json:"upvotes"`
+	Downvotes         int     `json:"downvotes"`
+	Score             int     `json:"score"`
+	Locked            bool    `json:"locked"`
+	CreatedAt         string  `json:"created_at"`
 }
 
 type conflictGroup struct {
@@ -844,78 +844,20 @@ func (s *Server) handleAdminRevertClaim(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&req)
 
-	var claim model.UnconfirmedClaimLog
-	if err := s.db.First(&claim, uint(id64)).Error; err != nil {
+	claim, alreadyReverted, err := s.collabSvc.RevertClaim(uint(id64), req.ShadowbanUser)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "认领记录不存在"})
 		return
 	}
-	if claim.Status == "reverted" {
-		c.JSON(http.StatusOK, gin.H{"ok": true, "already_reverted": true})
-		return
-	}
-
-	err = s.db.Transaction(func(tx *gorm.DB) error {
-		// 1. 恢复 AIAnalysisJob 中对应草稿
-		var job model.AIAnalysisJob
-		if err := tx.Where("session_id = ? AND status = ?", claim.SessionID, "done").Order("id DESC").First(&job).Error; err == nil {
-			var drafts []model.AIDraftSegment
-			if json.Unmarshal([]byte(job.DraftsJSON), &drafts) == nil {
-				for i := range drafts {
-					if drafts[i].ID == claim.DraftID {
-						label := strings.TrimSpace(claim.PrevLabel)
-						if label == "" || !strings.HasPrefix(label, "未知游戏") {
-							label = "未知游戏（待确认）"
-						}
-						drafts[i].MatchedGameID = nil
-						drafts[i].MatchSource = ""
-						drafts[i].GameName = label
-						drafts[i].SuggestedName = label
-						drafts[i].SuggestedNameEN = ""
-						drafts[i].SuggestedHeaderImg = ""
-						drafts[i].SuggestedSteamAppID = nil
-						drafts[i].SuggestedBangumiID = nil
-						drafts[i].Status = "pending"
-						drafts[i].AdoptedSegmentUUID = ""
-						drafts[i].Evidence = "管理员已撤回错误众包认领，等待重新识别"
-						break
-					}
-				}
-				if raw, mErr := json.Marshal(drafts); mErr == nil {
-					_ = tx.Model(&job).Update("drafts_json", string(raw)).Error
-				}
-			}
-		}
-
-		// 2. 若认领时同步落库了正式 Segment，软删之
-		if claim.AdoptedSegmentUUID != "" {
-			_ = tx.Where("uuid = ?", claim.AdoptedSegmentUUID).Delete(&model.Segment{}).Error
-		}
-
-		// 3. 标记认领流水已撤回
-		now := time.Now()
-		claim.Status = "reverted"
-		claim.RevertedAt = &now
-		if err := tx.Save(&claim).Error; err != nil {
-			return err
-		}
-
-		// 4. 可选顺手 Shadowban 乱认账号
-		if req.ShadowbanUser && claim.SubmitterID != "" {
-			_ = tx.Model(&model.Contributor{}).Where("user_id = ?", claim.SubmitterID).Updates(map[string]any{
-				"shadowbanned": true,
-				"trust_level":  model.TrustNewbie,
-			}).Error
-		}
-		return nil
-	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	s.consensus.InvalidateSession(claim.SessionID)
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
+	if alreadyReverted {
+		c.JSON(http.StatusOK, gin.H{"ok": true, "already_reverted": true})
+		return
 	}
+	s.consensus.InvalidateSession(claim.SessionID)
 	s.writeAuditLog(c, "revert_claim", "claim", strconv.FormatUint(id64, 10), fmt.Sprintf("session=%d draft=%s shadowban=%v", claim.SessionID, claim.DraftID, req.ShadowbanUser))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "claim": claim})
 }
@@ -973,7 +915,7 @@ func (s *Server) handleAdminListAIJobs(c *gin.Context) {
 		for _, d := range drafts {
 			if d.Status == "dismissed" {
 				dismissed++
-			} else if isUnconfirmedAIDraft(d) {
+			} else if service.IsUnconfirmedAIDraft(d) {
 				unconf++
 			} else if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
 				confirmed++
@@ -1425,11 +1367,11 @@ func (s *Server) handleAdminIPClusters(c *gin.Context) {
 	}
 
 	type ipCluster struct {
-		IPHash          string              `json:"ip_hash"`
-		AccountCount    int                 `json:"account_count"`
-		ShadowbanCount  int                 `json:"shadowban_count"`
-		TotalSegments   int                 `json:"total_segments"`
-		Accounts        []model.Contributor `json:"accounts"`
+		IPHash         string              `json:"ip_hash"`
+		AccountCount   int                 `json:"account_count"`
+		ShadowbanCount int                 `json:"shadowban_count"`
+		TotalSegments  int                 `json:"total_segments"`
+		Accounts       []model.Contributor `json:"accounts"`
 	}
 	clusters := make([]ipCluster, 0)
 	for iph, list := range byIP {
@@ -1548,20 +1490,20 @@ func (s *Server) handleAdminSystemStatus(c *gin.Context) {
 	totalThumbs, totalThumbBytes, orphans, orphanBytes := s.computeThumbStats()
 
 	c.JSON(http.StatusOK, gin.H{
-		"pure_data_mode":       s.cfg.PureDataMode,
-		"started_at":           s.startedAt.Format(time.RFC3339),
-		"uptime_sec":           int64(time.Since(s.startedAt).Seconds()),
-		"go_version":           runtime.Version(),
-		"goroutines":           runtime.NumGoroutine(),
-		"heap_alloc_bytes":     mem.HeapAlloc,
-		"sqlite_path":          filepath.Base(s.cfg.SQLitePath),
-		"sqlite_size_bytes":    dbSize,
-		"sqlite_wal_bytes":     walSize,
-		"thumbs_total_files":   totalThumbs,
-		"thumbs_total_bytes":   totalThumbBytes,
-		"thumbs_orphan_files":  len(orphans),
-		"thumbs_orphan_bytes":  orphanBytes,
-		"server_time":          time.Now().Format(time.RFC3339),
+		"pure_data_mode":      s.cfg.PureDataMode,
+		"started_at":          s.startedAt.Format(time.RFC3339),
+		"uptime_sec":          int64(time.Since(s.startedAt).Seconds()),
+		"go_version":          runtime.Version(),
+		"goroutines":          runtime.NumGoroutine(),
+		"heap_alloc_bytes":    mem.HeapAlloc,
+		"sqlite_path":         filepath.Base(s.cfg.SQLitePath),
+		"sqlite_size_bytes":   dbSize,
+		"sqlite_wal_bytes":    walSize,
+		"thumbs_total_files":  totalThumbs,
+		"thumbs_total_bytes":  totalThumbBytes,
+		"thumbs_orphan_files": len(orphans),
+		"thumbs_orphan_bytes": orphanBytes,
+		"server_time":         time.Now().Format(time.RFC3339),
 	})
 }
 

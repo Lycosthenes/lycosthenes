@@ -20,31 +20,121 @@ import (
 )
 
 var (
-	reFullDateSync  = regexp.MustCompile(`(20[12][0-9])[-./年\s]?(0[1-9]|1[0-2])[-./月\s]?(0[1-9]|[12][0-9]|3[01])`)
-	reFlexDateSync  = regexp.MustCompile(`(20[12][0-9])[-./年](\d{1,2})[-./月](\d{1,2})(?:日|[^\d]|$)`)
-	reShortDateSync = regexp.MustCompile(`(?:^|[^\dA-Za-z])(1[6-9]|2[0-9])(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?:$|[^\dA-Za-z])`)
+	reFullDateSync        = regexp.MustCompile(`(20[12][0-9])[-./年\s]?(0[1-9]|1[0-2])[-./月\s]?(0[1-9]|[12][0-9]|3[01])`)
+	reFlexDateSync        = regexp.MustCompile(`(20[12][0-9])[-./年](\d{1,2})[-./月](\d{1,2})(?:日|[^\d]|$)`)
+	reShortDateSync       = regexp.MustCompile(`(?:^|[^\dA-Za-z])(1[6-9]|2[0-9])(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])(?:$|[^\dA-Za-z])`)
+	reBracketMonthDaySync = regexp.MustCompile(`(?:【|\[)\s*(1[0-2]|0?[1-9])\s*(?:\.|月)\s*(3[01]|[12][0-9]|0?[1-9])(?:日)?`)
+	reLeadingMonthDaySync = regexp.MustCompile(`^\s*(1[0-2]|0?[1-9])\s*(?:\.|月)\s*(3[01]|[12][0-9]|0?[1-9])(?:日)?`)
+	reCnMonthDaySync      = regexp.MustCompile(`(1[0-2]|0?[1-9])月(3[01]|[12][0-9]|0?[1-9])日`)
+	reFlashbackYearSync   = regexp.MustCompile(`梦回\s*(201[4-9]|202[0-9])`)
 )
 
-// InferStreamDateFromTitle 从标题智能提取直播日期（如 "261218" -> "2026-12-18"、"2021年9月2日" -> "2021-09-02"）
+// normalizeFullWidthDigits 将标题中偶发的全角数字与全角点转为半角（如【６.8公主连结】->【6.8公主连结】）
+func normalizeFullWidthDigits(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r >= '０' && r <= '９':
+			b.WriteRune('0' + (r - '０'))
+		case r == '．':
+			b.WriteRune('.')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// isNonDateUnitSuffix 过滤【1.12.2】【1.5倍速】【2.0版本】等紧跟版本号或量词后缀的伪日期；
+// 注意不可裁剪前导空格，也不能把常见游戏首字（如「星」露谷物语、「集」合吧！动物森友会）加入黑名单。
+func isNonDateUnitSuffix(tail string) bool {
+	if tail == "" {
+		return false
+	}
+	if tail[0] == '.' || (tail[0] >= '0' && tail[0] <= '9') {
+		return true
+	}
+	lower := strings.ToLower(tail)
+	for _, bad := range []string{"倍", "版", "小时", "分钟", "gb", "mb", "kb", "hz", "fps"} {
+		if strings.HasPrefix(lower, bad) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveYearlessMonthDay 结合发稿时间（以及标题中如「梦回2016」的显式年份）推导无年份月日对应的真实年份
+func resolveYearlessMonthDay(normTitle, mm, dd string, pubTime time.Time) (string, bool) {
+	if fm := reFlashbackYearSync.FindStringSubmatch(normTitle); len(fm) == 2 {
+		cand := fmt.Sprintf("%s-%s-%s", fm[1], mm, dd)
+		if _, err := time.Parse("2006-01-02", cand); err == nil {
+			return cand, true
+		}
+	}
+	if pubTime.IsZero() {
+		return "", false
+	}
+	pubDay := time.Date(pubTime.Year(), pubTime.Month(), pubTime.Day(), 0, 0, 0, 0, time.UTC)
+	for _, year := range []int{pubTime.Year(), pubTime.Year() - 1} {
+		cand := fmt.Sprintf("%04d-%s-%s", year, mm, dd)
+		t, err := time.Parse("2006-01-02", cand)
+		if err != nil {
+			continue
+		}
+		if !t.After(pubDay.AddDate(0, 0, 7)) {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+// InferStreamDateFromTitle 从标题智能提取直播日期（支持：
+// "261218" -> "2026-12-18"、"2021年9月2日" -> "2021-09-02"、
+// 以及早期 7026006 无年份格式 "【12.25 EBF5】"/"【6.25 梦回2016】"/"3.24，..." 结合 pubTime 自动跨年回推）
 func InferStreamDateFromTitle(title string, pubTime time.Time) string {
-	if m := reFullDateSync.FindStringSubmatch(title); len(m) == 4 {
+	normTitle := normalizeFullWidthDigits(title)
+	notFuture := func(t time.Time) bool {
+		if pubTime.IsZero() {
+			return true
+		}
+		pubDay := time.Date(pubTime.Year(), pubTime.Month(), pubTime.Day(), 0, 0, 0, 0, time.UTC)
+		return !t.After(pubDay.AddDate(0, 0, 14))
+	}
+
+	if m := reFullDateSync.FindStringSubmatch(normTitle); len(m) == 4 {
 		candidate := fmt.Sprintf("%s-%s-%s", m[1], m[2], m[3])
-		if _, err := time.Parse("2006-01-02", candidate); err == nil {
+		if t, err := time.Parse("2006-01-02", candidate); err == nil && notFuture(t) {
 			return candidate
 		}
 	}
-	if m := reFlexDateSync.FindStringSubmatch(title); len(m) == 4 {
+	if m := reFlexDateSync.FindStringSubmatch(normTitle); len(m) == 4 {
 		candidate := fmt.Sprintf("%s-%s-%s", m[1], pad2(m[2]), pad2(m[3]))
-		if _, err := time.Parse("2006-01-02", candidate); err == nil {
+		if t, err := time.Parse("2006-01-02", candidate); err == nil && notFuture(t) {
 			return candidate
 		}
 	}
-	if m := reShortDateSync.FindStringSubmatch(title); len(m) == 4 {
+	if m := reShortDateSync.FindStringSubmatch(normTitle); len(m) == 4 {
 		candidate := fmt.Sprintf("20%s-%s-%s", m[1], m[2], m[3])
-		if t, err := time.Parse("2006-01-02", candidate); err == nil {
-			if t.Before(pubTime.Add(14 * 24 * time.Hour)) {
-				return candidate
+		if t, err := time.Parse("2006-01-02", candidate); err == nil && notFuture(t) {
+			return candidate
+		}
+	}
+	// 无年份括号月日格式：【1.10 Stick Fight】、【12.25 EBF5 ...】、【６.8公主连结】、【6.25 梦回2016】
+	for _, re := range []*regexp.Regexp{reBracketMonthDaySync, reLeadingMonthDaySync} {
+		if idx := re.FindStringSubmatchIndex(normTitle); len(idx) == 6 {
+			tail := normTitle[idx[1]:]
+			if !isNonDateUnitSuffix(tail) {
+				if cand, ok := resolveYearlessMonthDay(normTitle, pad2(normTitle[idx[2]:idx[3]]), pad2(normTitle[idx[4]:idx[5]]), pubTime); ok {
+					return cand
+				}
 			}
+		}
+	}
+	// 标题任意位置的显式中文月日（如 "pi和小伙伴们的日常3月6日"）
+	if m := reCnMonthDaySync.FindStringSubmatch(normTitle); len(m) == 3 {
+		if cand, ok := resolveYearlessMonthDay(normTitle, pad2(m[1]), pad2(m[2]), pubTime); ok {
+			return cand
 		}
 	}
 	return pubTime.Format("2006-01-02")
@@ -237,26 +327,10 @@ func (s *StreamSyncService) SetAIAutoTagService(ai *AIAutoTagService) {
 }
 
 func (s *StreamSyncService) effectiveBackupSources() []config.BackupSourceConfig {
-	if s.cfg != nil && len(s.cfg.BackupSources) > 0 {
-		return s.cfg.BackupSources
+	if s.cfg == nil {
+		return nil
 	}
-	if s.cfg != nil && s.cfg.BackupUPMID > 0 {
-		return []config.BackupSourceConfig{{
-			ID:             "primary_backup",
-			MID:            s.cfg.BackupUPMID,
-			Name:           s.cfg.BackupUPName,
-			ShortName:      s.cfg.BackupUPName,
-			ListType:       1,
-			BizID:          s.cfg.BackupUPMID,
-			TitleInclude:   s.cfg.BackupTitleFilter,
-			TitleExclude:   []string{"合集", "切片"},
-			VariantMode:    "default_danmaku",
-			ParserProfile:  "recorder_ymd_hms",
-			Priority:       10,
-			MinDurationSec: 60,
-		}}
-	}
-	return nil
+	return s.cfg.EffectiveBackupSources()
 }
 
 func (s *StreamSyncService) loadPersistedCursors() {
@@ -375,10 +449,11 @@ func (s *StreamSyncService) IsTrustedOwnerMID(mid int64) bool {
 	if mid <= 0 || s.cfg == nil {
 		return false
 	}
-	if s.cfg.TargetUPMID > 0 && mid == s.cfg.TargetUPMID {
+	snap := s.cfg.SnapshotRuntimeSources()
+	if snap.TargetUPMID > 0 && mid == snap.TargetUPMID {
 		return true
 	}
-	if s.cfg.BackupUPMID > 0 && mid == s.cfg.BackupUPMID {
+	if snap.BackupUPMID > 0 && mid == snap.BackupUPMID {
 		return true
 	}
 	for _, src := range s.effectiveBackupSources() {
@@ -400,7 +475,8 @@ func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) {
 		var lastUpdatingAt time.Time
 
 		if policy.AutoSyncEnabled {
-			hasSources := (s.cfg.TargetUPMID > 0 && s.cfg.OfficialSeriesID > 0) || len(s.effectiveBackupSources()) > 0
+			snap := s.cfg.SnapshotRuntimeSources()
+			hasSources := (snap.TargetUPMID > 0 && snap.OfficialSeriesID > 0) || len(s.effectiveBackupSources()) > 0
 			if !hasSources {
 				log.Println("ℹ️  [AutoSync] 尚未配置目标主播或第三方录播源，跳过启动拉取（请在管理后台「概览与配置」中添加数据源）")
 				lastScanAt = time.Now()
@@ -411,7 +487,7 @@ func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) {
 					initCnt = 15
 				}
 				log.Printf("🔄 [AutoSync] 启动自动同步：正在拉取 %s(%d) 及已配置第三方录播源最近 %d 场直播回放...",
-					s.cfg.TargetUPName, s.cfg.TargetUPMID, initCnt)
+					snap.TargetUPName, snap.TargetUPMID, initCnt)
 
 				syncCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 				res, err := s.SyncStreams(syncCtx, SyncRequest{
@@ -452,7 +528,8 @@ func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) {
 				if !p.AutoSyncEnabled {
 					continue
 				}
-				if (s.cfg.TargetUPMID <= 0 || s.cfg.OfficialSeriesID <= 0) && len(s.effectiveBackupSources()) == 0 {
+				tickSnap := s.cfg.SnapshotRuntimeSources()
+				if (tickSnap.TargetUPMID <= 0 || tickSnap.OfficialSeriesID <= 0) && len(s.effectiveBackupSources()) == 0 {
 					continue
 				}
 				now := time.Now()
@@ -770,8 +847,9 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 	var errs []string
 	batchOldestOfficialDate := ""
 
+	srcSnap := s.cfg.SnapshotRuntimeSources()
 	// 1. 同步主播官方回放系列 (如 13046 -> Series 266150 "直播回放")
-	if req.SyncOfficial && s.cfg.TargetUPMID > 0 && s.cfg.OfficialSeriesID > 0 {
+	if req.SyncOfficial && srcSnap.TargetUPMID > 0 && srcSnap.OfficialSeriesID > 0 {
 		maxPages := 3
 		if mode == "older" {
 			maxPages = 16 // 足以跳过已收录的历史页并拿到新一批官方回放
@@ -779,7 +857,7 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 		cur := offCursor
 		hasMore := true
 		for p := 0; p < maxPages; p++ {
-			page, err := s.bili.ListMedialistResources(ctx, bilibili.MedialistTypeSeries, s.cfg.OfficialSeriesID, cur, 20)
+			page, err := s.bili.ListMedialistResources(ctx, bilibili.MedialistTypeSeries, srcSnap.OfficialSeriesID, cur, 20)
 			if err != nil {
 				errs = append(errs, "官方系列拉取异常: "+err.Error())
 				break
@@ -892,7 +970,7 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 
 			s.stateMu.RLock()
 			srcCursor := s.backupCursors[src.MID]
-			if src.MID == s.cfg.BackupUPMID && srcCursor == 0 {
+			if src.MID == srcSnap.BackupUPMID && srcCursor == 0 {
 				srcCursor = bakCursor
 			}
 			s.stateMu.RUnlock()
@@ -1023,7 +1101,7 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 			if cur > 0 && (mode == "older" || prevCur == 0 || cur < prevCur) {
 				s.backupCursors[src.MID] = cur
 				s.saveCursor(src.CursorSettingKey(), cur)
-				if src.MID == s.cfg.BackupUPMID {
+				if src.MID == srcSnap.BackupUPMID {
 					s.backupCursorOID = cur
 				}
 			}
@@ -1122,9 +1200,10 @@ func (s *StreamSyncService) UpsertVideoFromView(
 
 	sourceType := opts.SourceType
 	if sourceType != model.SourceOfficial && sourceType != model.SourceThirdParty {
-		if s.cfg.TargetUPMID > 0 && view.Owner.MID == s.cfg.TargetUPMID {
+		targetMID := s.cfg.SnapshotRuntimeSources().TargetUPMID
+		if targetMID > 0 && view.Owner.MID == targetMID {
 			sourceType = model.SourceOfficial
-		} else if s.cfg.TargetUPMID > 0 {
+		} else if targetMID > 0 {
 			sourceType = model.SourceThirdParty
 		} else {
 			sourceType = model.SourceOfficial
@@ -1259,7 +1338,7 @@ func (s *StreamSyncService) UpsertVideoFromView(
 	return &video, nil
 }
 
-// recomputeSessionOfficialOffsets 重算多段官方回放场次下每个官方视频的 offset_sec
+// recomputeSessionOfficialOffsets 重算多段官方回放场次（或无官方单日多稿第三方场次）下每个视频的 offset_sec
 func (s *StreamSyncService) recomputeSessionOfficialOffsets(sessionID uint) int {
 	var vids []model.Video
 	s.db.Preload("Parts", func(db *gorm.DB) *gorm.DB {
@@ -1267,6 +1346,9 @@ func (s *StreamSyncService) recomputeSessionOfficialOffsets(sessionID uint) int 
 	}).Where("session_id = ?", sessionID).Find(&vids)
 
 	updates := RecomputeMultiOfficialOffsets(vids)
+	if len(updates) == 0 {
+		updates = RecomputeMultiThirdPartyOffsets(vids)
+	}
 	updated := 0
 	for vidID, offset := range updates {
 		if err := s.db.Model(&model.Video{}).Where("id = ?", vidID).Update("offset_sec", offset).Error; err == nil {

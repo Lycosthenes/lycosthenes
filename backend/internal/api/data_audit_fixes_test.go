@@ -269,3 +269,123 @@ func TestHandleListSessionsSearchesBeyond1000Rows(t *testing.T) {
 		t.Fatalf("expected alias search to match session with game chip, got %+v", resp2)
 	}
 }
+
+func TestPartialManualSegmentsMergeWithUncoveredAIDrafts(t *testing.T) {
+	srv, db := setupDataAuditTestServer(t)
+
+	games := []model.Game{
+		{ID: 1, Type: model.GameTypeNonSteam, Name: "正确人工游戏A", Color: "#3b82f6"},
+		{ID: 2, Type: model.GameTypeNonSteam, Name: "未覆盖AI游戏B", Color: "#10b981"},
+		{ID: 3, Type: model.GameTypeNonSteam, Name: "被覆盖幽灵AI游戏C", Color: "#ef4444"},
+	}
+	for i := range games {
+		if err := db.Create(&games[i]).Error; err != nil {
+			t.Fatalf("create game: %v", err)
+		}
+	}
+	sess := model.StreamSession{ID: 20, StreamDate: "2026-03-11", Title: "半人工混合场次"}
+	if err := db.Create(&sess).Error; err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	vid := model.Video{
+		BVID:       "BV1partial01",
+		SessionID:  20,
+		Title:      "半人工混合录播",
+		SourceType: model.SourceOfficial,
+		Variant:    model.VariantOfficial,
+		Duration:   7200,
+	}
+	if err := db.Create(&vid).Error; err != nil {
+		t.Fatalf("create video: %v", err)
+	}
+	// 人工只标注了前半场（0..3600 游戏A），纠正了 AI 原先标的幽灵游戏C
+	if err := db.Create(&model.Segment{
+		UUID:        "manual-first-half",
+		SessionID:   20,
+		BVID:        "BV1partial01",
+		GameID:      1,
+		StartTime:   0,
+		EndTime:     3600,
+		SubmitterID: "contributor",
+		Upvotes:     1,
+		Score:       1,
+	}).Error; err != nil {
+		t.Fatalf("create manual segment: %v", err)
+	}
+	g2 := uint(2)
+	g3 := uint(3)
+	drafts := []model.AIDraftSegment{
+		{ID: "ghost-c", StartTime: 100, EndTime: 3500, Kind: "game", MatchedGameID: &g3, GameName: "被覆盖幽灵AI游戏C", Status: "pending"},
+		{ID: "valid-b", StartTime: 3650, EndTime: 7100, Kind: "game", MatchedGameID: &g2, GameName: "未覆盖AI游戏B", Status: "pending"},
+	}
+	raw, _ := json.Marshal(drafts)
+	if err := db.Create(&model.AIAnalysisJob{
+		SessionID:  20,
+		BVID:       "BV1partial01",
+		Status:     "done",
+		DraftsJSON: string(raw),
+	}).Error; err != nil {
+		t.Fatalf("create ai job: %v", err)
+	}
+
+	r := gin.New()
+	r.GET("/api/v1/segments", srv.handleGetSegments)
+	r.GET("/api/v1/sessions", srv.handleListSessions)
+
+	// 1) 油猴插件拉取 /api/v1/segments?bvid=...：session_segments 必须保留人工A + 未覆盖AI B，不能漏掉后半场，也不能泄露幽灵C
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/segments?bvid=BV1partial01", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("get segments status=%d body=%s", w.Code, w.Body.String())
+	}
+	var segResp struct {
+		SessionSegments []struct {
+			GameID    uint `json:"game_id"`
+			IsAIDraft bool `json:"is_ai_draft"`
+		} `json:"session_segments"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &segResp); err != nil {
+		t.Fatalf("unmarshal segments: %v", err)
+	}
+	if len(segResp.SessionSegments) != 2 {
+		t.Fatalf("expected 2 merged session_segments (manual A + uncovered AI B), got %+v", segResp.SessionSegments)
+	}
+	if segResp.SessionSegments[0].GameID != 1 || segResp.SessionSegments[0].IsAIDraft {
+		t.Fatalf("expected first segment to be manual game 1, got %+v", segResp.SessionSegments[0])
+	}
+	if segResp.SessionSegments[1].GameID != 2 || !segResp.SessionSegments[1].IsAIDraft {
+		t.Fatalf("expected second segment to be AI draft game 2, got %+v", segResp.SessionSegments[1])
+	}
+
+	// 2) 场次列表 /api/v1/sessions：游戏胶囊应只含 A 与 B，不应泄露已被人工覆盖的幽灵游戏 C
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/api/v1/sessions?q=2026-03-11", nil))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("list sessions status=%d body=%s", w2.Code, w2.Body.String())
+	}
+	var sessResp struct {
+		Items []struct {
+			ID           uint `json:"id"`
+			AIDraftCount int  `json:"ai_draft_count"`
+			Games        []struct {
+				ID uint `json:"id"`
+			} `json:"games"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w2.Body.Bytes(), &sessResp); err != nil {
+		t.Fatalf("unmarshal sessions: %v", err)
+	}
+	if len(sessResp.Items) != 1 {
+		t.Fatalf("expected 1 session, got %+v", sessResp.Items)
+	}
+	gotGames := map[uint]bool{}
+	for _, g := range sessResp.Items[0].Games {
+		gotGames[g.ID] = true
+	}
+	if !gotGames[1] || !gotGames[2] || gotGames[3] {
+		t.Fatalf("expected session games {1,2} without ghost 3, got %+v", sessResp.Items[0].Games)
+	}
+	if sessResp.Items[0].AIDraftCount != 1 {
+		t.Fatalf("expected ai_draft_count=1 (uncovered only), got %d", sessResp.Items[0].AIDraftCount)
+	}
+}

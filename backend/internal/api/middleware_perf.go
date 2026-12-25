@@ -266,7 +266,27 @@ func setPrivateNoStore(c *gin.Context) {
 	c.Header("CDN-Cache-Control", "no-store")
 }
 
+// InvalidatePrefixes 仅清除 key 匹配指定前缀的缓存条目，不触发全量 snapshots/pools 重建
+func (rc *responseCache) InvalidatePrefixes(prefixes ...string) {
+	if rc == nil || len(prefixes) == 0 {
+		return
+	}
+	rc.mu.Lock()
+	for k := range rc.entries {
+		for _, p := range prefixes {
+			if p != "" && strings.HasPrefix(k, p) {
+				delete(rc.entries, k)
+				break
+			}
+		}
+	}
+	rc.mu.Unlock()
+}
+
 func (rc *responseCache) InvalidateAll() {
+	if rc == nil {
+		return
+	}
 	rc.mu.Lock()
 	rc.entries = make(map[string]cacheEntry)
 	hooks := append([]func(){}, rc.hooks...)
@@ -276,14 +296,146 @@ func (rc *responseCache) InvalidateAll() {
 	}
 }
 
+type cacheInvalidationScope int
+
+const (
+	cacheScopeNone cacheInvalidationScope = iota
+	cacheScopeSiteInfo
+	cacheScopeIdentity
+	cacheScopeFeedback
+	cacheScopeCollabRequest
+	cacheScopeGameCatalog
+	cacheScopeAll
+)
+
+func (s *Server) invalidateSiteSettingsCaches() {
+	if s.respCache != nil {
+		s.respCache.InvalidatePrefixes("site_info:")
+	}
+}
+
+func (s *Server) invalidateIdentityCaches() {
+	if s.respCache != nil {
+		s.respCache.InvalidatePrefixes("contrib_leaderboard:")
+	}
+}
+
+func (s *Server) invalidateFeedbackCaches() {
+	if s.respCache != nil {
+		s.respCache.InvalidatePrefixes("site_info:", "game_detail:", "contrib_leaderboard:")
+	}
+}
+
+func (s *Server) invalidateCollabRequestCaches() {
+	if s.respCache != nil {
+		s.respCache.InvalidatePrefixes("site_info:", "unconfirmed:")
+	}
+}
+
+func (s *Server) invalidateGameCatalogCaches() {
+	if s.respCache != nil {
+		s.respCache.InvalidatePrefixes("site_info:", "gallery:", "games_search:", "game_detail:", "annual_report:")
+	}
+}
+
+func (s *Server) applyCacheInvalidation(scope cacheInvalidationScope) {
+	switch scope {
+	case cacheScopeNone:
+		return
+	case cacheScopeSiteInfo:
+		s.invalidateSiteSettingsCaches()
+	case cacheScopeIdentity:
+		s.invalidateIdentityCaches()
+	case cacheScopeFeedback:
+		s.invalidateFeedbackCaches()
+	case cacheScopeCollabRequest:
+		s.invalidateCollabRequestCaches()
+	case cacheScopeGameCatalog:
+		s.invalidateGameCatalogCaches()
+	default:
+		if s.respCache != nil {
+			s.respCache.InvalidateAll()
+		}
+	}
+}
+
+// classifyCacheInvalidation 按写接口语义收敛缓存失效范围，避免只读 POST、埋点或局部互动清空全站重型快照。
+// 未显式匹配的新写接口默认保守落入 cacheScopeAll，防止数据陈旧。
+func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
+	if method != http.MethodPost && method != http.MethodPut && method != http.MethodPatch && method != http.MethodDelete {
+		return cacheScopeNone
+	}
+
+	// 1. 不影响公开响应缓存的查询类 POST / 遥测 / 留言 / 预热 / 后台运维控制
+	switch path {
+	case "/api/v1/sessions/lookup",
+		"/api/v1/telemetry/ui-preference",
+		"/api/v1/guestbook",
+		"/api/v1/bili/auth/cookie",
+		"/api/v1/bili/auth/logout",
+		"/api/v1/admin/ai/config",
+		"/api/v1/admin/ai/test",
+		"/api/v1/admin/ai/reset-breaker",
+		"/api/v1/admin/alerts/ack-all",
+		"/api/v1/admin/alerts/channels",
+		"/api/v1/admin/alerts/test",
+		"/api/v1/admin/sync/policy",
+		"/api/v1/admin/system/cleanup-thumbs",
+		"/api/v1/admin/games/merge/preview",
+		"/api/v1/admin/games/enrich/preview":
+		return cacheScopeNone
+	}
+	if strings.HasPrefix(path, "/api/v1/videos/") && strings.HasSuffix(path, "/videoshot-cache") {
+		return cacheScopeNone
+	}
+	if strings.HasPrefix(path, "/api/v1/admin/alerts/") || strings.HasPrefix(path, "/api/v1/admin/tasks/ai/") {
+		return cacheScopeNone
+	}
+	if strings.HasPrefix(path, "/api/v1/admin/guestbook/") && path != "/api/v1/admin/guestbook/settings" {
+		return cacheScopeNone
+	}
+
+	// 2. 仅影响 site_info 配置与统计的接口
+	switch path {
+	case "/api/v1/admin/site-settings",
+		"/api/v1/admin/guestbook/settings",
+		"/api/v1/admin/sources/config":
+		return cacheScopeSiteInfo
+	}
+
+	// 3. 个人身份绑定/恢复（仅可能更新贡献榜昵称）
+	if path == "/api/v1/identity/bind" || path == "/api/v1/identity/recover" {
+		return cacheScopeIdentity
+	}
+
+	// 4. 纠错反馈（不含会写入 segment 的 /propose-fix）
+	if path == "/api/v1/feedback" ||
+		(strings.HasPrefix(path, "/api/v1/feedback/") && (strings.HasSuffix(path, "/agree") || strings.HasSuffix(path, "/confirm-resolved"))) ||
+		strings.HasPrefix(path, "/api/v1/admin/feedback/") {
+		return cacheScopeFeedback
+	}
+
+	// 5. 社区帮认请求发布/驳回（不改动已入库场次或切片）
+	if path == "/api/v1/unconfirmed-requests" ||
+		(strings.HasPrefix(path, "/api/v1/admin/unconfirmed-requests/") && strings.HasSuffix(path, "/dismiss")) {
+		return cacheScopeCollabRequest
+	}
+
+	// 6. 新建游戏条目（不触发场次聚合和随机切片池重建）
+	if path == "/api/v1/games/steam" || path == "/api/v1/games/custom" || path == "/api/v1/admin/games" {
+		return cacheScopeGameCatalog
+	}
+
+	return cacheScopeAll
+}
+
 func (s *Server) cacheInvalidationMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Next()
-		m := c.Request.Method
-		if (m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch || m == http.MethodDelete) && c.Writer.Status() < 400 {
-			if s.respCache != nil {
-				s.respCache.InvalidateAll()
-			}
+		if c.Writer.Status() >= 400 {
+			return
 		}
+		scope := classifyCacheInvalidation(c.Request.Method, c.Request.URL.Path)
+		s.applyCacheInvalidation(scope)
 	}
 }

@@ -528,6 +528,9 @@ func (s *Server) handleAdminRecomputeSessionOffsets(c *gin.Context) {
 	}).Where("session_id = ?", sess.ID).Find(&vids)
 
 	updates := service.RecomputeMultiOfficialOffsets(vids)
+	if len(updates) == 0 {
+		updates = service.RecomputeMultiThirdPartyOffsets(vids)
+	}
 	updatedList := make([]gin.H, 0, len(updates))
 	vidByID := make(map[uint]model.Video, len(vids))
 	for _, v := range vids {

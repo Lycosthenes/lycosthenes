@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -46,6 +47,10 @@ func enrichSessionSummary(sess *model.StreamSession, segCnt int64) {
 			vjClean := sess.Videos[j].Variant == model.VariantClean
 			if viClean != vjClean {
 				return viClean
+			}
+			// 同 UP 主、同版本形态的顺延串接视频（如 2018 同日按游戏拆稿）严格按 offset_sec 升序排列
+			if math.Abs(sess.Videos[i].OffsetSec-sess.Videos[j].OffsetSec) > 0.5 {
+				return sess.Videos[i].OffsetSec < sess.Videos[j].OffsetSec
 			}
 			if sess.Videos[i].Duration != sess.Videos[j].Duration {
 				return sess.Videos[i].Duration > sess.Videos[j].Duration
@@ -156,8 +161,15 @@ func (s *Server) handleLookupSessionsByBVIDs(c *gin.Context) {
 		sessSeenGame[sid][key] = true
 		sessGamesMap[sid] = append(sessGamesMap[sid], g)
 	}
+	manualIntervalsBySess := make(map[uint][]timeInterval, len(sessIDs))
 	for _, seg := range segs {
 		segCountMap[seg.SessionID]++
+		manualIntervalsBySess[seg.SessionID] = append(manualIntervalsBySess[seg.SessionID], timeInterval{
+			start:  seg.StartTime,
+			end:    seg.EndTime,
+			uuid:   seg.UUID,
+			gameID: seg.GameID,
+		})
 		if seg.Game != nil && seg.Game.Type != model.GameTypeCategory {
 			color := seg.Game.Color
 			if color == "" {
@@ -212,9 +224,18 @@ func (s *Server) handleLookupSessionsByBVIDs(c *gin.Context) {
 		}
 
 		for sid, drafts := range draftsBySess {
+			intervals := manualIntervalsBySess[sid]
 			for _, d := range drafts {
 				if d.Status == "dismissed" || d.Kind == "category" {
 					continue
+				}
+				if len(intervals) > 0 {
+					if d.Status == service.AIDraftStatusAdopted {
+						continue
+					}
+					if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, intervals); covered {
+						continue
+					}
 				}
 				if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
 					if g, ok := gameByID[*d.MatchedGameID]; ok && g.Type != model.GameTypeCategory {
@@ -435,10 +456,12 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 	type segGameRow struct {
 		SessionID uint
 		GameID    uint
+		StartTime float64
+		EndTime   float64
 	}
 	var segGameRows []segGameRow
 	s.db.Model(&model.Segment{}).
-		Select("session_id, game_id").
+		Select("session_id, game_id, start_time, end_time").
 		Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).
 		Order("start_time ASC").
 		Scan(&segGameRows)
@@ -446,6 +469,7 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 	cntMap := make(map[uint]int64, len(segGameRows))
 	sessGameIDs := make(map[uint][]uint)
 	sessGameSeen := make(map[uint]map[uint]bool)
+	manualBySess := make(map[uint][]timeInterval)
 	addSessGame := func(sid, gid uint) {
 		if gid == 0 {
 			return
@@ -461,6 +485,11 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 	for _, r := range segGameRows {
 		cntMap[r.SessionID]++
 		addSessGame(r.SessionID, r.GameID)
+		manualBySess[r.SessionID] = append(manualBySess[r.SessionID], timeInterval{
+			start:  r.StartTime,
+			end:    r.EndTime,
+			gameID: r.GameID,
+		})
 	}
 
 	var allGames []model.Game
@@ -497,8 +526,14 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 				var ds []model.AIDraftSegment
 				if err := json.Unmarshal([]byte(aj.DraftsJSON), &ds); err == nil {
 					pending := 0
+					intervals := manualBySess[sess.ID]
 					for _, d := range ds {
 						if d.Status == service.AIDraftStatusPending {
+							if len(intervals) > 0 {
+								if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, intervals); covered {
+									continue
+								}
+							}
 							pending++
 							if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
 								addSessGame(sess.ID, *d.MatchedGameID)
@@ -600,7 +635,8 @@ func (s *Server) handleListSessions(c *gin.Context) {
 		}
 		if completeness != "" && completeness != "all" {
 			if completeness == "attention" {
-				if sess.CompletenessStatus == model.SessionCompletenessComplete {
+				if sess.CompletenessStatus == model.SessionCompletenessComplete ||
+					sess.CompletenessStatus == model.SessionCompletenessHistoricalArchive {
 					continue
 				}
 			} else if sess.CompletenessStatus != completeness {
@@ -960,7 +996,10 @@ func (s *Server) handleAutoVisualAlign(c *gin.Context) {
 	applied := false
 	if req.AutoApply {
 		targetVideo.OffsetSec = result.SuggestedOffsetSec
-		_ = s.db.Save(&targetVideo).Error
+		if err := s.db.Save(&targetVideo).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存视觉对齐偏移失败: " + err.Error()})
+			return
+		}
 		s.consensus.InvalidateSession(targetVideo.SessionID)
 		applied = true
 	}

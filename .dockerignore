@@ -23,6 +23,8 @@ backend/history-sync
 # Frontend build artifacts & dependencies
 frontend/node_modules/
 frontend/dist/
+frontend/tsconfig.tsbuildinfo
+frontend/public/covers/
 
 # Docs
 *.md

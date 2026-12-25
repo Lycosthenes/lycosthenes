@@ -22,7 +22,8 @@ import {
   ArrowLeft,
   Trophy,
 } from 'lucide-vue-next'
-import { api, type SiteInfo, type StreamSession, type SyncStatus } from '../api/client'
+import { api, type StreamSession, type SyncStatus } from '../api/client'
+import { useSiteStore } from '../stores/appStore'
 import { isBiliBridgeAvailable } from '../lib/biliBridge'
 import { localFeedStore } from '../lib/localFeedStore'
 import { formatTimestamp, proxiedBiliImage } from '../utils/format'
@@ -97,6 +98,12 @@ function getSessionStatusPill(sess: StreamSession): { text: string; cls: string;
         cls: 'bg-amber-950/90 text-amber-200 border-amber-400/50',
         title: sess.completeness_detail || '已有第三方录播，等待官方回放发布',
       }
+    case 'historical_archive':
+      return {
+        text: '历史录播归档',
+        cls: 'bg-slate-900/90 text-slate-200 border-slate-500/45',
+        title: sess.completeness_detail || '早期历史录播归档（官方回放始于 2021-09-02）',
+      }
     case 'missing_official':
       return {
         text: '无官方 · 仅第三方留档',
@@ -143,7 +150,7 @@ const importing = ref(false)
 const importError = ref('')
 
 const syncStatus = ref<SyncStatus | null>(null)
-const siteInfo = ref<SiteInfo | null>(null)
+const { siteInfo, ensureSiteInfo } = useSiteStore()
 const bridgeConnected = ref(false)
 const HIDE_BRIDGE_TIP_KEY = 'biliup_hide_bridge_tip'
 const hideBridgeTip = ref(localStorage.getItem(HIDE_BRIDGE_TIP_KEY) === 'true')
@@ -287,16 +294,6 @@ function setupSentinelObserver() {
 watch(loadOlderSentinelRef, () => {
   setupSentinelObserver()
 })
-
-async function ensureSiteInfo(): Promise<SiteInfo | null> {
-  if (siteInfo.value) return siteInfo.value
-  try {
-    siteInfo.value = await api.getSiteInfo()
-    return siteInfo.value
-  } catch {
-    return null
-  }
-}
 
 async function handleLoadNextLocalBatch() {
   const info = await ensureSiteInfo()
@@ -884,6 +881,7 @@ async function handleImport() {
               { label: '更新中', val: 'live_updating' },
               { label: '待官方', val: 'waiting_official' },
               { label: '三源齐全', val: 'complete' },
+              { label: '历史归档', val: 'historical_archive' },
               { label: '缺源/异常', val: 'attention' },
             ]"
             :key="'comp-' + tab.val"
@@ -1039,6 +1037,12 @@ async function handleImport() {
               class="px-2 py-0.5 rounded-md text-[11px] font-medium bg-sky-950/90 text-sky-300 border border-sky-500/40 backdrop-blur-xs flex items-center gap-1"
             >
               <Layers class="w-3 h-3" /> 官方 + 第三方 ({{ sess.videos.length }}源)
+            </span>
+            <span
+              v-else-if="!sess.has_official && sess.has_third_party && sess.stream_date && sess.stream_date < '2021-09-02'"
+              class="px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-900/90 text-slate-200 border border-slate-500/45 backdrop-blur-xs"
+            >
+              历史录播归档 ({{ sess.videos.length }}源)
             </span>
             <span
               v-else-if="!sess.has_official && sess.has_third_party"

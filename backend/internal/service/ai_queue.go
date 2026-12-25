@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -252,40 +251,43 @@ func (a *AIAutoTagService) CancelJob(jobID uint) (*model.AIAnalysisJob, error) {
 		return nil, fmt.Errorf("任务 #%d 不存在", jobID)
 	}
 
-	now := time.Now()
-	switch job.Status {
-	case AIJobStatusQueued:
-		if err := a.db.Model(&model.AIAnalysisJob{}).Where("id = ? AND status = ?", job.ID, AIJobStatusQueued).Updates(map[string]any{
-			"status":      AIJobStatusCanceled,
-			"stage":       "已由管理员从队列取消",
-			"error_kind":  "canceled",
-			"error_msg":   "管理员手动取消排队任务",
-			"finished_at": &now,
-		}).Error; err != nil {
+	// 排队任务可能在查询后开始运行，此时按运行中任务重试一次。
+	for {
+		var stage, reason string
+		switch job.Status {
+		case AIJobStatusQueued:
+			stage, reason = "已由管理员从队列取消", "管理员手动取消排队任务"
+		case AIJobStatusRunning:
+			stage, reason = "已由管理员中止", "管理员手动中止运行中的任务"
+		default:
+			return nil, fmt.Errorf("任务 #%d 当前状态为 %s，无法取消", jobID, job.Status)
+		}
+
+		tx := a.db.Model(&model.AIAnalysisJob{}).Where("id = ? AND status = ?", job.ID, job.Status).Updates(map[string]any{
+			"status": AIJobStatusCanceled, "stage": stage, "error_kind": "canceled",
+			"error_msg": reason, "finished_at": time.Now(),
+		})
+		if tx.Error != nil {
+			return nil, tx.Error
+		}
+		if tx.RowsAffected == 1 && job.Status == AIJobStatusRunning {
+			a.mu.Lock()
+			cancelFn := a.cancelFuncs[job.ID]
+			a.mu.Unlock()
+			if cancelFn != nil {
+				cancelFn()
+			}
+		}
+		prev := job.Status
+		if err := a.db.First(&job, jobID).Error; err != nil {
 			return nil, err
 		}
-		_ = a.db.First(&job, jobID).Error
-		return &job, nil
-
-	case AIJobStatusRunning:
-		a.mu.Lock()
-		cancelFn := a.cancelFuncs[job.ID]
-		a.mu.Unlock()
-		if cancelFn != nil {
-			cancelFn()
+		if tx.RowsAffected == 1 {
+			return &job, nil
 		}
-		_ = a.db.Model(&model.AIAnalysisJob{}).Where("id = ?", job.ID).Updates(map[string]any{
-			"status":      AIJobStatusCanceled,
-			"stage":       "已由管理员中止",
-			"error_kind":  "canceled",
-			"error_msg":   "管理员手动中止运行中的任务",
-			"finished_at": &now,
-		}).Error
-		_ = a.db.First(&job, jobID).Error
-		return &job, nil
-
-	default:
-		return nil, fmt.Errorf("任务 #%d 当前状态为 %s，无法取消", jobID, job.Status)
+		if prev != AIJobStatusQueued || job.Status != AIJobStatusRunning {
+			return nil, fmt.Errorf("任务 #%d 当前状态为 %s，无法取消", jobID, job.Status)
+		}
 	}
 }
 
@@ -379,96 +381,83 @@ func (a *AIAutoTagService) dispatchQueue() {
 		return
 	}
 
-	for {
-		a.mu.Lock()
-		if a.queuePaused {
-			a.mu.Unlock()
-			return
-		}
-		maxConc := a.maxConcurrency
-		if maxConc <= 0 {
-			maxConc = 1
-		}
-		if len(a.runningSess) >= maxConc {
-			a.mu.Unlock()
-			return
-		}
-
-		var next model.AIAnalysisJob
-		if err := a.db.Where("status = ?", AIJobStatusQueued).Order("id ASC").First(&next).Error; err != nil {
-			a.mu.Unlock()
-			return
-		}
-
-		// 检查场次是否已在跑
-		if _, busy := a.runningSess[next.SessionID]; busy {
-			now := time.Now()
-			_ = a.db.Model(&model.AIAnalysisJob{}).Where("id = ?", next.ID).Updates(map[string]any{
-				"status":      AIJobStatusCanceled,
-				"stage":       "场次已有运行中任务，跳过重复排队",
-				"error_kind":  "canceled",
-				"finished_at": &now,
-			}).Error
-			a.mu.Unlock()
-			continue
-		}
-
-		// 出队前校验预算与熔断器（若触发熔断/预算上限则暂留队列并自动暂停，避免一口气把整条队列全打成失败）
-		isAuto := next.Trigger == "auto"
-		if err := a.CheckQuotaBeforeRun(isAuto, next.IgnoreBudget); err != nil {
-			a.queuePaused = true
-			_ = a.db.Model(&model.AIAnalysisJob{}).Where("id = ?", next.ID).Updates(map[string]any{
-				"stage": "队列已暂停（触发预算上限或熔断）：" + err.Error(),
-			}).Error
-			log.Printf("⏸️ [AIQueue] paused before job #%d (session #%d): %v", next.ID, next.SessionID, err)
-			a.mu.Unlock()
-			return
-		}
-
-		var sess model.StreamSession
-		if err := a.db.Preload("Videos.Parts").First(&sess, next.SessionID).Error; err != nil || len(sess.Videos) == 0 {
-			now := time.Now()
-			_ = a.db.Model(&model.AIAnalysisJob{}).Where("id = ?", next.ID).Updates(map[string]any{
-				"status":      AIJobStatusFailed,
-				"stage":       "场次不存在或缺少视频源",
-				"error_msg":   "场次不存在或该场次下无可用视频源",
-				"finished_at": &now,
-			}).Error
-			a.mu.Unlock()
-			continue
-		}
-
-		aiCfg := a.LoadAIConfig()
-		chosenVideo := pickBestAnalysisVideo(sess.Videos, next.BVID)
-		now := time.Now()
-		_ = a.db.Model(&model.AIAnalysisJob{}).Where("id = ?", next.ID).Updates(map[string]any{
-			"status":     AIJobStatusRunning,
-			"provider":   aiCfg.Provider,
-			"model":      aiCfg.Model,
-			"bvid":       chosenVideo.BVID,
-			"stage":      "正在拉取全分P雪碧图与标题先验线索...",
-			"progress":   8,
-			"started_at": &now,
-		}).Error
-
-		a.runningSess[next.SessionID] = next.ID
-		a.mu.Unlock()
-
-		opts := AnalysisOptions{
-			IgnoreBudget: next.IgnoreBudget,
-			IsAuto:       isAuto,
-		}
-		go a.runAnalysisJob(next.ID, sess, chosenVideo, aiCfg, opts)
+	for a.dispatchNext() {
 	}
 }
 
-func (a *AIAutoTagService) isJobCanceled(jobID uint, ctx context.Context) bool {
-	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
-		return true
+// dispatchNext 在锁内处理一个队首任务。成功出队或被并发取消后继续检查下一条。
+func (a *AIAutoTagService) dispatchNext() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	maxConc := a.maxConcurrency
+	if maxConc <= 0 {
+		maxConc = 1
 	}
-	var st string
-	if err := a.db.Model(&model.AIAnalysisJob{}).Select("status").Where("id = ?", jobID).Scan(&st).Error; err == nil {
-		return st == AIJobStatusCanceled
+	if a.queuePaused || len(a.runningSess) >= maxConc {
+		return false
 	}
-	return false
+
+	var next model.AIAnalysisJob
+	if err := a.db.Where("status = ?", AIJobStatusQueued).Order("id ASC").First(&next).Error; err != nil {
+		return false
+	}
+
+	// 取出队首之后仍可能发生单条取消或清空队列。
+	queued := a.db.Model(&model.AIAnalysisJob{}).Where("id = ? AND status = ?", next.ID, AIJobStatusQueued)
+	if _, busy := a.runningSess[next.SessionID]; busy {
+		return queued.Updates(map[string]any{
+			"status":      AIJobStatusCanceled,
+			"stage":       "场次已有运行中任务，跳过重复排队",
+			"error_kind":  "canceled",
+			"finished_at": time.Now(),
+		}).Error == nil
+	}
+
+	// 触发预算上限或熔断时暂停消费，保留剩余任务。
+	isAuto := next.Trigger == "auto"
+	if err := a.CheckQuotaBeforeRun(isAuto, next.IgnoreBudget); err != nil {
+		tx := queued.Update("stage", "队列已暂停（触发预算上限或熔断）："+err.Error())
+		if tx.Error != nil {
+			return false
+		}
+		if tx.RowsAffected == 0 {
+			return true
+		}
+		a.queuePaused = true
+		log.Printf("⏸️ [AIQueue] paused before job #%d (session #%d): %v", next.ID, next.SessionID, err)
+		return false
+	}
+
+	var sess model.StreamSession
+	if err := a.db.Preload("Videos.Parts").First(&sess, next.SessionID).Error; err != nil || len(sess.Videos) == 0 {
+		return queued.Updates(map[string]any{
+			"status":      AIJobStatusFailed,
+			"stage":       "场次不存在或缺少视频源",
+			"error_msg":   "场次不存在或该场次下无可用视频源",
+			"finished_at": time.Now(),
+		}).Error == nil
+	}
+
+	aiCfg := a.LoadAIConfig()
+	chosenVideo := pickBestAnalysisVideo(sess.Videos, next.BVID)
+	tx := queued.Updates(map[string]any{
+		"status":     AIJobStatusRunning,
+		"provider":   aiCfg.Provider,
+		"model":      aiCfg.Model,
+		"bvid":       chosenVideo.BVID,
+		"stage":      "正在拉取全分P雪碧图与标题先验线索...",
+		"progress":   8,
+		"started_at": time.Now(),
+	})
+	if tx.Error != nil {
+		log.Printf("[AIQueue] 启动任务 #%d 失败: %v", next.ID, tx.Error)
+		return false
+	}
+	if tx.RowsAffected == 1 {
+		a.startAnalysisLocked(next.ID, sess, chosenVideo, aiCfg, AnalysisOptions{
+			IgnoreBudget: next.IgnoreBudget,
+			IsAuto:       isAuto,
+		})
+	}
+	return true
 }

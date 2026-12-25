@@ -1,9 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import GamesGalleryView from '../views/GamesGalleryView.vue'
-import { api } from '../api/client'
+import { useSiteStore } from '../stores/appStore'
 import { isMobileViewport } from '../utils/biliLink'
-
-let cachedAdminEnabled: boolean | null = null
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -36,12 +34,6 @@ export const router = createRouter({
       path: '/identify',
       name: 'identify',
       component: () => import('../views/IdentifyGamesView.vue'),
-      beforeEnter: () => {
-        if (isMobileViewport()) {
-          return { path: '/' }
-        }
-        return true
-      },
     },
     {
       path: '/guestbook',
@@ -64,15 +56,9 @@ export const router = createRouter({
       name: 'admin',
       component: () => import('../views/AdminView.vue'),
       beforeEnter: async () => {
-        if (cachedAdminEnabled === null) {
-          try {
-            const info = await api.getSiteInfo()
-            cachedAdminEnabled = Boolean(info.admin_enabled)
-          } catch {
-            cachedAdminEnabled = false
-          }
-        }
-        if (!cachedAdminEnabled) {
+        const { ensureSiteInfo } = useSiteStore()
+        const info = await ensureSiteInfo()
+        if (!info?.admin_enabled) {
           return { path: '/' }
         }
         return true

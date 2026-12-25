@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { Sparkles, Boxes, Calendar } from 'lucide-vue-next'
+import { Sparkles, Boxes, Calendar, Play } from 'lucide-vue-next'
 import { api, type GameItem } from '../../api/client'
 import { formatHours } from '../../utils/format'
 import { getGameRarity, parsePlatforms, subKindBadge } from '../../utils/gameMeta'
+import { getGameWatchRecord } from '../../utils/watchHistory'
 
 const props = defineProps<{
   game: GameItem
@@ -24,6 +25,7 @@ watch(
 )
 
 const rarity = computed(() => getGameRarity(props.game.total_duration_sec))
+const watchRecord = computed(() => getGameWatchRecord(props.game.id))
 const platforms = computed(() => parsePlatforms(props.game.platforms, props.game.steam_appid).slice(0, 2))
 
 const genres = computed(() =>
@@ -206,11 +208,19 @@ onUnmounted(() => {
           </span>
         </div>
 
-        <!-- 右上角：仅当有子项/父游戏归属时显示轻量微标 -->
+        <!-- 右上角：上次观看本地徽标 / 子项归属 -->
         <div
-          v-if="(game.children_count && game.children_count > 0) || game.parent"
-          class="absolute top-2 right-2.5 z-10 flex items-center gap-1 max-w-[56%]"
+          v-if="watchRecord || (game.children_count && game.children_count > 0) || game.parent"
+          class="absolute top-2 right-2.5 z-10 flex items-center gap-1 max-w-[62%]"
         >
+          <span
+            v-if="watchRecord"
+            class="px-1.5 py-0.5 rounded bg-sky-950/92 text-[10px] font-semibold text-sky-200 border border-sky-400/45 inline-flex items-center gap-0.5 shrink-0 shadow-sm"
+            :title="`上次看到 ${watchRecord.last_stream_date}`"
+          >
+            <Play class="w-2.5 h-2.5 fill-current text-sky-300" />
+            <span class="font-mono">{{ watchRecord.last_stream_date.slice(5) }}</span>
+          </span>
           <span
             v-if="game.children_count && game.children_count > 0"
             class="px-1.5 py-0.5 rounded bg-slate-950/88 text-[10px] font-medium text-emerald-300 border border-white/12 inline-flex items-center gap-0.5 shrink-0"

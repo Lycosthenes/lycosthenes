@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -16,7 +17,7 @@ import (
 	"biliup-clip/backend/internal/service"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 var safeThumbFilenameRe = regexp.MustCompile(`^[0-9]+_[a-zA-Z0-9_-]+\.jpg$`)
@@ -89,23 +90,6 @@ type rawUnconfirmedDraft struct {
 	draft model.AIDraftSegment
 }
 
-func isUnconfirmedAIDraft(d model.AIDraftSegment) bool {
-	if d.Status == "dismissed" || d.Status == "adopted" || d.AdoptedSegmentUUID != "" {
-		return false
-	}
-	if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-		return false
-	}
-	label := strings.TrimSpace(d.SuggestedName)
-	if label == "" {
-		label = strings.TrimSpace(d.GameName)
-	}
-	if !strings.HasPrefix(label, "未知游戏") {
-		return false
-	}
-	return d.EndTime-d.StartTime >= 30
-}
-
 // collectActiveUnconfirmedDrafts 是全站「待认领未知游戏」的单一真相来源，
 // 同时被 GET /api/v1/unconfirmed-drafts 与 GET /api/v1/site/info 调用，保证列表与导航红点 100% 一致。
 // 会自动排除已被同场次有效人工切片（覆盖率 >= 50% 或剩余 < 60s）覆盖的时间段。
@@ -159,7 +143,7 @@ func (s *Server) collectActiveUnconfirmedDrafts() ([]rawUnconfirmedDraft, map[ui
 		}
 		segs := manualBySess[job.SessionID]
 		for _, d := range drafts {
-			if !isUnconfirmedAIDraft(d) {
+			if !service.IsUnconfirmedAIDraft(d) {
 				continue
 			}
 			if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, segs); covered {
@@ -178,15 +162,6 @@ func (s *Server) syncManualCoveredDraftsForSession(sessionID uint) int {
 	if sessionID == 0 {
 		return 0
 	}
-	var job model.AIAnalysisJob
-	if err := s.db.Where("session_id = ? AND status = ?", sessionID, "done").Order("id DESC").First(&job).Error; err != nil {
-		return 0
-	}
-	var drafts []model.AIDraftSegment
-	if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil || len(drafts) == 0 {
-		return 0
-	}
-
 	var manualSegs []model.Segment
 	s.db.Preload("Game").
 		Where("session_id = ? AND shadow_hidden = ? AND score > ?", sessionID, false, service.HideScoreThreshold).
@@ -213,9 +188,20 @@ func (s *Server) syncManualCoveredDraftsForSession(sessionID uint) int {
 		}
 	}
 
-	resolved := 0
+	resolved := s.syncManualCoveredCommunityRequestsForSession(sessionID, intervals)
+
+	var job model.AIAnalysisJob
+	if err := s.db.Where("session_id = ? AND status = ?", sessionID, "done").Order("id DESC").First(&job).Error; err != nil {
+		return resolved
+	}
+	var drafts []model.AIDraftSegment
+	if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil || len(drafts) == 0 {
+		return resolved
+	}
+
+	aiResolved := 0
 	for i := range drafts {
-		if !isUnconfirmedAIDraft(drafts[i]) {
+		if !service.IsUnconfirmedAIDraft(drafts[i]) {
 			continue
 		}
 		_, _, covered, bestSeg := draftCoveredByManual(drafts[i].StartTime, drafts[i].EndTime, intervals)
@@ -234,14 +220,14 @@ func (s *Server) syncManualCoveredDraftsForSession(sessionID uint) int {
 			drafts[i].SuggestedHeaderImg = g.HeaderImage
 		}
 		drafts[i].Evidence = "已由人工切片覆盖确认"
-		resolved++
+		aiResolved++
 	}
-	if resolved > 0 {
-		if raw, err := json.Marshal(drafts); err == nil {
-			_ = s.db.Model(&model.AIAnalysisJob{}).Where("id = ?", job.ID).Update("drafts_json", string(raw)).Error
+	if aiResolved > 0 {
+		if err := s.collabSvc.UpdateDrafts(job, drafts); err != nil {
+			return resolved
 		}
 	}
-	return resolved
+	return resolved + aiResolved
 }
 
 // backfillManualCoveredDrafts 在服务启动时将历史已被人工切片覆盖的未知游戏草稿一次性同步消解。
@@ -511,143 +497,35 @@ func (s *Server) handleIdentifyUnconfirmedDraft(c *gin.Context) {
 		return
 	}
 
-	var job model.AIAnalysisJob
-	if err := s.db.Where("session_id = ? AND status = ?", uint(sid64), "done").Order("id DESC").First(&job).Error; err != nil {
+	claim := service.DraftClaim{
+		SessionID: uint(sid64), DraftID: draftID, Game: game, SubTag: strings.TrimSpace(req.SubTag),
+		Contributor: *contrib, IPHash: ipHash, Admin: admin,
+	}
+	if strings.HasPrefix(draftID, "u-") {
+		if len([]rune(claim.SubTag)) > 40 {
+			claim.SubTag = string([]rune(claim.SubTag)[:40])
+		}
+		s.identifyCommunityUnconfirmedRequest(c, claim)
+		return
+	}
+
+	created, err := s.collabSvc.ClaimAIDraft(claim)
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该场次的分析记录"})
 		return
-	}
-
-	var drafts []model.AIDraftSegment
-	if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "草稿数据解析失败"})
-		return
-	}
-
-	found := false
-	matchedIdx := -1
-	prevLabel := ""
-	who := strings.TrimSpace(contrib.Nickname)
-	if who == "" {
-		who = "热心观众"
-	}
-	gid := game.ID
-	for i := range drafts {
-		if drafts[i].ID != draftID {
-			continue
-		}
-		if drafts[i].MatchedGameID != nil && *drafts[i].MatchedGameID > 0 {
-			c.JSON(http.StatusConflict, gin.H{"error": "该片段刚被其他观众认领确认过了！"})
-			return
-		}
-		prevLabel = strings.TrimSpace(drafts[i].SuggestedName)
-		if prevLabel == "" {
-			prevLabel = strings.TrimSpace(drafts[i].GameName)
-		}
-		drafts[i].MatchedGameID = &gid
-		drafts[i].MatchSource = "local"
-		drafts[i].GameName = game.Name
-		drafts[i].SuggestedName = game.Name
-		drafts[i].SuggestedNameEN = game.NameEN
-		drafts[i].SuggestedHeaderImg = game.HeaderImage
-		if game.Type == model.GameTypeCategory {
-			drafts[i].Kind = "category"
-		} else {
-			drafts[i].Kind = "game"
-		}
-		drafts[i].SuggestedSteamAppID = game.SteamAppID
-		drafts[i].SuggestedBangumiID = game.BangumiID
-		drafts[i].Confidence = 92
-		if st := strings.TrimSpace(req.SubTag); st != "" && len([]rune(st)) <= 40 {
-			drafts[i].SubTag = st
-		}
-		drafts[i].Evidence = "众包视觉认领确认 (by " + who + " · " + time.Now().Format("01-02") + ")"
-		found = true
-		matchedIdx = i
-		break
-	}
-	if !found {
+	case errors.Is(err, service.ErrDraftMissing):
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到对应待确认片段"})
 		return
-	}
-
-	// 若该场次已存在其他人工切片（主页陈列馆会对已有人工切片的场次跳过 pending AI 草稿），
-	// 同步落库一条正式 Segment 并关联 AdoptedSegmentUUID，确保认领结果 100% 在主页陈列馆可见。
-	var existingHumanCnt int64
-	s.db.Model(&model.Segment{}).
-		Where("session_id = ? AND shadow_hidden = ? AND score > ?", uint(sid64), false, service.HideScoreThreshold).
-		Count(&existingHumanCnt)
-	if existingHumanCnt > 0 && matchedIdx >= 0 {
-		d := &drafts[matchedIdx]
-		if d.EndTime > d.StartTime {
-			voteWeight := computeVoteWeight(contrib.TrustLevel, admin, 1)
-			seg := model.Segment{
-				UUID:         uuid.NewString(),
-				SessionID:    uint(sid64),
-				BVID:         job.BVID,
-				StartTime:    d.StartTime,
-				EndTime:      d.EndTime,
-				GameID:       game.ID,
-				SubTag:       d.SubTag,
-				Note:         "众包帮认同步入库",
-				SubmitterID:  pubUserID,
-				Upvotes:      1,
-				Downvotes:    0,
-				Score:        voteWeight,
-				Locked:       admin,
-				ShadowHidden: false,
-			}
-			if err := s.db.Create(&seg).Error; err == nil {
-				_ = s.db.Create(&model.SegmentVote{
-					SegmentUUID:  seg.UUID,
-					UserID:       pubUserID,
-					Direction:    1,
-					Weight:       voteWeight,
-					IPHash:       ipHash,
-					ShadowHidden: false,
-				}).Error
-				d.Status = "adopted"
-				d.AdoptedSegmentUUID = seg.UUID
-				s.consensus.InvalidateSession(uint(sid64))
-			}
-		}
-	}
-
-	updatedBytes, err := json.Marshal(drafts)
-	if err != nil {
+	case errors.Is(err, service.ErrDraftChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": "该场次的待确认片段已更新，请刷新后重试"})
+		return
+	case err != nil:
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	job.DraftsJSON = string(updatedBytes)
-	if err := s.db.Save(&job).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	// 写入众包认领审核流水，便于本机后台复查与一键精准撤回
-	if matchedIdx >= 0 {
-		d := drafts[matchedIdx]
-		_ = s.db.Create(&model.UnconfirmedClaimLog{
-			SessionID:          uint(sid64),
-			DraftID:            draftID,
-			PrevLabel:          prevLabel,
-			StartTime:          d.StartTime,
-			EndTime:            d.EndTime,
-			GameID:             game.ID,
-			GameName:           game.Name,
-			SubTag:             d.SubTag,
-			AdoptedSegmentUUID: d.AdoptedSegmentUUID,
-			SubmitterID:        pubUserID,
-			Nickname:           contrib.Nickname,
-			IPHash:             ipHash,
-			Status:             "active",
-		}).Error
-	}
-
-	contrib.TotalSegments++
-	contrib.Reputation += 2
-	_ = s.db.Save(contrib).Error
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
+	if created {
+		s.consensus.InvalidateSession(claim.SessionID)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

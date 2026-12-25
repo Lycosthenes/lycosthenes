@@ -12,6 +12,7 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  notifyFeedbackSubmitted,
   type FeedbackCategory,
   type GameAppearance,
   type PublicFeedbackItem,
@@ -203,12 +204,14 @@ async function handleSubmit() {
     }
     const res = await api.submitFeedback({
       session_id: props.appearance.session_id,
+      game_id: props.appearance.game_id || undefined,
       bvid: props.appearance.primary_bvid || '',
       segment_uuid: props.appearance.segment_uuid,
       category: selectedCategory.value,
       message: trimmedMsg,
       nickname: nick,
     })
+    notifyFeedbackSubmitted()
 
     const created: PublicFeedbackItem = res.public_feedback || {
       id: res.feedback.id,

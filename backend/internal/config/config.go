@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // BackupSourceConfig 描述单个第三方录播备份 UP 主的同步与解析策略
@@ -93,7 +94,42 @@ type SourcesConfig struct {
 	BackupSources    []BackupSourceConfig `json:"backup_sources"`
 }
 
+// SourcesRuntimeSnapshot 是数据源配置在某一时刻的一致性只读副本，含兼容旧字段的派生值
+type SourcesRuntimeSnapshot struct {
+	TargetUPMID       int64
+	TargetUPName      string
+	OfficialSeriesID  int64
+	BackupUPMID       int64
+	BackupUPName      string
+	BackupTitleFilter string
+	BackupSources     []BackupSourceConfig
+}
+
+func cloneBackupSource(src BackupSourceConfig) BackupSourceConfig {
+	cp := src
+	if len(src.TitleExclude) > 0 {
+		cp.TitleExclude = append([]string(nil), src.TitleExclude...)
+	}
+	if len(src.ExcludeSeriesIDs) > 0 {
+		cp.ExcludeSeriesIDs = append([]int64(nil), src.ExcludeSeriesIDs...)
+	}
+	return cp
+}
+
+func cloneBackupSources(in []BackupSourceConfig) []BackupSourceConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]BackupSourceConfig, len(in))
+	for i := range in {
+		out[i] = cloneBackupSource(in[i])
+	}
+	return out
+}
+
 type Config struct {
+	sourcesMu sync.RWMutex
+
 	Port              string
 	AdminPort         string
 	AdminBindHost     string
@@ -137,19 +173,23 @@ func (c *Config) EffectiveDataDir() string {
 	return "./data"
 }
 
-// ApplySourcesConfig 在运行期将后台热配置的数据源同步应用到内存配置
+// ApplySourcesConfig 在运行期将后台热配置的数据源同步应用到内存配置（并发安全）
 func (c *Config) ApplySourcesConfig(sc SourcesConfig) {
 	if c == nil {
 		return
 	}
+	cloned := cloneBackupSources(sc.BackupSources)
+	c.sourcesMu.Lock()
+	defer c.sourcesMu.Unlock()
+
 	c.TargetUPMID = sc.TargetUPMID
 	c.TargetUPName = strings.TrimSpace(sc.TargetUPName)
 	c.OfficialSeriesID = sc.OfficialSeriesID
-	c.BackupSources = append([]BackupSourceConfig(nil), sc.BackupSources...)
-	if len(sc.BackupSources) > 0 {
-		c.BackupUPMID = sc.BackupSources[0].MID
-		c.BackupUPName = sc.BackupSources[0].Name
-		c.BackupTitleFilter = sc.BackupSources[0].TitleInclude
+	c.BackupSources = cloned
+	if len(cloned) > 0 {
+		c.BackupUPMID = cloned[0].MID
+		c.BackupUPName = cloned[0].Name
+		c.BackupTitleFilter = cloned[0].TitleInclude
 	} else {
 		c.BackupUPMID = 0
 		c.BackupUPName = ""
@@ -157,26 +197,102 @@ func (c *Config) ApplySourcesConfig(sc SourcesConfig) {
 	}
 }
 
-// SnapshotSourcesConfig 返回当前生效的数据源配置快照
+// SnapshotSourcesConfig 返回当前生效的数据源配置深拷贝快照（并发安全）
 func (c *Config) SnapshotSourcesConfig() SourcesConfig {
 	if c == nil {
 		return SourcesConfig{}
 	}
+	c.sourcesMu.RLock()
+	defer c.sourcesMu.RUnlock()
+
 	return SourcesConfig{
 		TargetUPMID:      c.TargetUPMID,
 		TargetUPName:     c.TargetUPName,
 		OfficialSeriesID: c.OfficialSeriesID,
-		BackupSources:    append([]BackupSourceConfig(nil), c.BackupSources...),
+		BackupSources:    cloneBackupSources(c.BackupSources),
 	}
 }
 
+// SnapshotRuntimeSources 返回含兼容字段在内的完整数据源运行时快照（并发安全）
+func (c *Config) SnapshotRuntimeSources() SourcesRuntimeSnapshot {
+	if c == nil {
+		return SourcesRuntimeSnapshot{}
+	}
+	c.sourcesMu.RLock()
+	defer c.sourcesMu.RUnlock()
+
+	cloned := cloneBackupSources(c.BackupSources)
+	backupMID := c.BackupUPMID
+	backupName := c.BackupUPName
+	backupFilter := c.BackupTitleFilter
+	if len(cloned) > 0 && backupMID == 0 {
+		backupMID = cloned[0].MID
+		backupName = cloned[0].Name
+		backupFilter = cloned[0].TitleInclude
+	}
+	return SourcesRuntimeSnapshot{
+		TargetUPMID:       c.TargetUPMID,
+		TargetUPName:      c.TargetUPName,
+		OfficialSeriesID:  c.OfficialSeriesID,
+		BackupUPMID:       backupMID,
+		BackupUPName:      backupName,
+		BackupTitleFilter: backupFilter,
+		BackupSources:     cloned,
+	}
+}
+
+// EffectiveBackupSources 返回当前生效的第三方录播源列表副本（若仅配置了旧版 BackupUPMID 则自动合成一条，并发安全）
+func (c *Config) EffectiveBackupSources() []BackupSourceConfig {
+	if c == nil {
+		return nil
+	}
+	c.sourcesMu.RLock()
+	defer c.sourcesMu.RUnlock()
+
+	if len(c.BackupSources) > 0 {
+		return cloneBackupSources(c.BackupSources)
+	}
+	if c.BackupUPMID > 0 {
+		return []BackupSourceConfig{{
+			ID:             "primary_backup",
+			MID:            c.BackupUPMID,
+			Name:           c.BackupUPName,
+			ShortName:      c.BackupUPName,
+			ListType:       1,
+			BizID:          c.BackupUPMID,
+			TitleInclude:   c.BackupTitleFilter,
+			TitleExclude:   []string{"合集", "切片"},
+			VariantMode:    "default_danmaku",
+			ParserProfile:  "recorder_ymd_hms",
+			Priority:       10,
+			MinDurationSec: 60,
+		}}
+	}
+	return nil
+}
+
+// TargetUPNameSnapshot 并发安全读取目标主播名称
+func (c *Config) TargetUPNameSnapshot() string {
+	if c == nil {
+		return ""
+	}
+	c.sourcesMu.RLock()
+	defer c.sourcesMu.RUnlock()
+	return c.TargetUPName
+}
+
+// FindBackupSourceByMID 按 MID 查找第三方录播源并返回独立副本，避免暴露内部切片指针（并发安全）
 func (c *Config) FindBackupSourceByMID(mid int64) *BackupSourceConfig {
 	if c == nil || mid <= 0 {
 		return nil
 	}
+	c.sourcesMu.RLock()
+	defer c.sourcesMu.RUnlock()
+
 	for i := range c.BackupSources {
 		if c.BackupSources[i].MID == mid {
-			return &c.BackupSources[i]
+			cp := cloneBackupSource(c.BackupSources[i])
+			return &cp
 		}
 	}
 	return nil

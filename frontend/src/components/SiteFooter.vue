@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted } from 'vue'
 import { ExternalLink } from 'lucide-vue-next'
-import { api, type BackupSourceInfo, type SiteInfo } from '../api/client'
+import type { BackupSourceInfo } from '../api/client'
+import { useSiteStore } from '../stores/appStore'
 import { buildBiliSpaceLink } from '../utils/biliLink'
 
-const siteInfo = ref<SiteInfo | null>(null)
+const { siteInfo, ensureSiteInfo } = useSiteStore()
 
 const officialSource = computed(() => {
   const mid = siteInfo.value?.target_up_mid || 0
@@ -23,12 +24,8 @@ const backupSources = computed<BackupSourceInfo[]>(() => {
   return []
 })
 
-onMounted(async () => {
-  try {
-    siteInfo.value = await api.getSiteInfo()
-  } catch {
-    // 静默使用默认来源列表
-  }
+onMounted(() => {
+  void ensureSiteInfo()
 })
 </script>
 

@@ -64,6 +64,8 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 		&model.GameIDRedirect{},
 		&model.SystemAlert{},
 		&model.SyncTaskRun{},
+		&model.UIPreferenceStat{},
+		&model.UnconfirmedRequest{},
 	); err != nil {
 		return nil, err
 	}

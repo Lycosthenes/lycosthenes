@@ -6,13 +6,14 @@ import (
 	"net/url"
 	"strings"
 
+	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/database"
 	"biliup-clip/backend/internal/pkg/bilibili"
 
 	"github.com/gin-gonic/gin"
 )
 
-const SettingKeyBiliCookie = "bili_cookie"
+const SettingKeyBiliCookie = bootstrap.SettingKeyBiliCookie
 
 func proxyNavFace(info *bilibili.NavUserInfo) *bilibili.NavUserInfo {
 	if info == nil {

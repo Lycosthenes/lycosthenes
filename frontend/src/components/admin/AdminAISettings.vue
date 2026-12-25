@@ -38,6 +38,7 @@ const emit = defineEmits<{
 const loading = ref(true)
 const savingAI = ref(false)
 const testingAI = ref(false)
+const testingAssistAI = ref(false)
 const resettingBreaker = ref(false)
 const savingChannels = ref(false)
 const testingChannels = ref(false)
@@ -50,6 +51,12 @@ const aiForm = ref<AdminAIConfig>({
   model: 'gpt-4o-mini',
   custom_prompt: '',
   timeout_sec: 360,
+  assist_provider: '',
+  assist_base_url: '',
+  assist_api_key: '',
+  assist_model: '',
+  assist_min_confidence: 65,
+  assist_on_low_res: true,
   auto_tag_enabled: false,
   auto_tag_max_per_day: 3,
   daily_max_jobs: 5,
@@ -66,8 +73,11 @@ const aiForm = ref<AdminAIConfig>({
 })
 const hasAPIKey = ref(false)
 const apiKeyMasked = ref('')
+const hasAssistAPIKey = ref(false)
+const assistAPIKeyMasked = ref('')
 const usage = ref<AIQuotaSnapshot | null>(null)
 const aiTestResult = ref<AITestResult | null>(null)
+const assistTestResult = ref<AITestResult | null>(null)
 
 const alerts = ref<SystemAlertItem[]>([])
 const unackedCount = ref(0)
@@ -101,6 +111,23 @@ function applyPreset(p: (typeof MODEL_PRESETS)[number]) {
   aiForm.value.currency = p.currency
 }
 
+const ASSIST_PRESETS = MODEL_PRESETS.filter((p) => p.provider === 'openai' || p.provider === 'anthropic')
+
+function applyAssistPreset(p: (typeof ASSIST_PRESETS)[number]) {
+  aiForm.value.assist_provider = p.provider as 'openai' | 'anthropic'
+  aiForm.value.assist_base_url = p.base_url
+  aiForm.value.assist_model = p.model
+  aiForm.value.assist_min_confidence = aiForm.value.assist_min_confidence || 65
+  aiForm.value.assist_on_low_res = true
+  aiForm.value.input_price_per_1m = p.inPrice
+  aiForm.value.output_price_per_1m = p.outPrice
+  aiForm.value.currency = p.currency
+}
+
+const hasActiveAssist = computed(() => {
+  return aiForm.value.provider === 'external' && (aiForm.value.assist_provider === 'openai' || aiForm.value.assist_provider === 'anthropic')
+})
+
 const statusBadge = computed(() => {
   const st = usage.value?.status || 'disabled'
   if (st === 'blocked') return { label: '已熔断 / 达上限', cls: 'bg-rose-500/20 border-rose-500/40 text-rose-300' }
@@ -131,9 +158,20 @@ async function loadAll() {
       api.admin.getAlertChannels(),
       api.admin.getSourcesConfig(),
     ])
-    aiForm.value = { ...aiRes.config, api_key: '' }
+    aiForm.value = {
+      ...aiRes.config,
+      api_key: '',
+      assist_api_key: '',
+      assist_provider: aiRes.config.assist_provider || '',
+      assist_base_url: aiRes.config.assist_base_url || '',
+      assist_model: aiRes.config.assist_model || '',
+      assist_min_confidence: aiRes.config.assist_min_confidence || 65,
+      assist_on_low_res: Boolean(aiRes.config.assist_on_low_res),
+    }
     hasAPIKey.value = Boolean(aiRes.config.has_api_key)
     apiKeyMasked.value = aiRes.config.api_key_masked || ''
+    hasAssistAPIKey.value = Boolean(aiRes.config.has_assist_api_key)
+    assistAPIKeyMasked.value = aiRes.config.assist_api_key_masked || ''
     usage.value = aiRes.usage
     alerts.value = alertRes.alerts || []
     unackedCount.value = alertRes.unacked_count || 0
@@ -154,18 +192,37 @@ async function loadAll() {
   }
 }
 
-async function saveAIConfig(clearKey = false) {
+async function saveAIConfig(clearKey = false, clearAssistKey = false) {
   savingAI.value = true
   try {
     const res = await api.admin.patchAIConfig({
       ...aiForm.value,
       clear_api_key: clearKey,
+      clear_assist_api_key: clearAssistKey,
     })
-    aiForm.value = { ...res.config, api_key: '' }
+    aiForm.value = {
+      ...res.config,
+      api_key: '',
+      assist_api_key: '',
+      assist_provider: res.config.assist_provider || '',
+      assist_base_url: res.config.assist_base_url || '',
+      assist_model: res.config.assist_model || '',
+      assist_min_confidence: res.config.assist_min_confidence || 65,
+      assist_on_low_res: Boolean(res.config.assist_on_low_res),
+    }
     hasAPIKey.value = Boolean(res.config.has_api_key)
     apiKeyMasked.value = res.config.api_key_masked || ''
+    hasAssistAPIKey.value = Boolean(res.config.has_assist_api_key)
+    assistAPIKeyMasked.value = res.config.assist_api_key_masked || ''
     usage.value = res.usage
-    emit('toast', { type: 'ok', text: clearKey ? '已清除 API Key 并保存配置' : 'AI 引擎与预算配置已保存并热生效' })
+    emit('toast', {
+      type: 'ok',
+      text: clearKey
+        ? '已清除主引擎 API Key 并保存配置'
+        : clearAssistKey
+          ? '已清除辅助 LLM API Key 并保存配置'
+          : 'AI 引擎与协同配置已保存并热生效',
+    })
     emit('changed')
   } catch (e: any) {
     emit('toast', { type: 'err', text: e?.message || '保存 AI 配置失败' })
@@ -178,15 +235,33 @@ async function runAITest() {
   testingAI.value = true
   aiTestResult.value = null
   try {
-    aiTestResult.value = await api.admin.testAI({ ...aiForm.value })
+    aiTestResult.value = await api.admin.testAI({ ...aiForm.value }, 'primary')
     emit('toast', {
       type: aiTestResult.value.ok ? 'ok' : 'err',
-      text: aiTestResult.value.ok ? `连通成功 (${aiTestResult.value.latency_ms}ms)` : aiTestResult.value.message,
+      text: aiTestResult.value.ok ? `主引擎连通成功 (${aiTestResult.value.latency_ms}ms)` : aiTestResult.value.message,
     })
   } catch (e: any) {
     emit('toast', { type: 'err', text: e?.message || '测试请求失败' })
   } finally {
     testingAI.value = false
+  }
+}
+
+async function runAssistAITest() {
+  testingAssistAI.value = true
+  assistTestResult.value = null
+  try {
+    assistTestResult.value = await api.admin.testAI({ ...aiForm.value }, 'assist')
+    emit('toast', {
+      type: assistTestResult.value.ok ? 'ok' : 'err',
+      text: assistTestResult.value.ok
+        ? `辅助 LLM 连通成功 (${assistTestResult.value.latency_ms}ms)`
+        : assistTestResult.value.message,
+    })
+  } catch (e: any) {
+    emit('toast', { type: 'err', text: e?.message || '测试辅助 LLM 失败' })
+  } finally {
+    testingAssistAI.value = false
   }
 }
 
@@ -430,7 +505,7 @@ onMounted(() => {
               />
             </div>
             <p class="text-[11px] text-slate-500">
-              {{ usage.provider === 'external' ? 'External 外部引擎免计 Token 限额' : `日占比 ${usage.percents.daily_tokens}% · 月占比 ${usage.percents.monthly_tokens}%` }}
+              {{ usage.provider === 'external' && !hasActiveAssist ? 'External 外部引擎免计 Token 限额' : `日占比 ${usage.percents.daily_tokens}% · 月占比 ${usage.percents.monthly_tokens}%` }}
             </p>
           </div>
 
@@ -449,7 +524,7 @@ onMounted(() => {
               />
             </div>
             <p class="text-[11px] text-slate-500">
-              {{ usage.provider === 'external' ? 'External 外部引擎免计费用限额' : `日预算占比 ${usage.percents.daily_budget}% · 月预算占比 ${usage.percents.monthly_budget}%` }}
+              {{ usage.provider === 'external' && !hasActiveAssist ? 'External 外部引擎免计费用限额' : `日预算占比 ${usage.percents.daily_budget}% · 月预算占比 ${usage.percents.monthly_budget}%` }}
             </p>
           </div>
         </div>
@@ -564,7 +639,130 @@ onMounted(() => {
           </label>
         </div>
 
-        <label v-if="aiForm.provider === 'openai' || aiForm.provider === 'anthropic'" class="block space-y-1 text-xs">
+        <!-- 引擎 + LLM 级联协同配置（当主引擎为 external 时可选挂接辅助视觉模型） -->
+        <div
+          v-if="aiForm.provider === 'external'"
+          class="rounded-xl bg-violet-950/20 border border-violet-500/30 p-4 space-y-3 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p class="font-bold text-violet-200">⚡ 引擎 + LLM 级联协同（辅助视觉大模型，可选）</p>
+              <p class="text-[11px] text-slate-400 mt-0.5">
+                本地引擎全高置信时 $0 直出；遇到未知/低置信段仅抽 4~5 帧交辅助 LLM 定向补盲（保留 ±5s 边界）；遇到 160×90 低清老录播可自动直连辅助 LLM 防误判。
+              </p>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="p in ASSIST_PRESETS"
+                :key="p.label"
+                @click="applyAssistPreset(p)"
+                type="button"
+                class="px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-violet-900/50 text-[11px] text-slate-300 cursor-pointer"
+              >
+                {{ p.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+            <label class="space-y-1">
+              <span class="text-slate-400">辅助视觉 LLM</span>
+              <select
+                v-model="aiForm.assist_provider"
+                class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100"
+              >
+                <option value="">关闭（仅本地引擎 $0）</option>
+                <option value="openai">OpenAI 兼容多模态</option>
+                <option value="anthropic">Anthropic Claude</option>
+              </select>
+            </label>
+
+            <label v-if="hasActiveAssist" class="space-y-1 md:col-span-2">
+              <span class="text-slate-400">辅助 LLM Base URL（留空使用官方默认）</span>
+              <input
+                v-model="aiForm.assist_base_url"
+                type="text"
+                placeholder="https://api.openai.com/v1"
+                class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+              />
+            </label>
+
+            <label v-if="hasActiveAssist" class="space-y-1">
+              <span class="text-slate-400">辅助模型 Model</span>
+              <input
+                v-model="aiForm.assist_model"
+                type="text"
+                placeholder="gpt-4o-mini"
+                class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+              />
+            </label>
+
+            <label v-if="hasActiveAssist" class="space-y-1 md:col-span-2">
+              <span class="text-slate-400">
+                辅助 LLM API Key
+                <span v-if="hasAssistAPIKey" class="text-emerald-400 ml-1">（已保存：{{ assistAPIKeyMasked }}，留空保持不变）</span>
+              </span>
+              <div class="flex gap-1.5">
+                <input
+                  v-model="aiForm.assist_api_key"
+                  type="password"
+                  autocomplete="new-password"
+                  :placeholder="hasAssistAPIKey ? '留空保留现有密钥，输入新值覆盖' : 'sk-...'"
+                  class="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+                />
+                <button
+                  v-if="hasAssistAPIKey"
+                  @click="saveAIConfig(false, true)"
+                  type="button"
+                  class="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-rose-900/50 text-slate-300 hover:text-rose-200 cursor-pointer"
+                  title="清空已保存的辅助 LLM Key"
+                >
+                  清空
+                </button>
+              </div>
+            </label>
+
+            <label v-if="hasActiveAssist" class="space-y-1">
+              <span class="text-slate-400">触发补盲置信度阈值 (&lt; N)</span>
+              <input
+                v-model.number="aiForm.assist_min_confidence"
+                type="number"
+                min="30"
+                max="95"
+                class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100 font-mono"
+              />
+            </label>
+
+            <div v-if="hasActiveAssist" class="flex items-end">
+              <button
+                @click="runAssistAITest"
+                :disabled="testingAssistAI"
+                type="button"
+                class="w-full px-3 py-2 rounded-xl bg-violet-900/40 hover:bg-violet-800/60 border border-violet-500/40 disabled:opacity-50 text-xs font-semibold text-violet-200 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Loader2 v-if="testingAssistAI" class="w-3.5 h-3.5 animate-spin" />
+                <Plug v-else class="w-3.5 h-3.5 text-violet-300" />
+                测试辅助 LLM
+              </button>
+            </div>
+          </div>
+
+          <div v-if="hasActiveAssist" class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <label class="inline-flex items-center gap-2 text-slate-200 cursor-pointer">
+              <input v-model="aiForm.assist_on_low_res" type="checkbox" class="rounded accent-violet-500" />
+              <span>检测到 160×90 低清历史录播雪碧图时，自动直连辅助 LLM（避免跨分辨率域偏移误判）</span>
+            </label>
+            <div
+              v-if="assistTestResult"
+              class="text-xs px-2.5 py-1 rounded-lg border"
+              :class="assistTestResult.ok ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'"
+            >
+              {{ assistTestResult.ok ? '✓' : '✗' }} {{ assistTestResult.message }} ({{ assistTestResult.latency_ms }}ms)
+            </div>
+          </div>
+        </div>
+
+        <label v-if="aiForm.provider === 'openai' || aiForm.provider === 'anthropic' || hasActiveAssist" class="block space-y-1 text-xs">
           <span class="text-slate-400">可选：自定义 Prompt 补充（主播常用黑话、特定整合包名、常玩小众游戏提示）</span>
           <textarea
             v-model="aiForm.custom_prompt"

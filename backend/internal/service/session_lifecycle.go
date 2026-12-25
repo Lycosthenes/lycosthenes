@@ -268,18 +268,19 @@ func ComputeSessionCompleteness(sess *model.StreamSession, now time.Time, policy
 			officialDur += v.Duration
 		} else {
 			hasThirdParty = true
-			if v.Duration > tpMaxDur {
-				tpMaxDur = v.Duration
+			tpSpan := int(v.OffsetSec) + v.Duration
+			if tpSpan > tpMaxDur {
+				tpMaxDur = tpSpan
 			}
 			if v.Variant == model.VariantClean {
 				hasClean = true
-				if v.Duration > cleanDur {
-					cleanDur = v.Duration
+				if tpSpan > cleanDur {
+					cleanDur = tpSpan
 				}
 			} else if v.Variant == model.VariantDanmaku {
 				hasDanmaku = true
-				if v.Duration > danmakuDur {
-					danmakuDur = v.Duration
+				if tpSpan > danmakuDur {
+					danmakuDur = tpSpan
 				}
 			}
 		}
@@ -299,8 +300,14 @@ func ComputeSessionCompleteness(sess *model.StreamSession, now time.Time, policy
 		return model.SessionCompletenessLiveUpdating, "开播 18 小时内，等待官方回放与第三方双流同步齐备"
 	}
 
-	// 3. 有第三方但无官方：按宽限期区分「待官方发布」与「确认无官方回放」
+	// 3. 有第三方但无官方：
+	//    - 早于官方开档日（2021-09-02）的历史录播天然无官方回放，归为「历史录播归档」；
+	//    - 2021-09-02 及之后按宽限期区分「待官方发布」与「确认无官方回放」。
 	if !hasOfficial && hasThirdParty {
+		sd := strings.TrimSpace(sess.StreamDate)
+		if sd != "" && sd < model.HistoricalOfficialStartDate {
+			return model.SessionCompletenessHistoricalArchive, "早期历史录播归档（官方回放始于 2021-09-02）"
+		}
 		if age < graceDur {
 			return model.SessionCompletenessWaitingOfficial, fmt.Sprintf("已有第三方录播，等待官方回放发布（%dh 宽限期内）", policy.MissingGraceHours)
 		}

@@ -9,8 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"biliup-clip/backend/internal/api"
-	"biliup-clip/backend/internal/config"
+	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/database"
 	"biliup-clip/backend/internal/model"
 	"biliup-clip/backend/internal/pkg/bilibili"
@@ -104,22 +103,17 @@ func main() {
 	runOfficial := *syncOfficial && (srcArg == "all" || srcArg == "official")
 	runBackup := *syncBackup && (srcArg != "official")
 
-	cfg := config.Load()
-	cfg.PureDataMode = false
-
-	db, err := database.Init(cfg)
+	rt, err := bootstrap.InitRuntime(bootstrap.Options{
+		ForceDirectBili: true,
+		LogPrefix:       "[history-sync]",
+	})
 	if err != nil {
-		log.Fatalf("[history-sync] init db failed: %v", err)
+		log.Fatalf("[history-sync] init runtime failed: %v", err)
 	}
-	api.LoadPersistedSourcesConfig(db, cfg)
-
-	cookie := database.GetSetting(db, api.SettingKeyBiliCookie)
-	if cookie == "" {
-		cookie = cfg.BiliCookie
-	}
-	biliClient := bilibili.NewClient(cookie)
-	consensusSvc := service.NewConsensusService(db)
-	syncSvc := service.NewStreamSyncService(cfg, db, biliClient, consensusSvc)
+	cfg := rt.Config
+	db := rt.DB
+	biliClient := rt.BiliClient
+	syncSvc := rt.SyncSvc
 
 	// Preload existing BVIDs for fast O(1) skip
 	var existingBVIDs []string

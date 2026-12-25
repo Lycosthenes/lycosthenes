@@ -47,6 +47,7 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 		}
 		c.JSON(http.StatusOK, gin.H{
 			"segments":       segs,
+			"feedbacks":      s.loadPublicFeedbacksForSession(uint(sid)),
 			"my_votes":       s.loadMyVotesMap(pubUserID, segs),
 			"my_pub_user_id": pubUserID,
 		})
@@ -84,6 +85,7 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 				"offset_sec":       0,
 				"total_pages":      0,
 				"total_duration":   0,
+				"parts":            []any{},
 				"segments":         []model.Segment{},
 				"session_segments": []any{},
 				"page_segments":    []any{},
@@ -126,69 +128,85 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 			})
 		}
 
-		// 若本场尚无人工正式入库切片，回退投影最新视觉/AI 分段结果，同时覆盖全本场列表与当前分P进度条
-		if len(canonical) == 0 {
-			var latestJob model.AIAnalysisJob
-			if err := s.db.Where("session_id = ? AND status = ?", video.SessionID, service.AIJobStatusDone).
-				Order("id DESC").First(&latestJob).Error; err == nil && latestJob.DraftsJSON != "" {
-				var drafts []model.AIDraftSegment
-				if json.Unmarshal([]byte(latestJob.DraftsJSON), &drafts) == nil {
-					gameIDs := make([]uint, 0, len(drafts))
-					for _, d := range drafts {
-						if d.Status != service.AIDraftStatusDismissed && d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-							gameIDs = append(gameIDs, *d.MatchedGameID)
-						}
+		manualIntervals := make([]timeInterval, 0, len(segs))
+		for _, seg := range segs {
+			manualIntervals = append(manualIntervals, timeInterval{
+				start:  seg.StartTime,
+				end:    seg.EndTime,
+				uuid:   seg.UUID,
+				gameID: seg.GameID,
+			})
+		}
+
+		// 合并投影最新视觉/AI 分段结果：人工切片优先，未被人工覆盖的 AI 草稿自动补齐空白区间，避免部分人工切片遮挡油猴全本场进度条
+		var latestJob model.AIAnalysisJob
+		if err := s.db.Where("session_id = ? AND status = ?", video.SessionID, service.AIJobStatusDone).
+			Order("id DESC").First(&latestJob).Error; err == nil && latestJob.DraftsJSON != "" {
+			var drafts []model.AIDraftSegment
+			if json.Unmarshal([]byte(latestJob.DraftsJSON), &drafts) == nil {
+				gameIDs := make([]uint, 0, len(drafts))
+				for _, d := range drafts {
+					if d.Status != service.AIDraftStatusDismissed && d.MatchedGameID != nil && *d.MatchedGameID > 0 {
+						gameIDs = append(gameIDs, *d.MatchedGameID)
 					}
-					gameMap := make(map[uint]model.Game)
-					if len(gameIDs) > 0 {
-						var games []model.Game
-						s.db.Where("id IN ?", gameIDs).Find(&games)
-						for _, g := range games {
-							gameMap[g.ID] = g
-						}
+				}
+				gameMap := make(map[uint]model.Game)
+				if len(gameIDs) > 0 {
+					var games []model.Game
+					s.db.Where("id IN ?", gameIDs).Find(&games)
+					for _, g := range games {
+						gameMap[g.ID] = g
 					}
-					for _, d := range drafts {
-						if d.Status == service.AIDraftStatusDismissed || d.EndTime <= d.StartTime+1 {
+				}
+				for _, d := range drafts {
+					if d.Status == service.AIDraftStatusDismissed || d.EndTime <= d.StartTime+1 {
+						continue
+					}
+					if len(manualIntervals) > 0 {
+						if d.Status == service.AIDraftStatusAdopted {
 							continue
 						}
-						gName := d.SuggestedName
-						if gName == "" {
-							gName = d.GameName
+						if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, manualIntervals); covered {
+							continue
 						}
-						gColor := "#8b5cf6"
-						var gPtr *model.Game
-						var gid uint
-						if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-							gid = *d.MatchedGameID
-							if g, ok := gameMap[gid]; ok {
-								gCopy := g
-								gPtr = &gCopy
-								gName = g.Name
-								if g.Color != "" {
-									gColor = g.Color
-								}
+					}
+					gName := d.SuggestedName
+					if gName == "" {
+						gName = d.GameName
+					}
+					gColor := "#8b5cf6"
+					var gPtr *model.Game
+					var gid uint
+					if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
+						gid = *d.MatchedGameID
+						if g, ok := gameMap[gid]; ok {
+							gCopy := g
+							gPtr = &gCopy
+							gName = g.Name
+							if g.Color != "" {
+								gColor = g.Color
 							}
 						}
-						if gName == "" {
-							gName = "未知游戏（待确认）"
-						}
-						canonical = append(canonical, canonicalSeg{
-							Segment: model.Segment{
-								UUID:      "ai-" + d.ID,
-								SessionID: video.SessionID,
-								BVID:      video.BVID,
-								StartTime: d.StartTime,
-								EndTime:   d.EndTime,
-								GameID:    gid,
-								Game:      gPtr,
-								SubTag:    d.SubTag,
-								Note:      "视觉自动分段",
-							},
-							GameName:  gName,
-							GameColor: gColor,
-							IsAIDraft: true,
-						})
 					}
+					if gName == "" {
+						gName = "未知游戏（待确认）"
+					}
+					canonical = append(canonical, canonicalSeg{
+						Segment: model.Segment{
+							UUID:      "ai-" + d.ID,
+							SessionID: video.SessionID,
+							BVID:      video.BVID,
+							StartTime: d.StartTime,
+							EndTime:   d.EndTime,
+							GameID:    gid,
+							Game:      gPtr,
+							SubTag:    d.SubTag,
+							Note:      "视觉自动分段",
+						},
+						GameName:  gName,
+						GameColor: gColor,
+						IsAIDraft: true,
+					})
 				}
 			}
 		}
@@ -246,13 +264,31 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 			}
 		}
 
+		type lightPart struct {
+			Page        int   `json:"page"`
+			CID         int64 `json:"cid,omitempty"`
+			StartOffset int   `json:"start_offset"`
+			Duration    int   `json:"duration"`
+		}
+		lightParts := make([]lightPart, 0, len(video.Parts))
+		for _, p := range video.Parts {
+			lightParts = append(lightParts, lightPart{
+				Page:        p.Page,
+				CID:         p.CID,
+				StartOffset: p.StartOffset,
+				Duration:    p.Duration,
+			})
+		}
+
 		resp := gin.H{
 			"registered":       true,
 			"session_id":       video.SessionID,
 			"offset_sec":       video.OffsetSec,
 			"total_pages":      len(video.Parts),
 			"total_duration":   math.Round(totalDuration),
+			"parts":            lightParts,
 			"segments":         segs,
+			"feedbacks":        s.loadPublicFeedbacksForSession(video.SessionID),
 			"session_segments": sessionProjected,
 			"my_votes":         myVotes,
 		}
@@ -432,17 +468,18 @@ type lazyVideoMeta struct {
 }
 
 type createSegmentReq struct {
-	SessionID   uint           `json:"session_id"`
-	BVID        string         `json:"bvid"`
-	CID         int64          `json:"cid"`
-	StartTime   float64        `json:"start_time"` // 场次基准时间轴秒数 T_stream
-	EndTime     float64        `json:"end_time" binding:"required"`
-	GameID      uint           `json:"game_id" binding:"required"`
-	SubTag      string         `json:"sub_tag"` // 结构化模式/活动快捷标签
-	Note        string         `json:"note"`
-	Nickname    string         `json:"nickname"`
-	ReplaceUUID string         `json:"replace_uuid,omitempty"` // 若指定且属于本人未锁定片段，原地放行更新游戏/起止时间
-	VideoMeta   *lazyVideoMeta `json:"video_meta,omitempty"`   // 客户端直拉全新视频时附带的轻量元数据（Lazy Upsert）
+	SessionID          uint           `json:"session_id"`
+	BVID               string         `json:"bvid"`
+	CID                int64          `json:"cid"`
+	StartTime          float64        `json:"start_time"` // 场次基准时间轴秒数 T_stream
+	EndTime            float64        `json:"end_time" binding:"required"`
+	GameID             uint           `json:"game_id" binding:"required"`
+	SubTag             string         `json:"sub_tag"` // 结构化模式/活动快捷标签
+	Note               string         `json:"note"`
+	Nickname           string         `json:"nickname"`
+	ReplaceUUID        string         `json:"replace_uuid,omitempty"`         // 若指定且属于本人未锁定片段，原地放行更新游戏/起止时间
+	ResolvesFeedbackID uint           `json:"resolves_feedback_id,omitempty"` // 从协作广场/纠错卡片跳转至工作台修正时附带，用于自动联动结单或挂起待核验
+	VideoMeta          *lazyVideoMeta `json:"video_meta,omitempty"`           // 客户端直拉全新视频时附带的轻量元数据（Lazy Upsert）
 }
 
 func segmentIntervalOverlapRatio(s1, e1, s2, e2 float64) float64 {
@@ -567,7 +604,7 @@ func (s *Server) handleCreateSegment(c *gin.Context) {
 		return
 	}
 
-	voteWeight := computeVoteWeight(contrib.TrustLevel, admin, 1)
+	voteWeight := service.VoteWeight(contrib.TrustLevel, admin)
 	shadowHidden := contrib.Shadowbanned && !admin
 
 	// 严格在事务外先解析权威 SessionID 与 BVID（避免外部校验占用 SQLite 写锁，且完全忽略客户端伪造的 video_meta / session_id）
@@ -679,9 +716,14 @@ func (s *Server) handleCreateSegment(c *gin.Context) {
 		return
 	}
 
+	feedbackStatus := ""
 	if !shadowHidden {
 		s.consensus.InvalidateSession(sessionID)
 		s.syncManualCoveredDraftsForSession(sessionID)
+		if req.ResolvesFeedbackID > 0 {
+			_, feedbackStatus = s.feedbackSvc.ApplyFixLink(req.ResolvesFeedbackID, seg, game.Name, pubUserID, contrib.Nickname, updatedInPlace, admin)
+		}
+		s.feedbackSvc.AutoResolveConsensusFeedbacks(sessionID)
 	}
 	seg.Game = &game
 	// 对 Shadowban 用户同样返回 201 OK（不暴露封禁状态，避免换号重来）
@@ -704,6 +746,7 @@ func (s *Server) handleCreateSegment(c *gin.Context) {
 			"score":            seg.Score,
 			"locked":           seg.Locked,
 			"updated_in_place": true,
+			"feedback_status":  feedbackStatus,
 		})
 		return
 	}
@@ -752,7 +795,7 @@ func (s *Server) handleVoteSegment(c *gin.Context) {
 	}
 
 	shadowVote := contrib.Shadowbanned && !admin
-	weight := computeVoteWeight(contrib.TrustLevel, admin, req.Direction)
+	weight := service.VoteWeight(contrib.TrustLevel, admin)
 
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		var prevDir int
@@ -813,6 +856,7 @@ func (s *Server) handleVoteSegment(c *gin.Context) {
 	}
 
 	s.consensus.InvalidateSession(seg.SessionID)
+	s.feedbackSvc.AutoResolveConsensusFeedbacks(seg.SessionID)
 	c.JSON(http.StatusOK, seg)
 }
 

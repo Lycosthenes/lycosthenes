@@ -26,7 +26,16 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # PRs already run ci.yml directly. Every publishing event verifies the same revision.
+  verify:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
+    needs: verify
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.verify.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

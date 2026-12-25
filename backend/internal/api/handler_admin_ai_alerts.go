@@ -3,11 +3,10 @@ package api
 import (
 	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
+	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
 	"biliup-clip/backend/internal/service"
@@ -17,24 +16,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const SettingKeySourcesConfig = "sources_config_json"
+const SettingKeySourcesConfig = bootstrap.SettingKeySourcesConfig
 
-// LoadPersistedSourcesConfig 启动时从 app_settings 恢复后台热配置的主播与第三方录播源（若已保存则覆盖环境变量默认值）
+// LoadPersistedSourcesConfig delegates to bootstrap.LoadPersistedSourcesConfig for backwards compatibility.
 func LoadPersistedSourcesConfig(db *gorm.DB, cfg *config.Config) {
-	if db == nil || cfg == nil {
-		return
-	}
-	var row model.AppSetting
-	if err := db.Where("key = ?", SettingKeySourcesConfig).First(&row).Error; err != nil || strings.TrimSpace(row.Value) == "" {
-		return
-	}
-	var sc config.SourcesConfig
-	if err := json.Unmarshal([]byte(row.Value), &sc); err != nil {
-		return
-	}
-	if sc.TargetUPMID > 0 || sc.TargetUPName != "" || len(sc.BackupSources) > 0 {
-		cfg.ApplySourcesConfig(sc)
-	}
+	bootstrap.LoadPersistedSourcesConfig(db, cfg)
 }
 
 // ==================== AI 引擎配置、连通性测试、三维度预算与熔断管理 ====================
@@ -57,18 +43,23 @@ func (s *Server) handleAdminPatchAIConfig(c *gin.Context) {
 	}
 	var req struct {
 		service.AIConfig
-		ClearAPIKey bool `json:"clear_api_key"`
+		ClearAPIKey       bool `json:"clear_api_key"`
+		ClearAssistAPIKey bool `json:"clear_assist_api_key"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请求参数错误: " + err.Error()})
 		return
 	}
-	view, err := s.aiSvc.SaveAIConfig(req.AIConfig, req.ClearAPIKey)
+	view, err := s.aiSvc.SaveAIConfigWithOptions(req.AIConfig, req.ClearAPIKey, req.ClearAssistAPIKey)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "保存 AI 配置失败: " + err.Error()})
 		return
 	}
-	s.writeAuditLog(c, "update_ai_config", "system", view.Provider, "provider="+view.Provider+", model="+view.Model)
+	detail := "provider=" + view.Provider + ", model=" + view.Model
+	if view.AssistProvider != "" {
+		detail += ", assist=" + view.AssistProvider + "/" + view.AssistModel
+	}
+	s.writeAuditLog(c, "update_ai_config", "system", view.Provider, detail)
 	c.JSON(http.StatusOK, gin.H{
 		"config": view,
 		"usage":  s.aiSvc.GetQuotaSnapshot(),
@@ -81,10 +72,16 @@ func (s *Server) handleAdminTestAI(c *gin.Context) {
 		return
 	}
 	var req struct {
+		Target   string            `json:"target,omitempty"` // "" | "primary" | "assist"
 		Override *service.AIConfig `json:"override,omitempty"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	res := s.aiSvc.TestProviderConnection(c.Request.Context(), req.Override)
+	var res service.AITestResult
+	if strings.EqualFold(strings.TrimSpace(req.Target), "assist") {
+		res = s.aiSvc.TestAssistConnection(c.Request.Context(), req.Override)
+	} else {
+		res = s.aiSvc.TestProviderConnection(c.Request.Context(), req.Override)
+	}
 	c.JSON(http.StatusOK, res)
 }
 
@@ -264,88 +261,7 @@ func (s *Server) handleAdminPatchSourcesConfig(c *gin.Context) {
 	}
 
 	s.cfg.ApplySourcesConfig(req)
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateSiteSettingsCaches()
 	s.writeAuditLog(c, "update_sources_config", "system", strconv.FormatInt(req.TargetUPMID, 10), "up="+req.TargetUPName+", backups="+strconv.Itoa(len(req.BackupSources)))
 	c.JSON(http.StatusOK, s.cfg.SnapshotSourcesConfig())
-}
-
-// ==================== 动态油猴脚本域名注入（自托管零手动改脚本即用） ====================
-
-func (s *Server) handleServeUserscript(c *gin.Context) {
-	candidates := []string{}
-	if distDir := strings.TrimSpace(s.cfg.StaticDistDir); distDir != "" {
-		candidates = append(candidates, filepath.Join(distDir, "userscript", "biliup-clip-helper.user.js"))
-	}
-	candidates = append(candidates,
-		filepath.Join("..", "frontend", "public", "userscript", "biliup-clip-helper.user.js"),
-		filepath.Join("frontend", "public", "userscript", "biliup-clip-helper.user.js"),
-	)
-
-	var content []byte
-	for _, p := range candidates {
-		if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
-			content = b
-			break
-		}
-	}
-	if len(content) == 0 {
-		c.String(http.StatusNotFound, "userscript not found")
-		return
-	}
-
-	origin := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/")
-	if origin == "" {
-		scheme := "http"
-		if proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")); proto != "" {
-			scheme = strings.Split(proto, ",")[0]
-		} else if c.Request.TLS != nil {
-			scheme = "https"
-		}
-		if host := strings.TrimSpace(c.Request.Host); host != "" {
-			origin = scheme + "://" + host
-		}
-	}
-
-	text := string(content)
-	if origin != "" {
-		hostOnly := origin
-		hostOnly = strings.TrimPrefix(hostOnly, "https://")
-		hostOnly = strings.TrimPrefix(hostOnly, "http://")
-		if idx := strings.Index(hostOnly, "/"); idx > 0 {
-			hostOnly = hostOnly[:idx]
-		}
-		hostNoPort := hostOnly
-		if idx := strings.Index(hostNoPort, ":"); idx > 0 {
-			hostNoPort = hostNoPort[:idx]
-		}
-
-		// 动态替换脚本模板内的默认 API_BASE、更新地址、@match 与 @connect
-		text = strings.ReplaceAll(text, "__BILIUP_ORIGIN__", origin)
-		if hostNoPort != "" && hostNoPort != "localhost" && hostNoPort != "127.0.0.1" {
-			text = strings.Replace(text, "// @connect      localhost", "// @connect      "+hostNoPort+"\n// @connect      localhost", 1)
-		}
-	} else {
-		text = strings.ReplaceAll(text, "__BILIUP_ORIGIN__", "http://localhost:8080")
-	}
-
-	// 动态注入当前站点已配置的目标主播与第三方录播 UID 集合（供脚本可选「仅关注录播 UP」开关过滤）
-	mids := make([]string, 0, 4)
-	seenMID := map[int64]bool{}
-	if s.cfg.TargetUPMID > 0 {
-		seenMID[s.cfg.TargetUPMID] = true
-		mids = append(mids, strconv.FormatInt(s.cfg.TargetUPMID, 10))
-	}
-	for _, bs := range s.cfg.BackupSources {
-		if bs.MID > 0 && !seenMID[bs.MID] {
-			seenMID[bs.MID] = true
-			mids = append(mids, strconv.FormatInt(bs.MID, 10))
-		}
-	}
-	text = strings.Replace(text, "__BILIUP_WATCHED_MIDS__", strings.Join(mids, ", "), 1)
-
-	c.Header("Content-Type", "application/javascript; charset=utf-8")
-	c.Header("Cache-Control", "no-cache")
-	c.String(http.StatusOK, text)
 }

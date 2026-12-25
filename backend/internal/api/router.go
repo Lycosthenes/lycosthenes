@@ -31,6 +31,8 @@ type Server struct {
 	steam         *steam.Client
 	mediaCache    *service.MediaCacheService
 	consensus     *service.ConsensusService
+	feedbackSvc   *service.FeedbackService
+	collabSvc     *service.CollaborationService
 	syncSvc       *service.StreamSyncService
 	aiSvc         *service.AIAutoTagService
 	alertSvc      *service.AlertService
@@ -83,6 +85,8 @@ func NewServer(
 		steam:         steamClient,
 		mediaCache:    mediaCache,
 		consensus:     consensus,
+		feedbackSvc:   service.NewFeedbackService(db, consensus),
+		collabSvc:     service.NewCollaborationService(db),
 		syncSvc:       syncSvc,
 		aiSvc:         aiSvc,
 		alertSvc:      service.NewAlertService(db),
@@ -180,9 +184,6 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 		r.GET("/"+bf, func(c *gin.Context) { s.handleServeBrandAsset(c, bf) })
 		r.HEAD("/"+bf, func(c *gin.Context) { s.handleServeBrandAsset(c, bf) })
 	}
-
-	// 动态域名注入的伴侣油猴脚本路由（自托管任意域名零手动改代码即用）
-	r.GET("/userscript/biliup-clip-helper.user.js", s.handleServeUserscript)
 
 	v1 := r.Group("/api/v1")
 	{
@@ -301,12 +302,15 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 				admin.POST("/games/:id/cover", s.handleAdminUploadGameCover)
 				admin.GET("/feedback", s.handleAdminListFeedback)
 				admin.PATCH("/feedback/:id", s.handleAdminPatchFeedback)
+				admin.GET("/unconfirmed-requests", s.handleAdminListUnconfirmedRequests)
+				admin.POST("/unconfirmed-requests/:id/dismiss", s.handleAdminDismissUnconfirmedRequest)
 				admin.GET("/guestbook", s.handleAdminListGuestbook)
 				admin.PATCH("/guestbook/settings", s.handleAdminUpdateGuestbookSettings)
 				admin.PATCH("/guestbook/:id", s.handleAdminPatchGuestbookMessage)
 				admin.DELETE("/guestbook/:id", s.handleAdminDeleteGuestbookMessage)
 				admin.GET("/audit-logs", s.handleAdminAuditLogs)
 				admin.GET("/export", s.handleAdminExportSnapshot)
+				admin.GET("/telemetry/ui-preference", s.handleAdminGetUIPreferenceStats)
 			}
 		}
 
@@ -345,19 +349,25 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 		v1.POST("/games/steam", s.writeLimitMiddleware(), s.handleEnsureSteamGame)
 		v1.POST("/games/custom", s.writeLimitMiddleware(), s.handleCreateCustomGame)
 
-		// 众包帮认未知游戏（待确认片段列表、4帧预览图、热心观众认领提交）
+		// 协作广场 & 众包帮认未知游戏（统一待处理池、社区帮认求助发布、4帧预览图、认领提交）
+		v1.GET("/collab/tasks", s.handleListCollabTasks)
 		v1.GET("/unconfirmed-drafts", s.handleListUnconfirmedDrafts)
 		v1.GET("/unconfirmed-thumbs/:filename", s.handleGetUnconfirmedThumb)
+		v1.POST("/unconfirmed-requests", s.writeLimitMiddleware(), s.handleCreateUnconfirmedRequest)
 		v1.POST("/unconfirmed-drafts/:sessionId/:draftId/identify", s.writeLimitMiddleware(), s.handleIdentifyUnconfirmedDraft)
 
 		// SponsorBlock 式众包片段与投票接口（公网严格禁绝 DELETE/LOCK 指令，仅本机管理端口允许删除与锁定）
 		v1.GET("/segments", s.handleGetSegments)
 		v1.POST("/segments", s.writeLimitMiddleware(), s.handleCreateSegment)
 		v1.POST("/segments/:uuid/vote", s.writeLimitMiddleware(), s.handleVoteSegment)
+		v1.POST("/segments/:uuid/return-to-identify", s.writeLimitMiddleware(), s.handleReturnSegmentToIdentify)
 
-		// 用户纠错反馈提交通道（游戏详情页公开展示脱敏纠错与同感 +1，忽略/回复/处理仅限本机后台）
+		// 用户纠错反馈提交通道（游戏详情页与协作广场公开展示脱敏纠错、同感 +1、社区提议修正、原报错者核验结单；删除/强制覆盖仅限本机后台）
+		v1.GET("/feedback/mine", s.handleListMyFeedback)
 		v1.POST("/feedback", s.writeLimitMiddleware(), s.handleCreateFeedback)
 		v1.POST("/feedback/:id/agree", s.writeLimitMiddleware(), s.handleAgreeFeedback)
+		v1.POST("/feedback/:id/propose-fix", s.writeLimitMiddleware(), s.handleProposeFeedbackFix)
+		v1.POST("/feedback/:id/confirm-resolved", s.writeLimitMiddleware(), s.handleConfirmFeedbackResolved)
 
 		// 临时公开使用反馈留言区（公网仅允许查看与发表，删除/置顶/隐藏/回复/关闭开关仅限本机管理端口）
 		v1.GET("/guestbook", s.handleListGuestbook)
@@ -367,6 +377,9 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 		v1.GET("/contributors", s.handleListContributors)
 		v1.GET("/contributors/leaderboard", s.handleGetContributorLeaderboard)
 		v1.GET("/annual-report", s.handleGetAnnualReport)
+
+		// 匿名去重 UI 视图偏好统计上报（仅允许白名单枚举写入，绝无删除接口）
+		v1.POST("/telemetry/ui-preference", s.writeLimitMiddleware(), s.handleReportUIPreference)
 	}
 
 	// 可选：单端口模式直接托管打包后的 Vue 前端 dist/（便于一键内网穿透或单二进制部署）
@@ -457,22 +470,24 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 		}
 	}
 
-	// 统一调用 collectActiveUnconfirmedDrafts 统计剩余「未知游戏（待确认）」数量，保证与帮认列表 100% 一致
-	activeUnconfirmed, _, _ := s.collectActiveUnconfirmedDrafts()
-	unconfirmedCount := int64(len(activeUnconfirmed))
+	// 统一调用 buildCollabTaskPool 统计协作广场待处理总数与帮认数量，保证导航红点与协作广场页面 100% 一致
+	_, collabCounts, _, _ := s.buildCollabTaskPool("")
+	unconfirmedCount := int64(collabCounts.Identify)
+	collabTaskCount := int64(collabCounts.All)
 
 	totalVisibleSegments := humanSegCount + aiVisibleCount
 	rtCfg := s.loadSiteRuntimeSettings()
+	srcSnap := s.cfg.SnapshotRuntimeSources()
 	payload, err := json.Marshal(gin.H{
-		"target_up_mid":       s.cfg.TargetUPMID,
-		"target_up_name":      s.cfg.TargetUPName,
+		"target_up_mid":       srcSnap.TargetUPMID,
+		"target_up_name":      srcSnap.TargetUPName,
 		"site_title":          rtCfg.SiteTitle,
 		"gallery_title":       rtCfg.GalleryTitle,
-		"official_series_id":  s.cfg.OfficialSeriesID,
-		"backup_up_mid":       s.cfg.BackupUPMID,
-		"backup_up_name":      s.cfg.BackupUPName,
-		"backup_title_filter": s.cfg.BackupTitleFilter,
-		"backup_sources":      s.cfg.BackupSources,
+		"official_series_id":  srcSnap.OfficialSeriesID,
+		"backup_up_mid":       srcSnap.BackupUPMID,
+		"backup_up_name":      srcSnap.BackupUPName,
+		"backup_title_filter": srcSnap.BackupTitleFilter,
+		"backup_sources":      srcSnap.BackupSources,
 		"pure_data_mode":      s.cfg.PureDataMode,
 		"admin_enabled":       adminEnabled,
 		"guestbook_mode":      rtCfg.GuestbookMode,
@@ -486,6 +501,7 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 			"games":             gameCount,
 			"segments":          totalVisibleSegments,
 			"unconfirmed_count": unconfirmedCount,
+			"collab_task_count": collabTaskCount,
 		},
 	})
 	if err != nil {
@@ -499,8 +515,13 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 }
 
 func (s *Server) handleServeBrandAsset(c *gin.Context, filename string) {
+	brandingDir := filepath.Join(s.cfg.EffectiveDataDir(), "branding")
 	candidates := []string{
-		filepath.Join(s.cfg.EffectiveDataDir(), "branding", filename),
+		filepath.Join(brandingDir, filename),
+	}
+	// 当站点仅自定义了 data/branding/logo.png 时，favicon / apple-touch-icon 自动复用该 logo，保持标签页图标与导航栏 Logo 一致
+	if filename != "logo.png" {
+		candidates = append(candidates, filepath.Join(brandingDir, "logo.png"))
 	}
 	if distDir := strings.TrimSpace(s.cfg.StaticDistDir); distDir != "" {
 		candidates = append(candidates, filepath.Join(distDir, filename))
@@ -560,34 +581,74 @@ func corsMiddleware() gin.HandlerFunc {
 	}
 }
 
-// 轻量级 IP 写操作限流器，防止恶意刷片段或刷票
+// 轻量级 IP 写操作限流器，防止恶意刷片段或刷票（含过期桶惰性回收与容量上限保护，防止公网长期运行内存泄漏）
+const defaultRateLimiterMaxEntries = 10000
+
 type ipBucket struct {
 	count   int
 	resetAt time.Time
 }
 
 type ipRateLimiter struct {
-	mu      sync.Mutex
-	buckets map[string]*ipBucket
-	limit   int
-	window  time.Duration
+	mu          sync.Mutex
+	buckets     map[string]*ipBucket
+	limit       int
+	window      time.Duration
+	maxEntries  int
+	lastCleanup time.Time
+	nowFn       func() time.Time
 }
 
 func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 	return &ipRateLimiter{
-		buckets: make(map[string]*ipBucket),
-		limit:   limit,
-		window:  window,
+		buckets:     make(map[string]*ipBucket),
+		limit:       limit,
+		window:      window,
+		maxEntries:  defaultRateLimiterMaxEntries,
+		lastCleanup: time.Now(),
+		nowFn:       time.Now,
 	}
+}
+
+func (l *ipRateLimiter) cleanupLocked(now time.Time) {
+	for ip, b := range l.buckets {
+		if now.After(b.resetAt) {
+			delete(l.buckets, ip)
+		}
+	}
+	l.lastCleanup = now
 }
 
 func (l *ipRateLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	now := time.Now()
+	nowFn := l.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	if now.Sub(l.lastCleanup) >= l.window || (l.maxEntries > 0 && len(l.buckets) >= l.maxEntries) {
+		l.cleanupLocked(now)
+	}
+
 	b, ok := l.buckets[ip]
 	if !ok || now.After(b.resetAt) {
+		// 极端场景（如伪造大量源 IP）下兜底回收最先到期的条目，限制内存上界
+		if !ok && l.maxEntries > 0 && len(l.buckets) >= l.maxEntries {
+			var oldestIP string
+			var oldestReset time.Time
+			for k, v := range l.buckets {
+				if oldestIP == "" || v.resetAt.Before(oldestReset) {
+					oldestIP = k
+					oldestReset = v.resetAt
+				}
+			}
+			if oldestIP != "" {
+				delete(l.buckets, oldestIP)
+			}
+		}
 		l.buckets[ip] = &ipBucket{count: 1, resetAt: now.Add(l.window)}
 		return true
 	}

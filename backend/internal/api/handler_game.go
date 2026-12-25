@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -53,149 +52,14 @@ type gameGalleryCard struct {
 	AIDraftCount     int               `json:"ai_draft_count,omitempty"`
 }
 
-type galleryAIDraftEntry struct {
-	SessionID uint
-	BVID      string
-	JobCreated time.Time
-	Draft     model.AIDraftSegment
-	GameID    uint
-}
+type galleryAIDraftEntry = service.GalleryAIDraftEntry
 
-// aiDraftOverlapsHuman 判断某条 AI 草稿时段是否已被同场已采纳人工切片覆盖（合并重叠后累计覆盖草稿时长 ≥ 35%）。
-// 采用区间级去重而非整场一刀切，避免人工只打了半场标签就把同场其他已识别游戏的 AI 草稿隐藏；
-// 同时也避免一条极短的人工切片（如 5 分钟杂谈）误杀一条长达数小时的游戏 AI 草稿。
 func aiDraftOverlapsHuman(draftStart, draftEnd float64, adopted []model.Segment) bool {
-	if len(adopted) == 0 {
-		return false
-	}
-	draftDur := draftEnd - draftStart
-	if draftDur <= 0 {
-		return true
-	}
-	type interval struct{ s, e float64 }
-	var overlaps []interval
-	for _, seg := range adopted {
-		if seg.EndTime <= seg.StartTime {
-			continue
-		}
-		ovStart := math.Max(draftStart, seg.StartTime)
-		ovEnd := math.Min(draftEnd, seg.EndTime)
-		if ovEnd > ovStart {
-			overlaps = append(overlaps, interval{ovStart, ovEnd})
-		}
-	}
-	if len(overlaps) == 0 {
-		return false
-	}
-	sort.Slice(overlaps, func(i, j int) bool { return overlaps[i].s < overlaps[j].s })
-	curS, curE := overlaps[0].s, overlaps[0].e
-	var totalCovered float64
-	for _, iv := range overlaps[1:] {
-		if iv.s <= curE {
-			if iv.e > curE {
-				curE = iv.e
-			}
-		} else {
-			totalCovered += curE - curS
-			curS, curE = iv.s, iv.e
-		}
-	}
-	totalCovered += curE - curS
-	return totalCovered/draftDur >= 0.35
+	return service.AIDraftOverlapsHuman(draftStart, draftEnd, adopted)
 }
 
-// loadGalleryAIDrafts 提取每个场次最新完成的 AI 分析任务中待采纳的草稿及已采纳片段 UUID 集合，
-// 使 AI 打标内容（无论是否手动采纳）均能直接呈现在主页游戏陈列馆与空降列表中。
 func (s *Server) loadGalleryAIDrafts(allGames []model.Game) ([]galleryAIDraftEntry, map[string]bool) {
-	adoptedUUIDs := make(map[string]bool)
-	var jobs []model.AIAnalysisJob
-	if err := s.db.Where("status = ?", "done").Order("id DESC").Find(&jobs).Error; err != nil || len(jobs) == 0 {
-		return nil, adoptedUUIDs
-	}
-
-	steamToGameID := make(map[int64]uint, len(allGames))
-	bgmToGameID := make(map[int]uint, len(allGames))
-	nameToGameID := make(map[string]uint, len(allGames))
-	for _, g := range allGames {
-		if g.SteamAppID != nil && *g.SteamAppID > 0 {
-			steamToGameID[*g.SteamAppID] = g.ID
-		}
-		if g.BangumiID != nil && *g.BangumiID > 0 {
-			bgmToGameID[*g.BangumiID] = g.ID
-		}
-		if n := strings.ToLower(strings.TrimSpace(g.Name)); n != "" {
-			nameToGameID[n] = g.ID
-		}
-		if n := strings.ToLower(strings.TrimSpace(g.NameEN)); n != "" {
-			nameToGameID[n] = g.ID
-		}
-	}
-	for _, g := range allGames {
-		if strings.TrimSpace(g.Aliases) == "" {
-			continue
-		}
-		for _, part := range strings.Split(g.Aliases, ",") {
-			if n := strings.ToLower(strings.TrimSpace(part)); n != "" {
-				if _, exists := nameToGameID[n]; !exists {
-					nameToGameID[n] = g.ID
-				}
-			}
-		}
-	}
-
-	seenSession := make(map[uint]bool)
-	var pending []galleryAIDraftEntry
-	for _, job := range jobs {
-		var drafts []model.AIDraftSegment
-		if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
-			continue
-		}
-		for _, d := range drafts {
-			if d.AdoptedSegmentUUID != "" {
-				adoptedUUIDs[d.AdoptedSegmentUUID] = true
-			}
-		}
-		// 每个场次仅取最新一次完成的 AI 任务用于未采纳草稿展示
-		if seenSession[job.SessionID] {
-			continue
-		}
-		seenSession[job.SessionID] = true
-
-		for _, d := range drafts {
-			if d.Status != "pending" || d.EndTime <= d.StartTime+3 {
-				continue
-			}
-			var gid uint
-			if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-				gid = *d.MatchedGameID
-			} else if d.SuggestedSteamAppID != nil && *d.SuggestedSteamAppID > 0 {
-				gid = steamToGameID[*d.SuggestedSteamAppID]
-			} else if d.SuggestedBangumiID != nil && *d.SuggestedBangumiID > 0 {
-				gid = bgmToGameID[*d.SuggestedBangumiID]
-			}
-			if gid == 0 {
-				if n := strings.ToLower(strings.TrimSpace(d.SuggestedName)); n != "" {
-					gid = nameToGameID[n]
-				}
-			}
-			if gid == 0 {
-				if n := strings.ToLower(strings.TrimSpace(d.GameName)); n != "" {
-					gid = nameToGameID[n]
-				}
-			}
-			if gid == 0 {
-				continue
-			}
-			pending = append(pending, galleryAIDraftEntry{
-				SessionID:  job.SessionID,
-				BVID:       job.BVID,
-				JobCreated: job.CreatedAt,
-				Draft:      d,
-				GameID:     gid,
-			})
-		}
-	}
-	return pending, adoptedUUIDs
+	return service.LoadGalleryAIDrafts(s.db, allGames)
 }
 
 // handleListGamesGallery 公开查询站首页：

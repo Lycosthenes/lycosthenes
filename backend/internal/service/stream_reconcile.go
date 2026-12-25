@@ -316,11 +316,12 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 	}
 
 	// 1. 扫描官方回放系列
-	if s.cfg.TargetUPMID > 0 && s.cfg.OfficialSeriesID > 0 {
+	srcSnap := s.cfg.SnapshotRuntimeSources()
+	if srcSnap.TargetUPMID > 0 && srcSnap.OfficialSeriesID > 0 {
 		scanSource(
 			"官方回放",
 			bilibili.MedialistTypeSeries,
-			s.cfg.OfficialSeriesID,
+			srcSnap.OfficialSeriesID,
 			model.SourceOfficial,
 			"",
 			60,

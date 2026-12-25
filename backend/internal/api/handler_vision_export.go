@@ -15,6 +15,7 @@ import (
 )
 
 type visionTaskPart struct {
+	BVID        string                  `json:"bvid,omitempty"`
 	Page        int                     `json:"page"`
 	CID         int64                   `json:"cid"`
 	Duration    int                     `json:"duration"`
@@ -109,10 +110,34 @@ func (s *Server) handleAdminVisionTasks(c *gin.Context) {
 			continue
 		}
 		chosen := service.PickBestAnalysisVideo(sess.Videos, "")
-		service.EnrichVideoTimeline(&chosen)
-		sort.Slice(chosen.Parts, func(i, j int) bool {
-			return chosen.Parts[i].Page < chosen.Parts[j].Page
+
+		// 若同一场次存在同源同版本的顺延串接视频链（如 2018 同日按游戏拆稿或多段断播官方回放），
+		// 按 offset_sec 升序展开全部视频的分P至统一主时间轴，避免漏识别后半场视频。
+		var chain []model.Video
+		for _, v := range sess.Videos {
+			if v.SourceType == chosen.SourceType && v.OwnerMID == chosen.OwnerMID && v.Variant == chosen.Variant {
+				chain = append(chain, v)
+			}
+		}
+		sort.Slice(chain, func(i, j int) bool {
+			if chain[i].OffsetSec != chain[j].OffsetSec {
+				return chain[i].OffsetSec < chain[j].OffsetSec
+			}
+			return chain[i].ID < chain[j].ID
 		})
+		isSequentialChain := len(chain) >= 2
+		if isSequentialChain {
+			for k := 1; k < len(chain); k++ {
+				prevEnd := chain[k-1].OffsetSec + float64(chain[k-1].Duration)
+				if chain[k].OffsetSec < prevEnd-60 || chain[k].OffsetSec <= chain[k-1].OffsetSec+60 {
+					isSequentialChain = false
+					break
+				}
+			}
+		}
+		if !isSequentialChain {
+			chain = []model.Video{chosen}
+		}
 
 		allTitles := make([]string, 0, len(sess.Videos)+1)
 		seenTitle := map[string]bool{}
@@ -127,23 +152,55 @@ func (s *Server) handleAdminVisionTasks(c *gin.Context) {
 			allTitles = append(allTitles, t)
 		}
 
-		parts := make([]visionTaskPart, 0, len(chosen.Parts))
-		for _, p := range chosen.Parts {
-			var shot *bilibili.VideoshotData
-			if strings.TrimSpace(p.VideoshotJSON) != "" {
-				var parsed bilibili.VideoshotData
-				if err := json.Unmarshal([]byte(p.VideoshotJSON), &parsed); err == nil && len(parsed.Images) > 0 {
-					shot = &parsed
-				}
-			}
-			parts = append(parts, visionTaskPart{
-				Page:        p.Page,
-				CID:         p.CID,
-				Duration:    p.Duration,
-				StartOffset: p.StartOffset,
-				PartTitle:   p.PartTitle,
-				Videoshot:   shot,
+		taskOffset := chain[0].OffsetSec
+		taskDur := chain[0].Duration
+		if isSequentialChain {
+			taskOffset = 0
+			last := chain[len(chain)-1]
+			taskDur = int(last.OffsetSec) + last.Duration
+		}
+
+		parts := make([]visionTaskPart, 0, len(chosen.Parts)*len(chain))
+		seqPage := 0
+		for ci := range chain {
+			v := &chain[ci]
+			service.EnrichVideoTimeline(v)
+			sort.Slice(v.Parts, func(i, j int) bool {
+				return v.Parts[i].Page < v.Parts[j].Page
 			})
+			for _, p := range v.Parts {
+				seqPage++
+				var shot *bilibili.VideoshotData
+				if strings.TrimSpace(p.VideoshotJSON) != "" {
+					var parsed bilibili.VideoshotData
+					if err := json.Unmarshal([]byte(p.VideoshotJSON), &parsed); err == nil && len(parsed.Images) > 0 {
+						shot = &parsed
+					}
+				}
+				startOff := p.StartOffset
+				partPage := p.Page
+				partTitle := p.PartTitle
+				if isSequentialChain {
+					startOff = int(v.OffsetSec) + p.StartOffset
+					partPage = seqPage
+					if strings.TrimSpace(v.Title) != "" {
+						if strings.TrimSpace(partTitle) == "" {
+							partTitle = v.Title
+						} else {
+							partTitle = v.Title + " · " + partTitle
+						}
+					}
+				}
+				parts = append(parts, visionTaskPart{
+					BVID:        v.BVID,
+					Page:        partPage,
+					CID:         p.CID,
+					Duration:    p.Duration,
+					StartOffset: startOff,
+					PartTitle:   partTitle,
+					Videoshot:   shot,
+				})
+			}
 		}
 
 		tasks = append(tasks, visionTaskItem{
@@ -151,11 +208,11 @@ func (s *Server) handleAdminVisionTasks(c *gin.Context) {
 			StreamDate: sess.StreamDate,
 			Title:      sess.Title,
 			AllTitles:  allTitles,
-			BVID:       chosen.BVID,
+			BVID:       chain[0].BVID,
 			SourceType: chosen.SourceType,
 			Variant:    chosen.Variant,
-			Duration:   chosen.Duration,
-			OffsetSec:  chosen.OffsetSec,
+			Duration:   taskDur,
+			OffsetSec:  taskOffset,
 			Parts:      parts,
 		})
 		if mode != "sessions" && len(tasks) >= limit {

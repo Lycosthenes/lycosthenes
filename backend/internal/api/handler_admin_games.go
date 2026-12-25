@@ -1294,7 +1294,9 @@ func (s *Server) handleAdminBatchGames(c *gin.Context) {
 
 	affected := 0
 	details := make([]string, 0)
+	var deletedCoverGameIDs []uint
 
+	var batchErr error
 	switch req.Action {
 	case "add_platforms":
 		val := normalizePlatformsCSV(req.Value)
@@ -1302,94 +1304,138 @@ func (s *Server) handleAdminBatchGames(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "平台值不能为空"})
 			return
 		}
-		for _, g := range targets {
-			next := mergePlatformsCSV(g.Platforms, val)
-			if next != g.Platforms {
-				_ = s.db.Model(&g).Update("platforms", next).Error
-				affected++
+		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
+			for _, g := range targets {
+				next := mergePlatformsCSV(g.Platforms, val)
+				if next != g.Platforms {
+					if err := tx.Model(&g).Update("platforms", next).Error; err != nil {
+						return err
+					}
+					affected++
+				}
 			}
-		}
+			return nil
+		})
 	case "set_platforms":
 		val := normalizePlatformsCSV(req.Value)
-		for _, g := range targets {
-			if val != g.Platforms {
-				_ = s.db.Model(&g).Update("platforms", val).Error
-				affected++
+		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
+			for _, g := range targets {
+				if val != g.Platforms {
+					if err := tx.Model(&g).Update("platforms", val).Error; err != nil {
+						return err
+					}
+					affected++
+				}
 			}
-		}
+			return nil
+		})
 	case "add_genres":
 		val := normalizeGenresCSV(req.Value)
 		if val == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "类型值不能为空"})
 			return
 		}
-		for _, g := range targets {
-			next := mergeCSVUnique(g.Genres, val, normalizeGenresCSV)
-			if next != g.Genres {
-				_ = s.db.Model(&g).Update("genres", next).Error
-				affected++
+		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
+			for _, g := range targets {
+				next := mergeCSVUnique(g.Genres, val, normalizeGenresCSV)
+				if next != g.Genres {
+					if err := tx.Model(&g).Update("genres", next).Error; err != nil {
+						return err
+					}
+					affected++
+				}
 			}
-		}
+			return nil
+		})
 	case "set_genres":
 		val := normalizeGenresCSV(req.Value)
-		for _, g := range targets {
-			if val != g.Genres {
-				_ = s.db.Model(&g).Update("genres", val).Error
-				affected++
+		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
+			for _, g := range targets {
+				if val != g.Genres {
+					if err := tx.Model(&g).Update("genres", val).Error; err != nil {
+						return err
+					}
+					affected++
+				}
 			}
-		}
+			return nil
+		})
 	case "set_parent":
-		for _, g := range targets {
-			if req.ParentID != nil && *req.ParentID == g.ID {
-				continue
-			}
-			updates := map[string]any{"parent_id": req.ParentID}
-			if req.ParentID == nil {
-				updates["sub_kind"] = ""
-			} else if req.SubKind != "" {
-				updates["sub_kind"] = req.SubKind
-			}
-			_ = s.db.Model(&g).Updates(updates).Error
-			affected++
-		}
-	case "normalize_vocab":
-		for _, g := range targets {
-			nextP := normalizePlatformsCSV(g.Platforms)
-			if g.SteamAppID != nil && *g.SteamAppID > 0 {
-				nextP = mergePlatformsCSV(nextP, "Steam")
-			}
-			nextG := normalizeGenresCSV(g.Genres)
-			updates := map[string]any{}
-			if nextP != g.Platforms {
-				updates["platforms"] = nextP
-			}
-			if nextG != g.Genres {
-				updates["genres"] = nextG
-			}
-			if len(updates) > 0 {
-				_ = s.db.Model(&g).Updates(updates).Error
+		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
+			for _, g := range targets {
+				if req.ParentID != nil && *req.ParentID == g.ID {
+					continue
+				}
+				updates := map[string]any{"parent_id": req.ParentID}
+				if req.ParentID == nil {
+					updates["sub_kind"] = ""
+				} else if req.SubKind != "" {
+					updates["sub_kind"] = req.SubKind
+				}
+				if err := tx.Model(&g).Updates(updates).Error; err != nil {
+					return err
+				}
 				affected++
-				details = append(details, fmt.Sprintf("#%d %s", g.ID, g.Name))
 			}
-		}
+			return nil
+		})
+	case "normalize_vocab":
+		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
+			for _, g := range targets {
+				nextP := normalizePlatformsCSV(g.Platforms)
+				if g.SteamAppID != nil && *g.SteamAppID > 0 {
+					nextP = mergePlatformsCSV(nextP, "Steam")
+				}
+				nextG := normalizeGenresCSV(g.Genres)
+				updates := map[string]any{}
+				if nextP != g.Platforms {
+					updates["platforms"] = nextP
+				}
+				if nextG != g.Genres {
+					updates["genres"] = nextG
+				}
+				if len(updates) > 0 {
+					if err := tx.Model(&g).Updates(updates).Error; err != nil {
+						return err
+					}
+					affected++
+					details = append(details, fmt.Sprintf("#%d %s", g.ID, g.Name))
+				}
+			}
+			return nil
+		})
 	case "delete_orphans":
 		var allGames []model.Game
-		s.db.Find(&allGames)
+		if err := s.db.Find(&allGames).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
 		usage := s.collectAdminGameUsage(allGames)
-		for _, g := range targets {
-			st := usage[g.ID]
-			if st != nil && (st.SegmentCount > 0 || st.AIDraftCount > 0 || st.ChildCount > 0) {
-				continue
-			}
-			if err := s.db.Delete(&g).Error; err == nil {
-				s.deleteLocalCover(g.ID)
+		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
+			for _, g := range targets {
+				st := usage[g.ID]
+				if st != nil && (st.SegmentCount > 0 || st.AIDraftCount > 0 || st.ChildCount > 0) {
+					continue
+				}
+				if err := tx.Delete(&g).Error; err != nil {
+					return err
+				}
+				deletedCoverGameIDs = append(deletedCoverGameIDs, g.ID)
 				affected++
 				details = append(details, fmt.Sprintf("#%d %s", g.ID, g.Name))
 			}
-		}
+			return nil
+		})
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的批量动作: " + req.Action})
 		return
+	}
+	if batchErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "批量更新失败: " + batchErr.Error()})
+		return
+	}
+	for _, gid := range deletedCoverGameIDs {
+		s.deleteLocalCover(gid)
 	}
 
 	s.writeAuditLog(c, "batch_games_"+req.Action, "game", strconv.Itoa(affected), strings.Join(details, ", "))
