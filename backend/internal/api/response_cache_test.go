@@ -236,7 +236,9 @@ func TestSessionListCacheRefreshAndFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	list(http.StatusOK)
-	if _, err := s.getRandomClipPool(); err != nil {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/random-deck", nil)
+	if _, err := s.getRandomClipPool(c); err != nil {
 		t.Fatal(err)
 	}
 	if st := s.CacheStats(); st.SessionBuilds != 4 || st.RandomPoolBuilds != 2 {

@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"biliup-clip/backend/internal/observability"
 )
 
 // ModrinthModpackCandidate Minecraft 整合包检索候选（Modrinth 开放 API，免密钥直连）
@@ -55,7 +57,7 @@ func (c *Client) SearchModrinthModpacks(ctx context.Context, term string, allowB
 	}
 	req.Header.Set("User-Agent", modrinthUA)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderModrinth, "search")
 	if err != nil {
 		return nil
 	}
@@ -77,6 +79,7 @@ func (c *Client) SearchModrinthModpacks(ctx context.Context, term string, allowB
 		} `json:"hits"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil
 	}
 

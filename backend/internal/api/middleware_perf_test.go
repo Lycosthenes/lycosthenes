@@ -103,6 +103,7 @@ func TestClassifyCacheInvalidation(t *testing.T) {
 		{http.MethodGet, "/api/v1/sessions", cacheScopeNone},
 		{http.MethodPost, "/api/v1/sessions/lookup", cacheScopeNone},
 		{http.MethodPost, "/api/v1/telemetry/ui-preference", cacheScopeNone},
+		{http.MethodPost, "/api/v1/telemetry/visits", cacheScopeNone},
 		{http.MethodPost, "/api/v1/guestbook", cacheScopeNone},
 		{http.MethodPost, "/api/v1/videos/BV1xx411c7mD/videoshot-cache", cacheScopeNone},
 		{http.MethodPost, "/api/v1/admin/ai/test", cacheScopeNone},

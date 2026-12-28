@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 )
 
 // 两条识别路径只返回草稿和计费信息，任务状态、熔断与额度由调度层统一处理。
@@ -144,7 +145,7 @@ func (a *AIAutoTagService) finishAnalysisJob(jobID uint, sess *model.StreamSessi
 		}
 		log.Printf("❌ [AI] 失败任务 #%d | 场次 #%d | 原因(%s): %s", jobID, sess.ID, kind, msg)
 		if kind != "" {
-			a.recordJobFailure(kind, msg)
+			a.recordJobFailureContext(observability.WithAIJob(a.workerCtx, jobID), kind, msg)
 		}
 		return
 	}
@@ -168,7 +169,7 @@ func (a *AIAutoTagService) finishAnalysisJob(jobID uint, sess *model.StreamSessi
 		return
 	}
 	a.recordJobSuccess()
-	a.CheckQuotaAfterJob()
+	a.checkQuotaAfterJob(observability.WithAIJob(a.workerCtx, jobID))
 	log.Printf("✅ [AI] 完成任务 #%d | %s | %s/%s | 草稿 %d 段 | Tokens %d+%d | 耗时 %s",
 		jobID, sess.StreamDate, result.Provider, result.Model, len(result.Drafts), result.InputTokens, result.OutputTokens, time.Since(started).Round(time.Millisecond))
 }

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"biliup-clip/backend/internal/observability"
 )
 
 type cnEnPair struct {
@@ -134,7 +136,7 @@ func (c *Client) lookupBangumiEnglishTitles(ctx context.Context, cnTerm string) 
 	}
 	req.Header.Set("User-Agent", bgmUA)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBangumi, "titles")
 	if err != nil {
 		return nil
 	}
@@ -152,6 +154,7 @@ func (c *Client) lookupBangumiEnglishTitles(ctx context.Context, cnTerm string) 
 		} `json:"list"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil
 	}
 
@@ -288,7 +291,7 @@ func (c *Client) queryBangumiV0(ctx context.Context, term string, metaTags []str
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", bgmUA)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBangumi, "search")
 	if err != nil {
 		return nil
 	}
@@ -318,6 +321,7 @@ func (c *Client) queryBangumiV0(ctx context.Context, term string, metaTags []str
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil
 	}
 
@@ -396,7 +400,7 @@ func (c *Client) GetBangumiSubject(ctx context.Context, subjectID int) (*Bangumi
 	}
 	req.Header.Set("User-Agent", bgmUA)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBangumi, "subject")
 	if err != nil {
 		return nil, err
 	}
@@ -427,6 +431,7 @@ func (c *Client) GetBangumiSubject(ctx context.Context, subjectID int) (*Bangumi
 		} `json:"infobox"`
 	}
 	if err := json.Unmarshal(body, &it); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 
@@ -552,7 +557,7 @@ func (c *Client) searchBangumiLegacy(ctx context.Context, term string) []Bangumi
 	}
 	req.Header.Set("User-Agent", bgmUA)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBangumi, "legacy_search")
 	if err != nil {
 		return nil
 	}
@@ -577,6 +582,7 @@ func (c *Client) searchBangumiLegacy(ctx context.Context, term string) []Bangumi
 		} `json:"list"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil
 	}
 

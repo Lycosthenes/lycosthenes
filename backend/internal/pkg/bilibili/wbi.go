@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
@@ -43,11 +42,6 @@ func (c *Client) ensureWBIKeys(ctx context.Context) (string, string, error) {
 		return c.wbiImgKey, c.wbiSubKey, nil
 	}
 
-	body, err := c.doGet(ctx, "https://api.bilibili.com/x/web-interface/nav")
-	if err != nil {
-		return "", "", err
-	}
-
 	var resp struct {
 		Data struct {
 			WbiImg struct {
@@ -56,7 +50,7 @@ func (c *Client) ensureWBIKeys(ctx context.Context) (string, string, error) {
 			} `json:"wbi_img"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
+	if err := c.doGet(ctx, "nav", "https://api.bilibili.com/x/web-interface/nav", "", &resp, nil); err != nil {
 		return "", "", err
 	}
 
@@ -149,11 +143,6 @@ func (c *Client) ListUPVideos(ctx context.Context, mid int64, keyword string, pa
 	signedQuery := signWBIParams(params, imgKey, subKey)
 	u := "https://api.bilibili.com/x/space/wbi/arc/search?" + signedQuery
 	ref := fmt.Sprintf("https://space.bilibili.com/%d/upload/video", mid)
-	body, err := c.doGetWithReferer(ctx, u, ref)
-	if err != nil {
-		return nil, err
-	}
-
 	var resp struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -163,11 +152,14 @@ func (c *Client) ListUPVideos(ctx context.Context, mid int64, keyword string, pa
 			} `json:"list"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
+	validate := func() error {
+		if resp.Code != 0 {
+			return fmt.Errorf("bilibili space search error (%d): %s", resp.Code, resp.Message)
+		}
+		return nil
 	}
-	if resp.Code != 0 {
-		return nil, fmt.Errorf("bilibili space search error (%d): %s", resp.Code, resp.Message)
+	if err := c.doGet(ctx, "space_search", u, ref, &resp, validate); err != nil {
+		return nil, err
 	}
 	return resp.Data.List.Vlist, nil
 }
@@ -188,11 +180,6 @@ type SpaceSeriesMeta struct {
 // ListSpaceSeries 免 WBI、零风控获取 UP 主的所有 Series 系列（如 13046 的“直播回放”、1957464 的“少年Pi2025录播”等）
 func (c *Client) ListSpaceSeries(ctx context.Context, mid int64) ([]SpaceSeriesMeta, error) {
 	u := fmt.Sprintf("https://api.bilibili.com/x/polymer/web-space/seasons_series_list?mid=%d&page_num=1&page_size=20", mid)
-	body, err := c.doGet(ctx, u)
-	if err != nil {
-		return nil, err
-	}
-
 	var resp struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -204,11 +191,14 @@ func (c *Client) ListSpaceSeries(ctx context.Context, mid int64) ([]SpaceSeriesM
 			} `json:"items_lists"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
+	validate := func() error {
+		if resp.Code != 0 {
+			return fmt.Errorf("bilibili series list error (%d): %s", resp.Code, resp.Message)
+		}
+		return nil
 	}
-	if resp.Code != 0 {
-		return nil, fmt.Errorf("bilibili series list error (%d): %s", resp.Code, resp.Message)
+	if err := c.doGet(ctx, "series_list", u, "", &resp, validate); err != nil {
+		return nil, err
 	}
 
 	out := make([]SpaceSeriesMeta, 0, len(resp.Data.ItemsLists.SeriesList))
@@ -224,11 +214,6 @@ func (c *Client) ListSeriesArchives(ctx context.Context, mid, seriesID int64, pa
 		"https://api.bilibili.com/x/series/archives?mid=%d&series_id=%d&only_normal=true&sort=desc&pn=%d&ps=%d",
 		mid, seriesID, page, pageSize,
 	)
-	body, err := c.doGet(ctx, u)
-	if err != nil {
-		return nil, err
-	}
-
 	var resp struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -236,11 +221,14 @@ func (c *Client) ListSeriesArchives(ctx context.Context, mid, seriesID int64, pa
 			Archives []SeriesArchiveItem `json:"archives"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
+	validate := func() error {
+		if resp.Code != 0 {
+			return fmt.Errorf("bilibili series archives error (%d): %s", resp.Code, resp.Message)
+		}
+		return nil
 	}
-	if resp.Code != 0 {
-		return nil, fmt.Errorf("bilibili series archives error (%d): %s", resp.Code, resp.Message)
+	if err := c.doGet(ctx, "series_archives", u, "", &resp, validate); err != nil {
+		return nil, err
 	}
 	return resp.Data.Archives, nil
 }

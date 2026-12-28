@@ -19,7 +19,8 @@ import {
   ArrowLeftRight,
   Play,
 } from 'lucide-vue-next'
-import { api, type GameAppearance, type GameChildBrief, type GameItem } from '../api/client'
+import { api, type GameItem } from '../api/client'
+import { useGameDetail } from '../composables/games/useGameDetail'
 import { useSiteStore } from '../stores/appStore'
 import { isMobileViewport } from '../utils/biliLink'
 import { getGameRarity, parsePlatforms, shuffleWithSeed, type GameRarityKey } from '../utils/gameMeta'
@@ -119,12 +120,11 @@ const shuffling = ref(false)
 const showRandomModal = ref(false)
 const randomModalRef = ref<{ warmup?: () => void } | null>(null)
 
-const activeGame = ref<GameItem | null>(null)
 const activeAutoLocateLast = ref(false)
-const activeChildren = ref<GameChildBrief[]>([])
-const activeSubTags = ref<Array<{ tag: string; count: number }>>([])
-const appearances = ref<GameAppearance[]>([])
-const loadingDetail = ref(false)
+const {
+  game: activeGame, children: activeChildren, subTags: activeSubTags, appearances,
+  loading: loadingDetail, loadDetail, closeDetail,
+} = useGameDetail()
 const showWatchSyncModal = ref(false)
 
 const recentWatchRecords = computed(() => getRecentWatchRecords(8))
@@ -198,7 +198,7 @@ async function loadGames() {
 
 function onModalKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape' && activeGame.value) {
-    activeGame.value = null
+    closeDetail()
   }
 }
 
@@ -237,7 +237,7 @@ onDeactivated(() => {
     loadMoreObserver = null
   }
   if (activeGame.value) {
-    activeGame.value = null
+    closeDetail()
   }
   if (typeof document !== 'undefined') {
     document.body.style.overflow = ''
@@ -390,39 +390,7 @@ async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) 
     return
   }
   activeAutoLocateLast.value = Boolean(opts?.autoLocateLast)
-  const targetId = g.id
-  const cached = api.peekGameDetailCache(targetId)
-  if (cached) {
-    activeGame.value = cached.game
-    activeChildren.value = cached.children || []
-    activeSubTags.value = cached.sub_tags || []
-    appearances.value = cached.appearances || []
-    loadingDetail.value = false
-  } else {
-    activeGame.value = g
-    activeChildren.value = []
-    activeSubTags.value = []
-    appearances.value = []
-    loadingDetail.value = true
-  }
-  try {
-    const res = await api.getGameDetail(targetId, {
-      onRevalidated: (fresh) => {
-        if (activeGame.value?.id !== targetId) return
-        activeGame.value = fresh.game
-        activeChildren.value = fresh.children || []
-        activeSubTags.value = fresh.sub_tags || []
-        appearances.value = fresh.appearances || []
-      },
-    })
-    if (activeGame.value?.id !== targetId) return
-    activeGame.value = res.game
-    activeChildren.value = res.children || []
-    activeSubTags.value = res.sub_tags || []
-    appearances.value = res.appearances || []
-  } finally {
-    loadingDetail.value = false
-  }
+  await loadDetail(g.id, g)
 }
 </script>
 
@@ -868,7 +836,7 @@ async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) 
       <div
         v-if="activeGame"
         class="fixed inset-0 z-50 bg-slate-950/80 flex items-start justify-center pt-[4vh] px-4 pb-4"
-        @click.self="activeGame = null"
+        @click.self="closeDetail"
       >
         <GameDetailContent
           :game="activeGame"
@@ -878,7 +846,7 @@ async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) 
           :loading="loadingDetail"
           :auto-locate-last="activeAutoLocateLast"
           mode="modal"
-          @close="activeGame = null"
+          @close="closeDetail"
         />
       </div>
     </Transition>

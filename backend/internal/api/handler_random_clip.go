@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
@@ -14,6 +13,7 @@ import (
 	"biliup-clip/backend/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const (
@@ -65,9 +65,9 @@ func normalizeRandomMode(raw string) string {
 	}
 }
 
-func (s *Server) buildRandomClipPool() (*randomClipPoolSnapshot, error) {
+func buildRandomClipPool(db *gorm.DB) (*randomClipPoolSnapshot, error) {
 	var allGames []model.Game
-	if err := s.db.Preload("Parent").Find(&allGames).Error; err != nil {
+	if err := db.Preload("Parent").Find(&allGames).Error; err != nil {
 		return nil, err
 	}
 
@@ -84,7 +84,7 @@ func (s *Server) buildRandomClipPool() (*randomClipPoolSnapshot, error) {
 	}
 
 	var humanSegs []model.Segment
-	if err := s.db.Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).Find(&humanSegs).Error; err != nil {
+	if err := db.Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).Find(&humanSegs).Error; err != nil {
 		return nil, err
 	}
 
@@ -141,7 +141,7 @@ func (s *Server) buildRandomClipPool() (*randomClipPoolSnapshot, error) {
 		})
 	}
 
-	pendingAIDrafts, _, err := s.loadGalleryAIDrafts(allGames)
+	pendingAIDrafts, _, err := service.LoadGalleryAIDrafts(db, allGames)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +317,7 @@ type randomClipItemDTO struct {
 }
 
 // materializeRandomClips 单次批量查询关联场次并完成 B站分P投影，自动过滤无可用片源的条目
-func (s *Server) materializeRandomClips(cands []randomClipCandidate, snap *randomClipPoolSnapshot, limit int) ([]randomClipItemDTO, error) {
+func materializeRandomClips(db *gorm.DB, cands []randomClipCandidate, snap *randomClipPoolSnapshot, limit int) ([]randomClipItemDTO, error) {
 	if len(cands) == 0 {
 		return nil, nil
 	}
@@ -332,7 +332,7 @@ func (s *Server) materializeRandomClips(cands []randomClipCandidate, snap *rando
 	}
 
 	var sessions []model.StreamSession
-	if err := s.db.Preload("Videos.Parts").Where("id IN ?", sessIDs).Find(&sessions).Error; err != nil {
+	if err := db.Preload("Videos.Parts").Where("id IN ?", sessIDs).Find(&sessions).Error; err != nil {
 		return nil, err
 	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
@@ -415,7 +415,7 @@ func (s *Server) handleRandomGameClip(c *gin.Context) {
 	mode := normalizeRandomMode(c.Query("mode"))
 	excludeUUID := strings.TrimSpace(c.Query("exclude_uuid"))
 
-	snap, err := s.getRandomClipPool()
+	snap, err := s.getRandomClipPool(c)
 	if queryFailed(c, err) {
 		return
 	}
@@ -427,7 +427,7 @@ func (s *Server) handleRandomGameClip(c *gin.Context) {
 
 	// 一次抽 4 个候选做批量投影兜底，确保返回的 1 条必然有可用片源
 	cands := pickWeightedCandidates(modePool, 4, excludeUUID)
-	items, err := s.materializeRandomClips(cands, snap, 1)
+	items, err := materializeRandomClips(s.db.WithContext(c.Request.Context()), cands, snap, 1)
 	if queryFailed(c, err) {
 		return
 	}
@@ -466,7 +466,7 @@ func (s *Server) handleRandomGameDeck(c *gin.Context) {
 		return
 	}
 
-	snap, err := s.getRandomClipPool()
+	snap, err := s.getRandomClipPool(c)
 	if queryFailed(c, err) {
 		return
 	}
@@ -478,7 +478,7 @@ func (s *Server) handleRandomGameDeck(c *gin.Context) {
 
 	// 多抽 8 条作为投影失败的安全余量，保证最终输出尽量满 16 张且游戏互不重复
 	cands := pickWeightedCandidates(modePool, randomDeckSize+8, "")
-	items, err := s.materializeRandomClips(cands, snap, randomDeckSize)
+	items, err := materializeRandomClips(s.db.WithContext(c.Request.Context()), cands, snap, randomDeckSize)
 	if queryFailed(c, err) {
 		return
 	}
@@ -487,7 +487,7 @@ func (s *Server) handleRandomGameDeck(c *gin.Context) {
 		return
 	}
 
-	payload, err := json.Marshal(gin.H{
+	payload, err := marshalMonitored(c, gin.H{
 		"mode":       mode,
 		"bucket":     bucket,
 		"pool_games": len(modePool.groups),

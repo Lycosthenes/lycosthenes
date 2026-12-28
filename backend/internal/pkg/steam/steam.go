@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"biliup-clip/backend/internal/observability"
 )
 
 var reSteamSearchRow = regexp.MustCompile(`(?s)data-ds-appid="(\d+)".*?<span class="title">(.*?)</span>`)
@@ -262,7 +264,7 @@ func (c *Client) rawStoreSearchAPI(ctx context.Context, term, cc string) ([]Sear
 	req.Header.Set("User-Agent", defaultUA)
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderSteam, "store_search")
 	if err != nil {
 		return nil, err
 	}
@@ -280,6 +282,7 @@ func (c *Client) rawStoreSearchAPI(ctx context.Context, term, cc string) ([]Sear
 		} `json:"items"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 
@@ -305,7 +308,7 @@ func (c *Client) rawSearchResultsHTML(ctx context.Context, term string) ([]Searc
 	}
 	req.Header.Set("User-Agent", defaultUA)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderSteam, "search_html")
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +323,7 @@ func (c *Client) rawSearchResultsHTML(ctx context.Context, term string) ([]Searc
 		ResultsHTML string `json:"results_html"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 
@@ -344,6 +348,7 @@ func (c *Client) rawSearchResultsHTML(ctx context.Context, term string) ([]Searc
 
 // searchCheapSharkMirror 免代理第三方 Steam 折扣/元数据开放镜像（全球直连，Steam Store 不可达时自动兜底）
 func (c *Client) searchCheapSharkMirror(ctx context.Context, term string) ([]SearchResultItem, error) {
+	ctx = observability.WithOperation(ctx, observability.ProviderCheapShark, "search")
 	mCtx, cancel := context.WithTimeout(ctx, 3000*time.Millisecond)
 	defer cancel()
 
@@ -354,9 +359,9 @@ func (c *Client) searchCheapSharkMirror(ctx context.Context, term string) ([]Sea
 	}
 	req.Header.Set("User-Agent", mirrorUA)
 
-	resp, err := c.directClient.Do(req)
+	resp, err := observability.Do(c.directClient, req, observability.ProviderCheapShark, "search")
 	if err != nil {
-		resp, err = c.httpClient.Do(req)
+		resp, err = observability.Do(c.httpClient, req, observability.ProviderCheapShark, "search")
 		if err != nil {
 			return nil, err
 		}
@@ -374,6 +379,7 @@ func (c *Client) searchCheapSharkMirror(ctx context.Context, term string) ([]Sea
 		Thumb      string `json:"thumb"`
 	}
 	if err := json.Unmarshal(body, &rows); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 
@@ -394,6 +400,7 @@ func (c *Client) searchCheapSharkMirror(ctx context.Context, term string) ([]Sea
 
 // getAppDetailsFromSteamCMDMirror 第三方公开 SteamCMD 元数据镜像（api.steamcmd.net，国内免代理直连且自带简中译名与封面 hash）
 func (c *Client) getAppDetailsFromSteamCMDMirror(ctx context.Context, appID int64) (*AppDetails, error) {
+	ctx = observability.WithOperation(ctx, observability.ProviderSteamCMD, "app_details")
 	mCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -405,9 +412,9 @@ func (c *Client) getAppDetailsFromSteamCMDMirror(ctx context.Context, appID int6
 	}
 	req.Header.Set("User-Agent", mirrorUA)
 
-	resp, err := c.directClient.Do(req)
+	resp, err := observability.Do(c.directClient, req, observability.ProviderSteamCMD, "app_details")
 	if err != nil {
-		resp, err = c.httpClient.Do(req)
+		resp, err = observability.Do(c.httpClient, req, observability.ProviderSteamCMD, "app_details")
 		if err != nil {
 			return nil, err
 		}
@@ -431,10 +438,12 @@ func (c *Client) getAppDetailsFromSteamCMDMirror(ctx context.Context, appID int6
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 	entry, ok := parsed.Data[key]
 	if !ok || (entry.Common.Name == "" && len(entry.Common.NameLocalized) == 0) {
+		observability.MarkProviderError(resp)
 		return nil, fmt.Errorf("steamcmd mirror: app %d not found", appID)
 	}
 
@@ -478,7 +487,7 @@ func (c *Client) getAppDetailsFromStore(ctx context.Context, appID int64, cc str
 		return nil, err
 	}
 	req.Header.Set("User-Agent", defaultUA)
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderSteam, "app_details")
 	if err != nil {
 		return nil, err
 	}
@@ -503,11 +512,13 @@ func (c *Client) getAppDetailsFromStore(ctx context.Context, appID int64, cc str
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 
 	entry, ok := raw[key]
 	if !ok || !entry.Success {
+		observability.MarkProviderError(resp)
 		return nil, fmt.Errorf("steam app %d not found in %s", appID, cc)
 	}
 
@@ -533,6 +544,7 @@ func (c *Client) getAppDetailsFromStore(ctx context.Context, appID int64, cc str
 }
 
 func (c *Client) GetAppDetails(ctx context.Context, appID int64) (*AppDetails, error) {
+	ctx = observability.WithOperation(ctx, observability.ProviderSteam, "app_details")
 	// 1) 优先直查 Steam Store (CN 优先获取简中名，HK 兜底跨区/锁国区游戏)
 	if d, err := c.getAppDetailsFromStore(ctx, appID, "CN"); err == nil {
 		return d, nil

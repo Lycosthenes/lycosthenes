@@ -4,6 +4,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"biliup-clip/backend/internal/observability"
+	"github.com/gin-gonic/gin"
 )
 
 // 场次列表和随机切片池共用单次构建、TTL 及失效规则。构建时不持有读写锁，
@@ -73,8 +76,17 @@ func newSessionsSnapshotCache() *sessionsSnapshotCache {
 	}}
 }
 
-func (s *Server) getSessionsSnapshot() (*sessionsSnapshot, error) {
-	return s.sessionsCache.get(s.buildSessionsSnapshot)
+// 同时到达时，只有实际执行构建的请求记为未命中。
+func (cache *snapshotCache[T]) forRequest(c *gin.Context, build func() (*T, error)) (*T, error) {
+	rec := monitorRecord(c)
+	if cache == nil || rec == nil {
+		return cache.get(build)
+	}
+	rec.SnapshotCache = observability.CacheHit
+	return cache.get(func() (*T, error) {
+		rec.SnapshotCache = observability.CacheMiss
+		return build()
+	})
 }
 
 type randomClipPoolCache = snapshotCache[randomClipPoolSnapshot]
@@ -85,6 +97,8 @@ func newRandomClipPoolCache() *randomClipPoolCache {
 	}}
 }
 
-func (s *Server) getRandomClipPool() (*randomClipPoolSnapshot, error) {
-	return s.randomPool.get(s.buildRandomClipPool)
+func (s *Server) getRandomClipPool(c *gin.Context) (*randomClipPoolSnapshot, error) {
+	return s.randomPool.forRequest(c, func() (*randomClipPoolSnapshot, error) {
+		return buildRandomClipPool(s.db.WithContext(c.Request.Context()))
+	})
 }

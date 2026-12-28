@@ -32,6 +32,7 @@ import {
   isMobileDevice,
 } from '../../utils/biliLink'
 import { getGameRarity } from '../../utils/gameMeta'
+import { reportReplay } from '../../api/visit'
 
 const props = defineProps<{
   open: boolean
@@ -494,6 +495,7 @@ onUnmounted(() => {
                       v-for="(src, idx) in groupedSources.official"
                       :key="`${src.bvid}-${src.page}`"
                       :href="sourceJumpHref(src)"
+                      @click="reportReplay('version_select', data.appearance.session_id, src)"
                       :target="biliTarget"
                       rel="noopener noreferrer"
                       referrerpolicy="no-referrer"
@@ -555,6 +557,7 @@ onUnmounted(() => {
                         v-for="src in group.items"
                         :key="`${src.bvid}-${src.page}`"
                         :href="sourceJumpHref(src)"
+                        @click="reportReplay('version_select', data.appearance.session_id, src)"
                         :target="biliTarget"
                         rel="noopener noreferrer"
                         referrerpolicy="no-referrer"

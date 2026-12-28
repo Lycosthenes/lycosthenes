@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/pkg/bilibili"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -128,6 +129,7 @@ func (a *AIAutoTagService) callOpenAIVisionJSON(
 	userPrompt string,
 	jpegBase64List []string,
 ) (string, int64, int64, error) {
+	ctx = observability.WithOperation(ctx, observability.ProviderAI, "openai_responses")
 	endpoint := buildOpenAIResponsesEndpoint(cfg.BaseURL)
 
 	userContent := make([]map[string]any, 0, len(jpegBase64List)+1)
@@ -188,7 +190,7 @@ func (a *AIAutoTagService) callOpenAIVisionJSON(
 		}
 
 		// 流式长连接由 reqCtx 统一控制超时，不设固定 http.Client.Timeout 以免大拼图推理中途被硬掐断
-		resp, err := (&http.Client{}).Do(req)
+		resp, err := observability.Do(&http.Client{}, req, observability.ProviderAI, "openai_responses")
 		if err != nil {
 			return "", 0, 0, 0, "", err
 		}
@@ -225,6 +227,7 @@ func readOpenAIResponsesStreamOrJSON(resp *http.Response) (string, int64, int64,
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	rawAll, err := readOpenAIResponsesChunks(resp.Body, strings.Contains(ct, "application/json") && !strings.Contains(ct, "event-stream"))
 	if err != nil {
+		observability.MarkProviderError(resp)
 		return "", rawAll.inputTokens, rawAll.outputTokens, rawAll.rawErr, err
 	}
 	return rawAll.text, rawAll.inputTokens, rawAll.outputTokens, "", nil
@@ -510,8 +513,8 @@ func extractOpenAIContentText(content any) string {
 	}
 }
 
-func (a *AIAutoTagService) buildAnthropicClient(cfg AIConfig) (anthropic.Client, bool) {
-	var opts []option.RequestOption
+func (a *AIAutoTagService) buildAnthropicClient(cfg AIConfig, operation string) (anthropic.Client, bool) {
+	opts := []option.RequestOption{option.WithMiddleware(observability.Middleware(observability.ProviderAI, operation))}
 	if cfg.APIKey != "" {
 		opts = append(opts, option.WithAPIKey(cfg.APIKey))
 	}
@@ -533,7 +536,8 @@ func (a *AIAutoTagService) callAnthropicVisionJSON(
 	jpegBase64List []string,
 	jsonSchema map[string]any,
 ) (string, int64, int64, error) {
-	client, usingCustomBase := a.buildAnthropicClient(cfg)
+	ctx = observability.WithOperation(ctx, observability.ProviderAI, "anthropic_messages")
+	client, usingCustomBase := a.buildAnthropicClient(cfg, "anthropic_messages")
 	modelID := anthropic.Model(cfg.Model)
 
 	wrapErr := func(err error) error {
@@ -603,7 +607,7 @@ func (a *AIAutoTagService) callExternalAnalyze(
 	}
 
 	client := &http.Client{Timeout: time.Duration(cfg.TimeoutSec) * time.Second}
-	resp, err := client.Do(req)
+	resp, err := observability.Do(client, req, observability.ProviderAI, "external_analyze")
 	if err != nil {
 		kind, friendly := ClassifyUpstreamAIError(0, "", err)
 		return nil, &upstreamAIError{Kind: kind, StatusCode: 0, Message: friendly}
@@ -621,6 +625,7 @@ func (a *AIAutoTagService) callExternalAnalyze(
 
 	var parsed ExternalAnalyzeResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, fmt.Errorf("外部识别引擎返回 JSON 解析失败: %w", err)
 	}
 	return &parsed, nil
@@ -696,7 +701,7 @@ func (a *AIAutoTagService) TestProviderConnection(ctx context.Context, override 
 		if cfg.APIKey != "" {
 			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 		}
-		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		resp, err := observability.Do(&http.Client{Timeout: 15 * time.Second}, req, observability.ProviderAI, "external_health")
 		res.LatencyMS = time.Since(start).Milliseconds()
 		if err != nil {
 			kind, msg := ClassifyUpstreamAIError(0, "", err)
@@ -719,6 +724,7 @@ func (a *AIAutoTagService) TestProviderConnection(ctx context.Context, override 
 	case AIProviderOpenAI:
 		endpoint := buildOpenAIResponsesEndpoint(cfg.BaseURL)
 		res.Endpoint = endpoint
+		testCtx = observability.WithOperation(testCtx, observability.ProviderAI, "openai_test")
 		doTestCall := func(withMaxTokens bool) (string, int64, int64, int, string, error) {
 			payload := map[string]any{
 				"model":        cfg.Model,
@@ -746,7 +752,7 @@ func (a *AIAutoTagService) TestProviderConnection(ctx context.Context, override 
 			if cfg.APIKey != "" {
 				req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 			}
-			resp, err := (&http.Client{}).Do(req)
+			resp, err := observability.Do(&http.Client{}, req, observability.ProviderAI, "openai_test")
 			if err != nil {
 				return "", 0, 0, 0, "", err
 			}
@@ -780,7 +786,8 @@ func (a *AIAutoTagService) TestProviderConnection(ctx context.Context, override 
 		return res
 
 	case AIProviderAnthropic:
-		client, _ := a.buildAnthropicClient(cfg)
+		testCtx = observability.WithOperation(testCtx, observability.ProviderAI, "anthropic_test")
+		client, _ := a.buildAnthropicClient(cfg, "anthropic_test")
 		msg, err := client.Messages.New(testCtx, anthropic.MessageNewParams{
 			Model:     anthropic.Model(cfg.Model),
 			MaxTokens: 16,

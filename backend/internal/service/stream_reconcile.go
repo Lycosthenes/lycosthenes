@@ -388,7 +388,7 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 	s.stateMu.Unlock()
 
 	if res.AbortedByRisk && s.alerts != nil {
-		s.alerts.EmitAlert(context.Background(), AlertInput{
+		s.alerts.EmitAlert(ctx, AlertInput{
 			DedupKey: "bili_risk:" + now.In(cstLocation).Format("2006-01-02"),
 			Cooldown: 6 * time.Hour,
 			Category: AlertCatBiliRisk,

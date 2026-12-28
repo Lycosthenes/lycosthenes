@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 
+	"biliup-clip/backend/internal/observability"
+
 	qrcode "github.com/skip2/go-qrcode"
 )
 
@@ -109,7 +111,7 @@ func (c *Client) EnsureBuvidCookie(ctx context.Context, baseCookie string) strin
 	req.Header.Set("Referer", "https://www.bilibili.com/")
 	req.Header.Set("Cookie", cleaned)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBilibili, "buvid")
 	if err != nil {
 		return cleaned
 	}
@@ -127,6 +129,7 @@ func (c *Client) EnsureBuvidCookie(ctx context.Context, baseCookie string) strin
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &spi); err != nil || spi.Code != 0 {
+		observability.MarkProviderError(resp)
 		return cleaned
 	}
 
@@ -154,11 +157,6 @@ func (c *Client) GetNavUserInfo(ctx context.Context) (*NavUserInfo, error) {
 		return info, nil
 	}
 
-	body, err := c.doGet(ctx, "https://api.bilibili.com/x/web-interface/nav")
-	if err != nil {
-		return info, err
-	}
-
 	var resp struct {
 		Code int `json:"code"`
 		Data struct {
@@ -171,7 +169,7 @@ func (c *Client) GetNavUserInfo(ctx context.Context) (*NavUserInfo, error) {
 			} `json:"vip_label"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
+	if err := c.doGet(ctx, "nav", "https://api.bilibili.com/x/web-interface/nav", "", &resp, nil); err != nil {
 		return info, err
 	}
 	info.IsLogin = resp.Code == 0 && resp.Data.IsLogin
@@ -193,7 +191,7 @@ func (c *Client) GenerateLoginQRCode(ctx context.Context) (*QRCodeSession, error
 	req.Header.Set("User-Agent", defaultUA)
 	req.Header.Set("Referer", "https://www.bilibili.com/")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBilibili, "qrcode_generate")
 	if err != nil {
 		return nil, err
 	}
@@ -213,9 +211,11 @@ func (c *Client) GenerateLoginQRCode(ctx context.Context) (*QRCodeSession, error
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 	if parsed.Code != 0 || parsed.Data.QRCodeKey == "" || parsed.Data.URL == "" {
+		observability.MarkProviderError(resp)
 		return nil, fmt.Errorf("生成 B站登录二维码失败 (%d): %s", parsed.Code, parsed.Message)
 	}
 
@@ -242,7 +242,7 @@ func (c *Client) PollLoginQRCode(ctx context.Context, qrcodeKey string) (*QRPoll
 	req.Header.Set("User-Agent", defaultUA)
 	req.Header.Set("Referer", "https://www.bilibili.com/")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBilibili, "qrcode_poll")
 	if err != nil {
 		return nil, err
 	}
@@ -263,9 +263,11 @@ func (c *Client) PollLoginQRCode(ctx context.Context, qrcodeKey string) (*QRPoll
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
+		observability.MarkProviderError(resp)
 		return nil, err
 	}
 	if parsed.Code != 0 {
+		observability.MarkProviderError(resp)
 		return nil, fmt.Errorf("轮询扫码状态失败 (%d): %s", parsed.Code, parsed.Message)
 	}
 

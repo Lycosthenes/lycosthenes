@@ -12,6 +12,7 @@ import (
 
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -251,7 +252,9 @@ func TestOpenAIStreamingVisionAndFallback(t *testing.T) {
 		TimeoutSec: 30,
 	}
 
-	text, inTok, outTok, err := aiSvc.callOpenAIVisionJSON(context.Background(), cfg, "sys", "usr", []string{"ZmFrZQ=="})
+	collector := observability.NewCollector(nil)
+	ctx := observability.WithSink(t.Context(), collector)
+	text, inTok, outTok, err := aiSvc.callOpenAIVisionJSON(ctx, cfg, "sys", "usr", []string{"ZmFrZQ=="})
 	if err != nil {
 		t.Fatalf("callOpenAIVisionJSON failed: %v", err)
 	}
@@ -267,9 +270,14 @@ func TestOpenAIStreamingVisionAndFallback(t *testing.T) {
 	}
 
 	// 验证连通性测试同样走 /v1/responses 流式 SSE
-	testRes := aiSvc.TestProviderConnection(context.Background(), &cfg)
+	testRes := aiSvc.TestProviderConnection(ctx, &cfg)
+	records := collector.Calls(nil, 10, nil).Items
+	if len(records) != 3 || records[0].Operation != "openai_responses" || *records[0].StatusCode != 400 ||
+		records[0].OperationID != records[1].OperationID || records[1].Attempt != 2 || *records[1].StatusCode != 200 ||
+		records[2].Operation != "openai_test" || records[2].Attempt != 1 {
+		t.Fatalf("streaming and fallback records: %+v", records)
+	}
 	if !testRes.OK || testRes.Endpoint != srv.URL+"/v1/responses" {
 		t.Fatalf("TestProviderConnection streaming failed: %+v", testRes)
 	}
 }
-

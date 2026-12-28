@@ -196,7 +196,7 @@ export const siteApi = {
     try {
       void fetch('/api/v1/telemetry/ui-preference', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Lyco-Client': 'web' },
         body: JSON.stringify({
           feature: 'game_timeline_view',
           ...payload,

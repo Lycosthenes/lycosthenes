@@ -71,10 +71,24 @@ describe('api/http', () => {
 
     const [, init] = fetchMock.mock.calls[0]
     const headers = init.headers as Headers
+    expect(headers.get('X-Lyco-Client')).toBe('web')
     expect(headers.get('X-Private-User-ID')).toMatch(/^[0-9a-f]{40}$/)
     expect(headers.get('X-Admin-Token')).toBe('secret-admin-token')
     expect(headers.get('Content-Type')).toBe('application/json')
     expect(peekCache('sessions:p1')).toBeNull()
+  })
+
+  it('marks shared API requests made from the admin page', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) })
+    vi.stubGlobal('fetch', fetchMock)
+    const previous = window.location.href
+    try {
+      window.history.replaceState({}, '', '/admin')
+      await request('/api/v1/site/info')
+      expect(fetchMock.mock.calls[0][1].headers.get('X-Lyco-Client')).toBe('admin')
+    } finally {
+      window.history.replaceState({}, '', previous)
+    }
   })
 
   it('throws backend error message when response is not ok', async () => {

@@ -249,7 +249,7 @@ func (s *Server) handleListUnconfirmedDrafts(c *gin.Context) {
 		"with_thumb_count": withThumbCount,
 		"months":           months,
 	}
-	raw, err := json.Marshal(resp)
+	raw, err := marshalMonitored(c, resp)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

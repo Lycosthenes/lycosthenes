@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -15,6 +14,7 @@ import (
 	"biliup-clip/backend/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 type gameChildBrief struct {
@@ -40,16 +40,16 @@ type gameMonthStat struct {
 
 type gameGalleryCard struct {
 	model.Game
-	TotalDurationSec float64           `json:"total_duration_sec"`
-	SessionCount     int               `json:"session_count"`
-	SegmentCount     int               `json:"segment_count"`
-	LastStreamDate   string            `json:"last_stream_date,omitempty"`
-	MonthlyStats     []gameMonthStat   `json:"monthly_stats,omitempty"`
-	ChildrenCount    int               `json:"children_count"`
-	Children         []gameChildBrief  `json:"children,omitempty"`
-	SubTags          []string          `json:"sub_tags,omitempty"`
-	HasAITags        bool              `json:"has_ai_tags,omitempty"`
-	AIDraftCount     int               `json:"ai_draft_count,omitempty"`
+	TotalDurationSec float64          `json:"total_duration_sec"`
+	SessionCount     int              `json:"session_count"`
+	SegmentCount     int              `json:"segment_count"`
+	LastStreamDate   string           `json:"last_stream_date,omitempty"`
+	MonthlyStats     []gameMonthStat  `json:"monthly_stats,omitempty"`
+	ChildrenCount    int              `json:"children_count"`
+	Children         []gameChildBrief `json:"children,omitempty"`
+	SubTags          []string         `json:"sub_tags,omitempty"`
+	HasAITags        bool             `json:"has_ai_tags,omitempty"`
+	AIDraftCount     int              `json:"ai_draft_count,omitempty"`
 }
 
 type galleryAIDraftEntry = service.GalleryAIDraftEntry
@@ -79,7 +79,8 @@ func (s *Server) handleListGamesGallery(c *gin.Context) {
 	onlyPlayed := c.DefaultQuery("only_played", "false") == "true"
 
 	var allGames []model.Game
-	if err := s.db.Preload("Parent").Find(&allGames).Error; err != nil {
+	db := s.db.WithContext(c.Request.Context())
+	if err := db.Preload("Parent").Find(&allGames).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -94,7 +95,7 @@ func (s *Server) handleListGamesGallery(c *gin.Context) {
 	}
 
 	var sessions []model.StreamSession
-	if queryFailed(c, s.db.Find(&sessions).Error) {
+	if queryFailed(c, db.Find(&sessions).Error) {
 		return
 	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
@@ -103,7 +104,7 @@ func (s *Server) handleListGamesGallery(c *gin.Context) {
 	}
 
 	var sessionIDs []uint
-	if queryFailed(c, s.db.Model(&model.Segment{}).Distinct("session_id").Pluck("session_id", &sessionIDs).Error) {
+	if queryFailed(c, db.Model(&model.Segment{}).Distinct("session_id").Pluck("session_id", &sessionIDs).Error) {
 		return
 	}
 
@@ -157,7 +158,7 @@ func (s *Server) handleListGamesGallery(c *gin.Context) {
 	directStats := make(map[uint]*aggStat)
 	rolledStats := make(map[uint]*aggStat)
 
-	pendingAIDrafts, adoptedAISegUUIDs, err := s.loadGalleryAIDrafts(allGames)
+	pendingAIDrafts, adoptedAISegUUIDs, err := service.LoadGalleryAIDrafts(db, allGames)
 	if queryFailed(c, err) {
 		return
 	}
@@ -383,7 +384,7 @@ func (s *Server) handleListGamesGallery(c *gin.Context) {
 		return cards[i].ID < cards[j].ID
 	})
 
-	payload, err := json.Marshal(gin.H{"items": cards})
+	payload, err := marshalMonitored(c, gin.H{"items": cards})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -557,7 +558,7 @@ func matchLocalGameScore(g model.Game, q string, appID int64) int {
 	return 0
 }
 
-func (s *Server) loadGameUsageRecency(pubUserID string) (map[uint]gameUsageStat, map[uint]gameUsageStat) {
+func loadGameUsageRecency(db *gorm.DB, pubUserID string) (map[uint]gameUsageStat, map[uint]gameUsageStat) {
 	type usageRow struct {
 		GameID   uint   `gorm:"column:game_id"`
 		LastUsed string `gorm:"column:last_used"`
@@ -566,7 +567,7 @@ func (s *Server) loadGameUsageRecency(pubUserID string) (map[uint]gameUsageStat,
 
 	globalStats := make(map[uint]gameUsageStat)
 	var rows []usageRow
-	s.db.Model(&model.Segment{}).
+	db.Model(&model.Segment{}).
 		Select("game_id, MAX(created_at) AS last_used, COUNT(*) AS use_count").
 		Where("shadow_hidden = ?", false).
 		Group("game_id").
@@ -581,7 +582,7 @@ func (s *Server) loadGameUsageRecency(pubUserID string) (map[uint]gameUsageStat,
 	userStats := make(map[uint]gameUsageStat)
 	if pubUserID != "" {
 		var urows []usageRow
-		s.db.Model(&model.Segment{}).
+		db.Model(&model.Segment{}).
 			Select("game_id, MAX(created_at) AS last_used, COUNT(*) AS use_count").
 			Where("shadow_hidden = ? AND submitter_id = ?", false, pubUserID).
 			Group("game_id").
@@ -643,9 +644,10 @@ func (s *Server) handleSearchGames(c *gin.Context) {
 	}
 
 	var allGames []model.Game
-	s.db.Model(&model.Game{}).Preload("Parent").Find(&allGames)
+	db := s.db.WithContext(c.Request.Context())
+	db.Model(&model.Game{}).Preload("Parent").Find(&allGames)
 
-	globalUsage, userUsage := s.loadGameUsageRecency(pubUserID)
+	globalUsage, userUsage := loadGameUsageRecency(db, pubUserID)
 
 	appID := extractSteamAppID(q)
 
@@ -850,7 +852,7 @@ func (s *Server) handleSearchGames(c *gin.Context) {
 		"modrinth":   modrinthCandidates,
 	}
 	if localOnlySearch && searchCacheKey != "" {
-		if raw, err := json.Marshal(resp); err == nil {
+		if raw, err := marshalMonitored(c, resp); err == nil {
 			s.respCache.SetAndServeJSON(c, searchCacheKey, raw, 30*time.Second)
 			return
 		}
@@ -1182,13 +1184,14 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 	}
 
 	var game model.Game
-	if err := s.db.Preload("Parent").First(&game, gameID).Error; err != nil {
+	db := s.db.WithContext(c.Request.Context())
+	if err := db.Preload("Parent").First(&game, gameID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该游戏"})
 		return
 	}
 
 	var childGames []model.Game
-	if queryFailed(c, s.db.Where("parent_id = ?", game.ID).Order("id ASC").Find(&childGames).Error) {
+	if queryFailed(c, db.Where("parent_id = ?", game.ID).Order("id ASC").Find(&childGames).Error) {
 		return
 	}
 
@@ -1202,16 +1205,16 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 	}
 
 	var allGamesForAI []model.Game
-	if queryFailed(c, s.db.Find(&allGamesForAI).Error) {
+	if queryFailed(c, db.Find(&allGamesForAI).Error) {
 		return
 	}
-	pendingAIDrafts, adoptedAISegUUIDs, err := s.loadGalleryAIDrafts(allGamesForAI)
+	pendingAIDrafts, adoptedAISegUUIDs, err := service.LoadGalleryAIDrafts(db, allGamesForAI)
 	if queryFailed(c, err) {
 		return
 	}
 
 	var sessionIDs []uint
-	if queryFailed(c, s.db.Model(&model.Segment{}).Where("game_id IN ?", targetGameIDs).Distinct("session_id").Pluck("session_id", &sessionIDs).Error) {
+	if queryFailed(c, db.Model(&model.Segment{}).Where("game_id IN ?", targetGameIDs).Distinct("session_id").Pluck("session_id", &sessionIDs).Error) {
 		return
 	}
 
@@ -1232,7 +1235,7 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 
 	var sessions []model.StreamSession
 	if len(sessionIDs) > 0 {
-		if queryFailed(c, s.db.Preload("Videos.Parts").Where("id IN ?", sessionIDs).Find(&sessions).Error) {
+		if queryFailed(c, db.Preload("Videos.Parts").Where("id IN ?", sessionIDs).Find(&sessions).Error) {
 			return
 		}
 	}
@@ -1476,7 +1479,7 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 		"sub_tags":    subTags,
 		"appearances": appearances,
 	}
-	if raw, err := json.Marshal(resp); err == nil {
+	if raw, err := marshalMonitored(c, resp); err == nil {
 		s.respCache.SetAndServeJSON(c, cacheKey, raw, 30*time.Second)
 		return
 	}

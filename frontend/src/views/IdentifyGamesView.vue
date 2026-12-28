@@ -35,6 +35,7 @@ import {
   type VideoJumpSource,
 } from '../api/client'
 import { formatHours, formatTimestamp } from '../utils/format'
+import { reportReplay } from '../api/visit'
 import {
   buildBiliVideoLink,
   formatThirdPartyShortName,
@@ -706,6 +707,7 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
                 v-for="src in it.sources.slice(0, 2)"
                 :key="`${src.bvid}-${src.page}`"
                 :href="sourceJumpHref(src)"
+                @click="reportReplay('version_select', it.session_id, src)"
                 :target="biliTarget"
                 rel="noopener noreferrer"
                 referrerpolicy="no-referrer"

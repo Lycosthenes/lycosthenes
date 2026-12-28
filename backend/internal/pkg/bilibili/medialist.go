@@ -2,7 +2,6 @@ package bilibili
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 )
 
@@ -42,11 +41,6 @@ func (c *Client) ListMedialistResources(
 		u += fmt.Sprintf("&oid=%d&otype=2", cursorOID)
 	}
 
-	body, err := c.doGet(ctx, u)
-	if err != nil {
-		return nil, err
-	}
-
 	var resp struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
@@ -75,11 +69,14 @@ func (c *Client) ListMedialistResources(
 		} `json:"data"`
 	}
 
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
+	validate := func() error {
+		if resp.Code != 0 {
+			return fmt.Errorf("bilibili medialist error (%d): %s", resp.Code, resp.Message)
+		}
+		return nil
 	}
-	if resp.Code != 0 {
-		return nil, fmt.Errorf("bilibili medialist error (%d): %s", resp.Code, resp.Message)
+	if err := c.doGet(ctx, "medialist", u, "", &resp, validate); err != nil {
+		return nil, err
 	}
 
 	page := &MedialistPage{

@@ -24,6 +24,7 @@ import {
 } from 'lucide-vue-next'
 import { api, type StreamSession, type SyncStatus } from '../api/client'
 import { useSiteStore } from '../stores/appStore'
+import { reportReplay } from '../api/visit'
 import { isBiliBridgeAvailable } from '../lib/biliBridge'
 import { localFeedStore } from '../lib/localFeedStore'
 import { formatTimestamp, proxiedBiliImage } from '../utils/format'
@@ -1151,6 +1152,7 @@ async function handleImport() {
                 </div>
                 <a
                   :href="buildBiliVideoLink({ bvid: v.bvid, aid: v.aid })"
+                  @click="feedMode === 'archive' && reportReplay('version_select', sess.id, v)"
                   :target="biliTarget"
                   rel="noopener noreferrer"
                   referrerpolicy="no-referrer"
@@ -1196,6 +1198,7 @@ async function handleImport() {
             <a
               v-if="sess.videos[0]"
               :href="buildBiliVideoLink({ bvid: sess.videos[0].bvid, aid: sess.videos[0].aid })"
+              @click="feedMode === 'archive' && reportReplay('replay_open', sess.id, sess.videos[0])"
               :target="biliTarget"
               rel="noopener noreferrer"
               referrerpolicy="no-referrer"

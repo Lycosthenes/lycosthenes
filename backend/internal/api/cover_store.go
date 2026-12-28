@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"biliup-clip/backend/internal/observability"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -281,7 +283,7 @@ func (s *Server) localizeGameCover(ctx context.Context, gameID uint, rawURL stri
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-	resp, err := coverHTTPClient.Do(req)
+	resp, err := observability.Do(coverHTTPClient, req, observability.ProviderCDN, "cover")
 	if err != nil {
 		log.Printf("⚠️  [Covers] 下载游戏 #%d 封面失败，保留外链: %v", gameID, err)
 		return u

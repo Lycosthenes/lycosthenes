@@ -16,6 +16,7 @@ export * from './sessions'
 export * from './games'
 export * from './collab'
 export * from './admin'
+export type * from './monitor'
 
 import { adminApi } from './admin'
 import { collabApi } from './collab'

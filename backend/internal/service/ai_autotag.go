@@ -12,6 +12,7 @@ import (
 
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/pkg/bilibili"
 	"biliup-clip/backend/internal/pkg/steam"
 
@@ -76,6 +77,11 @@ func NewAIAutoTagService(
 		workerCtx:      ctx,
 		cancelWorkers:  cancel,
 	}
+}
+
+// SetCallSink 在调度器启动前绑定后台任务的外呼采集器。
+func (a *AIAutoTagService) SetCallSink(sink observability.CallSink) {
+	a.workerCtx = observability.WithSink(a.workerCtx, sink)
 }
 
 func (a *AIAutoTagService) SetLoadShotFunc(fn LoadPartVideoshotFunc) {

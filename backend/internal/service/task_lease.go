@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"gorm.io/gorm"
 )
 
@@ -31,6 +32,12 @@ func renewTask(db *gorm.DB, table any, id uint, owner string, now time.Time) (bo
 
 // stop 返回前等待心跳退出，避免在关闭数据库后写入。
 func withTaskHeartbeat(parent context.Context, db *gorm.DB, table any, id uint, owner string) (context.Context, func()) {
+	switch table.(type) {
+	case *model.AIAnalysisJob:
+		parent = observability.WithAIJob(parent, id)
+	case *model.SyncTaskRun:
+		parent = observability.WithSyncRun(parent, id)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	done := make(chan struct{})
 	go func() {

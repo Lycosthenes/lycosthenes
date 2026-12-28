@@ -812,7 +812,7 @@ defineExpose({
             :effective-exact="effectiveExact"
             :preferred-source="preferredSource"
             :feedback-open="openFeedbackKeys.has(node.key)"
-            @play="onPlaySource"
+            @play="(appearance, source) => onPlaySource(appearance, source, 'version_select')"
             @toggle-watched="onToggleNodeWatched"
             @mark-earlier="onMarkEarlierWatched"
             @toggle-feedback="toggleFeedbackPanel"

@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -23,14 +22,14 @@ func (s *Server) handleGetAnnualReport(c *gin.Context) {
 		return
 	}
 
-	reportSvc := service.NewReportService(s.db, s.consensus)
+	reportSvc := service.NewReportService(s.db.WithContext(c.Request.Context()), s.consensus)
 	payload, err := reportSvc.BuildAnnualReport()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	rawJSON, err := json.Marshal(payload)
+	rawJSON, err := marshalMonitored(c, payload)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -46,14 +45,14 @@ func (s *Server) handleGetContributorLeaderboard(c *gin.Context) {
 		return
 	}
 
-	reportSvc := service.NewReportService(s.db, s.consensus)
+	reportSvc := service.NewReportService(s.db.WithContext(c.Request.Context()), s.consensus)
 	items, err := reportSvc.BuildContributorLeaderboard()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	rawJSON, err := json.Marshal(gin.H{
+	rawJSON, err := marshalMonitored(c, gin.H{
 		"total": len(items),
 		"items": items,
 	})

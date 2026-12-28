@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"os"
+	"net/http"
 	"strings"
 
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
 )
 
 func (a *AIAutoTagService) recognizeLLM(
@@ -258,9 +260,9 @@ func (a *AIAutoTagService) callClaudeVisionJSON(
 	jpegBase64List []string,
 	jsonSchema map[string]any,
 ) (string, int64, int64, error) {
-	client := anthropic.NewClient()
+	ctx = observability.WithOperation(ctx, observability.ProviderAI, "anthropic_messages")
+	client, usingCustomBase := a.buildAnthropicClient(AIConfig{}, "anthropic_messages")
 	modelID := anthropic.Model(a.activeModel())
-	usingCustomBase := strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")) != ""
 
 	// 1. 直连官方 Claude API 时使用 Beta Messages + Server-side Refusal Fallback + Structured Output + Adaptive Thinking
 	if !usingCustomBase {
@@ -335,17 +337,22 @@ func (a *AIAutoTagService) streamBetaVision(
 		},
 	}
 
-	stream := client.Beta.Messages.NewStreaming(ctx, params)
+	var resp *http.Response
+	stream := client.Beta.Messages.NewStreaming(ctx, params, option.WithResponseInto(&resp))
+	defer stream.Close()
 	msg := anthropic.BetaMessage{}
 	for stream.Next() {
 		if err := msg.Accumulate(stream.Current()); err != nil {
+			observability.MarkProviderError(resp)
 			return "", 0, 0, err
 		}
 	}
 	if err := stream.Err(); err != nil {
+		observability.MarkProviderError(resp)
 		return "", 0, 0, err
 	}
 	if msg.StopReason == anthropic.BetaStopReasonRefusal {
+		observability.MarkProviderError(resp)
 		return "", msg.Usage.InputTokens, msg.Usage.OutputTokens, fmt.Errorf("模型拒绝了该视觉请求 (%s)", msg.StopDetails.Category)
 	}
 	var out strings.Builder
@@ -400,17 +407,22 @@ func (a *AIAutoTagService) streamStandardVision(
 		}
 	}
 
-	stream := client.Messages.NewStreaming(ctx, params)
+	var resp *http.Response
+	stream := client.Messages.NewStreaming(ctx, params, option.WithResponseInto(&resp))
+	defer stream.Close()
 	msg := anthropic.Message{}
 	for stream.Next() {
 		if err := msg.Accumulate(stream.Current()); err != nil {
+			observability.MarkProviderError(resp)
 			return "", 0, 0, err
 		}
 	}
 	if err := stream.Err(); err != nil {
+		observability.MarkProviderError(resp)
 		return "", 0, 0, err
 	}
 	if msg.StopReason == anthropic.StopReasonRefusal {
+		observability.MarkProviderError(resp)
 		return "", msg.Usage.InputTokens, msg.Usage.OutputTokens, fmt.Errorf("模型拒绝了该视觉请求 (%s)", msg.StopDetails.Category)
 	}
 	var out strings.Builder

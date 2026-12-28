@@ -94,6 +94,8 @@ export function invalidateCachesAfterMutation(url: string) {
 
 export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers || {})
+  const adminPage = /^\/admin(?:\/|$)/.test(window.location.pathname)
+  headers.set('X-Lyco-Client', adminPage || url.startsWith('/api/v1/admin/') ? 'admin' : 'web')
   headers.set('X-Private-User-ID', getOrCreatePrivateUserID())
   const adminToken = getAdminToken()
   if (adminToken) {

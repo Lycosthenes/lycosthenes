@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"biliup-clip/backend/internal/observability"
 )
 
 func TestTTLCacheExpirationAndBounds(t *testing.T) {
@@ -168,9 +170,16 @@ func TestGetAppDetailsFallsBackToSteamCMDMirror(t *testing.T) {
 		}
 	})
 
-	details, err := client.GetAppDetails(context.Background(), 646570)
+	collector := observability.NewCollector(nil)
+	details, err := client.GetAppDetails(observability.WithSink(t.Context(), collector), 646570)
 	if err != nil {
 		t.Fatalf("GetAppDetails error: %v", err)
+	}
+	calls := collector.Calls(nil, 10, nil).Items
+	if len(calls) != 3 || calls[0].Provider != observability.ProviderSteam || calls[0].ErrorKind != observability.ErrorProvider ||
+		calls[0].OperationID != calls[1].OperationID || calls[1].Attempt != 2 || calls[2].Attempt != 1 ||
+		calls[2].Provider != observability.ProviderSteamCMD || calls[2].ErrorKind != "" {
+		t.Fatalf("store fallback calls: %+v", calls)
 	}
 	if details.Name != "杀戮尖塔" || details.NameEN != "Slay the Spire" {
 		t.Fatalf("unexpected details names: %+v", details)

@@ -63,7 +63,7 @@ func BenchmarkSessionSnapshot(b *testing.B) {
 		if r != 1 && r != 5 {
 			continue
 		}
-		one, e := srv.buildSessionsSnapshot()
+		one, e := srv.buildSessionsSnapshot(db)
 		if e != nil {
 			b.Fatal(e)
 		}
@@ -73,7 +73,7 @@ func BenchmarkSessionSnapshot(b *testing.B) {
 		b.Run(fmt.Sprintf("per_session_%d", r), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if snap, err := srv.buildSessionsSnapshot(); err != nil || len(snap.items) != n || snap.items[0].sess.AIDraftCount != 8 {
+				if snap, err := srv.buildSessionsSnapshot(db); err != nil || len(snap.items) != n || snap.items[0].sess.AIDraftCount != 8 {
 					b.Fatal("invalid snapshot")
 				}
 			}

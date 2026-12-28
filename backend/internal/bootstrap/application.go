@@ -9,6 +9,7 @@ import (
 
 	"biliup-clip/backend/internal/database"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/pkg/steam"
 	"biliup-clip/backend/internal/service"
 
@@ -19,6 +20,7 @@ import (
 // Application 只装配 Web 进程需要的服务。CLI 不初始化管理员密钥或 AI 执行器。
 type Application struct {
 	*Runtime
+	Monitor       *observability.Collector
 	Steam         *steam.Client
 	MediaCache    *service.MediaCacheService
 	AI            *service.AIAutoTagService
@@ -49,12 +51,15 @@ func NewApplication(rt *Runtime) (*Application, error) {
 		log.Printf("🔑 [Admin] 已自动生成并持久化本地管理员密钥（可在 .env 中通过 ADMIN_TOKEN 覆盖）: %s", token)
 	}
 	app := &Application{
+		Monitor: observability.NewCollector(rt.DB),
 		Runtime: rt, Steam: steam.NewClient(), MediaCache: media, AdminToken: token, IPHashSalt: salt,
 		Alerts:        service.NewAlertService(rt.DB),
 		Feedback:      service.NewFeedbackService(rt.DB, rt.ConsensusSvc),
 		Collaboration: service.NewCollaborationService(rt.DB),
 	}
 	app.AI = service.NewAIAutoTagService(rt.Config, rt.DB, app.Steam, media, rt.ConsensusSvc)
+	app.AI.SetCallSink(app.Monitor)
+	app.Alerts.SetCallSink(app.Monitor)
 	app.AI.SetChangeFeed(rt.Changes)
 	app.AI.SetLoadShotFunc(rt.Shots.Load)
 	app.AI.SetAlertService(app.Alerts)

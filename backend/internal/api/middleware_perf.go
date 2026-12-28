@@ -239,7 +239,7 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 	// 1. 不影响公开响应缓存的查询类 POST / 遥测 / 留言 / 预热 / 后台运维控制
 	switch path {
 	case "/api/v1/sessions/lookup",
-		"/api/v1/telemetry/ui-preference",
+		"/api/v1/telemetry/ui-preference", "/api/v1/telemetry/visits",
 		"/api/v1/guestbook",
 		"/api/v1/bili/auth/cookie",
 		"/api/v1/bili/auth/logout",

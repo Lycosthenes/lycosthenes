@@ -1,0 +1,217 @@
+import { request } from './http'
+
+export type MonitorTraffic = 'viewer' | 'admin' | 'asset' | 'health' | 'unmatched' | 'preflight' | 'background' | 'telemetry'
+export type MonitorStream = 'inbound' | 'outbound'
+export type MonitorRange = '5m' | '1h' | '24h' | '7d'
+export type ExceptionRange = MonitorRange | '30d'
+type CacheState = 'hit' | 'miss' | 'bypass' | 'unknown'
+
+export interface InFlight {
+  request_id: string
+  started_at: string
+  listener: 'public' | 'admin' | 'shared'
+  traffic: MonitorTraffic
+  method: string
+  route: string
+  client: 'web' | 'admin' | 'userscript' | 'unknown'
+  device?: 'desktop' | 'mobile'
+  client_tag?: string
+}
+
+interface Result {
+  finished_at: string
+  duration_us: number
+  status_code: number | null
+  response_bytes: number | null
+  error_kind?: string
+}
+
+interface RequestTarget {
+  session_id?: number
+  game_id?: number
+  bvid?: string
+  page?: number
+  page_size?: number
+  batch_size?: number
+}
+
+export interface RequestRecord extends InFlight, Result {
+  target?: RequestTarget
+  response_cache: CacheState
+  snapshot_cache: CacheState
+  database: { count: number; total_us: number } | null
+  serialize_us: number | null
+}
+
+export interface OutboundCall extends Result {
+  call_id: string
+  operation_id: string
+  attempt: number
+  parent_request_id?: string
+  ai_job_id?: number
+  sync_run_id?: number
+  started_at: string
+  traffic: MonitorTraffic
+  provider: string
+  method: string
+  operation: string
+}
+
+export interface HTTPException extends Omit<Result, 'finished_at'> {
+  event_id: string
+  finished_ms: number
+  expires_ms: number
+  stream: MonitorStream
+  traffic: MonitorTraffic
+  method: string
+  operation: string
+  listener?: InFlight['listener']
+  client?: InFlight['client']
+  provider?: string
+  request_id?: string
+  operation_id?: string
+  attempt?: number
+  ai_job_id?: number
+  sync_run_id?: number
+  session_id?: number
+  game_id?: number
+  bvid?: string
+  slow: boolean
+  response_cache?: CacheState
+  snapshot_cache?: CacheState
+  query_count: number | null
+  query_total_us: number | null
+  serialize_us: number | null
+}
+
+export type TraceTarget = { request_id: string } | { operation_id: string }
+
+export interface MonitorTrace {
+  as_of: string
+  active?: InFlight
+  request?: RequestRecord
+  calls: OutboundCall[]
+  archive: HTTPException[]
+  truncated: boolean
+}
+
+export interface ExceptionCursor {
+  before_ms: string
+  before_id: string
+}
+
+export interface MonitorCursor {
+  boot_id: string
+  stream: MonitorStream
+  sequence: string // uint64，全程按字符串传递
+}
+
+export interface MonitorPage<T> {
+  items: T[]
+  next_cursor: MonitorCursor
+  has_more: boolean
+  reset: boolean
+  overwritten: number
+  dropped_total: number
+}
+
+export interface MonitorStats {
+  count: number
+  qps: number | null
+  failures: number
+  failure_rate: number | null
+  slow: number
+  status_1xx: number
+  status_2xx: number
+  status_3xx: number
+  status_4xx: number
+  status_5xx: number
+  no_response: number
+  mean_ms: number | null
+  p95_ms: number | null
+  p99_ms: number | null
+  max_ms: number | null
+  cache_hit_rate: number | null
+  snapshot_hit_rate: number | null
+  response_bytes: number
+  measured_sizes: number
+  retries: number
+}
+
+export interface MonitorOverview {
+  as_of: string
+  period_sec: number
+  boot_id: string
+  current_qps: number
+  in_flight: number
+  dropped_total: number
+  archive_dropped: number
+  flush_failed: boolean
+  summary: MonitorStats
+  trend: (MonitorStats & { start_unix: number })[]
+  routes: (MonitorStats & { method: string; operation: string; provider: string })[]
+}
+
+export interface VisitCounts {
+  game_opens: number
+  replay_opens: number
+  version_selects: number
+  official: number
+  clean: number
+  danmaku: number
+}
+
+export interface MonitorVisits {
+  as_of: string
+  period_sec: number
+  summary: VisitCounts
+  trend: (VisitCounts & { start_unix: number })[]
+  games: { game_id: number; name: string; count: number }[]
+  sessions: (Pick<VisitCounts, 'official' | 'clean' | 'danmaku'> & {
+    session_id: number; title: string; stream_date: string; count: number
+  })[]
+}
+
+export type TrafficFilter = MonitorTraffic | 'all'
+export interface MonitorFilters {
+  traffic: TrafficFilter
+  method?: string
+  operation?: string
+  provider?: string
+  status?: string
+  kind?: '' | 'slow' | 'error' | 'write'
+  q?: string
+}
+
+function read<T>(path: string, params: Record<string, string | undefined>, signal?: AbortSignal) {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value) query.set(key, value)
+  }
+  return request<T>(`/api/v1/admin/monitor/${path}?${query}`, { signal, cache: 'no-store' })
+}
+
+function readPage<T>(path: 'requests' | 'calls') {
+  return (filters: MonitorFilters, cursor?: MonitorCursor, signal?: AbortSignal) => {
+    const { traffic, method, status, kind, q, operation, provider } = filters
+    return read<MonitorPage<T>>(path, {
+      traffic, method, status, kind, q, operation, provider, limit: '100',
+      boot_id: cursor?.boot_id, stream: cursor?.stream, sequence: cursor?.sequence,
+    }, signal)
+  }
+}
+
+export const monitorApi = {
+  requests: readPage<RequestRecord>('requests'),
+  calls: readPage<OutboundCall>('calls'),
+  active: (traffic: TrafficFilter, signal?: AbortSignal) =>
+    read<{ items: InFlight[]; total: number }>('active', { traffic }, signal),
+  exceptions: (filters: MonitorFilters & { stream: MonitorStream | 'all'; kind: '' | 'slow' | 'error'; range: ExceptionRange }, signal?: AbortSignal, cursor?: ExceptionCursor) =>
+    read<{ items: HTTPException[]; has_more: boolean }>('exceptions', { ...filters, ...cursor, limit: '100' }, signal),
+  trace: (target: TraceTarget, signal?: AbortSignal) =>
+    read<MonitorTrace>('trace', target, signal),
+  overview: (filters: { traffic: TrafficFilter; stream: MonitorStream; range: MonitorRange }, signal?: AbortSignal) =>
+    read<MonitorOverview>('overview', filters, signal),
+  visits: (range: MonitorRange = '24h', signal?: AbortSignal) =>
+    read<MonitorVisits>('visits', { range }, signal),
+}

@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"biliup-clip/backend/internal/observability"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -48,6 +50,7 @@ func (l queryLogger) LogMode(level logger.LogLevel) logger.Interface {
 
 func (l *queryLogger) Trace(ctx context.Context, begin time.Time, _ func() (string, int64), err error) {
 	elapsed := time.Since(begin)
+	observability.RecordQuery(ctx, elapsed)
 	const sqliteBusy, sqliteLocked = 5, 6
 	code := 0
 	if err != nil {

@@ -1,5 +1,6 @@
 import { invalidateCacheByPrefix } from '../lib/clientCache'
 import { getAdminToken, getOrCreatePrivateUserID, request } from './http'
+import { monitorApi } from './monitor'
 import type { AIDraftSegment, AdminUnconfirmedRequestItem, FeedbackItem, SegmentItem } from './collab'
 import type { GameItem } from './games'
 import type {
@@ -685,6 +686,7 @@ export interface AdminUIPreferenceStats {
 
 // 管理员后台 CRUD & 反捣乱治理（全部仅挂在本机管理端口 127.0.0.1:8081）
 export const adminApi = {
+  monitor: monitorApi,
   getOverview: () => request<AdminOverview>('/api/v1/admin/overview'),
 
   getAnalytics: () => request<AdminAnalyticsPayload>('/api/v1/admin/analytics'),
@@ -711,6 +713,7 @@ export const adminApi = {
 
   downloadSQLiteBackup: async () => {
     const headers = new Headers()
+    headers.set('X-Lyco-Client', 'admin')
     headers.set('X-Private-User-ID', getOrCreatePrivateUserID())
     const token = getAdminToken()
     if (token) headers.set('X-Admin-Token', token)
@@ -1154,7 +1157,7 @@ export const adminApi = {
     if (input instanceof File) {
       const fd = new FormData()
       fd.append('file', input)
-      const headers: Record<string, string> = {}
+      const headers: Record<string, string> = { 'X-Lyco-Client': 'admin' }
       const adm = getAdminToken()
       if (adm) headers['X-Admin-Token'] = adm
       const resp = await fetch(`/api/v1/admin/games/${id}/cover`, {

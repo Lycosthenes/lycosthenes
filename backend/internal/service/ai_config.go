@@ -455,7 +455,7 @@ func (a *AIAutoTagService) ResetCircuitBreaker() (AIConfigView, error) {
 	return a.LoadAIConfigView(), nil
 }
 
-func (a *AIAutoTagService) tripCircuitBreaker(reason string, dedupKey string, category string) {
+func (a *AIAutoTagService) tripCircuitBreaker(ctx context.Context, reason string, dedupKey string, category string) {
 	a.cfgMu.Lock()
 	cur := a.LoadAIConfig()
 	alreadyBroken := cur.CircuitBroken
@@ -470,7 +470,7 @@ func (a *AIAutoTagService) tripCircuitBreaker(reason string, dedupKey string, ca
 		if dedupKey == "" {
 			dedupKey = fmt.Sprintf("ai_breaker:%s:%s", category, now.Format("2006-01-02"))
 		}
-		a.alerts.EmitAlert(context.Background(), AlertInput{
+		a.alerts.EmitAlert(ctx, AlertInput{
 			DedupKey: dedupKey,
 			Cooldown: 6 * time.Hour,
 			Category: category,
@@ -492,6 +492,10 @@ func (a *AIAutoTagService) recordJobSuccess() {
 }
 
 func (a *AIAutoTagService) recordJobFailure(errorKind, detail string) {
+	a.recordJobFailureContext(a.workerCtx, errorKind, detail)
+}
+
+func (a *AIAutoTagService) recordJobFailureContext(ctx context.Context, errorKind, detail string) {
 	a.cfgMu.Lock()
 	cur := a.LoadAIConfig()
 	cur.ConsecutiveFailures++
@@ -505,12 +509,12 @@ func (a *AIAutoTagService) recordJobFailure(errorKind, detail string) {
 
 	switch errorKind {
 	case AIErrorQuotaExhausted:
-		a.tripCircuitBreaker("上游 API 额度/余额不足: "+detail, "ai_quota_exhausted:"+time.Now().Format("2006-01-02"), AlertCatAIQuota)
+		a.tripCircuitBreaker(ctx, "上游 API 额度/余额不足: "+detail, "ai_quota_exhausted:"+time.Now().Format("2006-01-02"), AlertCatAIQuota)
 	case AIErrorAuth:
-		a.tripCircuitBreaker("上游 API 鉴权失败（Key 无效或权限不足）: "+detail, "ai_auth_err:"+time.Now().Format("2006-01-02"), AlertCatAIError)
+		a.tripCircuitBreaker(ctx, "上游 API 鉴权失败（Key 无效或权限不足）: "+detail, "ai_auth_err:"+time.Now().Format("2006-01-02"), AlertCatAIError)
 	case AIErrorRateLimit, AIErrorProviderDown:
 		if fails >= maxFails {
-			a.tripCircuitBreaker(
+			a.tripCircuitBreaker(ctx,
 				fmt.Sprintf("识别服务连续失败 %d 次 (%s): %s", fails, errorKind, detail),
 				fmt.Sprintf("ai_consec_fail:%s:%s", errorKind, time.Now().Format("2006-01-02")),
 				AlertCatAIError,
@@ -725,6 +729,10 @@ func (a *AIAutoTagService) checkQuota(cfg AIConfig, isAuto, ignoreBudget bool) e
 
 // CheckQuotaAfterJob 在任务完成后检查是否越过软预警线（默认80%）或硬熔断线（100%），按周期去重发送告警
 func (a *AIAutoTagService) CheckQuotaAfterJob() {
+	a.checkQuotaAfterJob(a.workerCtx)
+}
+
+func (a *AIAutoTagService) checkQuotaAfterJob(ctx context.Context) {
 	if a.alerts == nil {
 		return
 	}
@@ -762,7 +770,7 @@ func (a *AIAutoTagService) CheckQuotaAfterJob() {
 			continue
 		}
 		if it.pct >= 100 {
-			a.alerts.EmitAlert(context.Background(), AlertInput{
+			a.alerts.EmitAlert(ctx, AlertInput{
 				DedupKey: fmt.Sprintf("ai_quota_100:%s", it.periodKey),
 				Cooldown: 0, // 同周期仅推一次
 				Category: AlertCatAIQuota,
@@ -771,7 +779,7 @@ func (a *AIAutoTagService) CheckQuotaAfterJob() {
 				Message:  fmt.Sprintf("%s 已消耗 %s，自动分析已暂停（手动触发可选择越权放行）。", it.name, it.detail),
 			})
 		} else if it.pct >= warnPct {
-			a.alerts.EmitAlert(context.Background(), AlertInput{
+			a.alerts.EmitAlert(ctx, AlertInput{
 				DedupKey: fmt.Sprintf("ai_quota_warn:%s", it.periodKey),
 				Cooldown: 0,
 				Category: AlertCatAIQuota,

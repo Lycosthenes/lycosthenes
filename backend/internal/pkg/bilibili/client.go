@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"biliup-clip/backend/internal/observability"
 )
 
 const defaultUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -98,21 +100,19 @@ type VideoViewData struct {
 // GetVideoView 获取 B站视频元数据与全部分P列表
 func (c *Client) GetVideoView(ctx context.Context, bvid string) (*VideoViewData, error) {
 	u := fmt.Sprintf("https://api.bilibili.com/x/web-interface/view?bvid=%s", url.QueryEscape(bvid))
-	body, err := c.doGet(ctx, u)
-	if err != nil {
-		return nil, err
-	}
-
 	var resp struct {
 		Code    int            `json:"code"`
 		Message string         `json:"message"`
 		Data    *VideoViewData `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
+	validate := func() error {
+		if resp.Code != 0 || resp.Data == nil {
+			return fmt.Errorf("bilibili view api error (%d): %s", resp.Code, resp.Message)
+		}
+		return nil
 	}
-	if resp.Code != 0 || resp.Data == nil {
-		return nil, fmt.Errorf("bilibili view api error (%d): %s", resp.Code, resp.Message)
+	if err := c.doGet(ctx, "video_view", u, "", &resp, validate); err != nil {
+		return nil, err
 	}
 	resp.Data.Pic = NormalizeImageURL(resp.Data.Pic)
 	return resp.Data, nil
@@ -131,21 +131,19 @@ type VideoshotData struct {
 // GetVideoshot 获取指定分P的雪碧图与时间戳索引（毫秒级获取几小时回放缩略图的核心）
 func (c *Client) GetVideoshot(ctx context.Context, bvid string, cid int64) (*VideoshotData, error) {
 	u := fmt.Sprintf("https://api.bilibili.com/x/player/videoshot?bvid=%s&cid=%d&index=1", url.QueryEscape(bvid), cid)
-	body, err := c.doGet(ctx, u)
-	if err != nil {
-		return nil, err
-	}
-
 	var resp struct {
 		Code    int            `json:"code"`
 		Message string         `json:"message"`
 		Data    *VideoshotData `json:"data"`
 	}
-	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, err
+	validate := func() error {
+		if resp.Code != 0 || resp.Data == nil {
+			return fmt.Errorf("bilibili videoshot api error (%d): %s", resp.Code, resp.Message)
+		}
+		return nil
 	}
-	if resp.Code != 0 || resp.Data == nil {
-		return nil, fmt.Errorf("bilibili videoshot api error (%d): %s", resp.Code, resp.Message)
+	if err := c.doGet(ctx, "videoshot", u, "", &resp, validate); err != nil {
+		return nil, err
 	}
 
 	for i, img := range resp.Data.Images {
@@ -178,7 +176,7 @@ func (c *Client) FetchImage(ctx context.Context, imgURL string) ([]byte, string,
 	req.Header.Set("User-Agent", defaultUA)
 	req.Header.Set("Referer", "https://www.bilibili.com/")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderCDN, "image")
 	if err != nil {
 		return nil, "", err
 	}
@@ -198,14 +196,11 @@ func (c *Client) FetchImage(ctx context.Context, imgURL string) ([]byte, string,
 	return data, ct, nil
 }
 
-func (c *Client) doGet(ctx context.Context, rawURL string) ([]byte, error) {
-	return c.doGetWithReferer(ctx, rawURL, "https://www.bilibili.com/")
-}
-
-func (c *Client) doGetWithReferer(ctx context.Context, rawURL, referer string) ([]byte, error) {
+// 由调用方按业务语义判断响应是否有效。nav 允许未登录的响应，传入 nil。
+func (c *Client) doGet(ctx context.Context, operation, rawURL, referer string, target any, validate func() error) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("User-Agent", defaultUA)
 	if referer == "" {
@@ -217,16 +212,27 @@ func (c *Client) doGetWithReferer(ctx context.Context, rawURL, referer string) (
 		req.Header.Set("Cookie", ck)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := observability.Do(c.httpClient, req, observability.ProviderBilibili, operation)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("bilibili http status %d", resp.StatusCode)
+		return fmt.Errorf("bilibili http status %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+	if err != nil {
+		return err
+	}
+	err = json.Unmarshal(body, target)
+	if err == nil && validate != nil {
+		err = validate()
+	}
+	if err != nil {
+		observability.MarkProviderError(resp)
+	}
+	return err
 }
 
 func NormalizeImageURL(u string) string {

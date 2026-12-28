@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { AlertCircle, ArrowLeft, ArrowUp, Play } from 'lucide-vue-next'
-import { api, type GameAppearance, type GameChildBrief, type GameItem } from '../api/client'
+import { useGameDetail } from '../composables/games/useGameDetail'
 import { getBiliLinkTarget } from '../utils/biliLink'
 import GameDetailContent, { type DetailStickySummary } from '../components/games/GameDetailContent.vue'
 
@@ -10,12 +10,7 @@ const route = useRoute()
 const router = useRouter()
 const biliTarget = getBiliLinkTarget()
 
-const game = ref<GameItem | null>(null)
-const children = ref<GameChildBrief[]>([])
-const subTags = ref<Array<{ tag: string; count: number }>>([])
-const appearances = ref<GameAppearance[]>([])
-const loading = ref(true)
-const errorMsg = ref('')
+const { game, children, subTags, appearances, loading, errorMsg, loadDetail } = useGameDetail()
 
 const detailRef = ref<InstanceType<typeof GameDetailContent> | null>(null)
 const stickySummary = ref<DetailStickySummary>({
@@ -43,49 +38,6 @@ function onStickyNextClick() {
   }
 }
 
-async function loadDetail() {
-  const id = gameId.value
-  if (!Number.isFinite(id) || id <= 0) {
-    errorMsg.value = '无效的游戏 ID'
-    loading.value = false
-    return
-  }
-  errorMsg.value = ''
-  const cached = api.peekGameDetailCache(id)
-  if (cached) {
-    game.value = cached.game
-    children.value = cached.children || []
-    subTags.value = cached.sub_tags || []
-    appearances.value = cached.appearances || []
-    loading.value = false
-  } else {
-    loading.value = true
-  }
-  try {
-    const res = await api.getGameDetail(id, {
-      onRevalidated: (fresh) => {
-        if (gameId.value !== id) return
-        game.value = fresh.game
-        children.value = fresh.children || []
-        subTags.value = fresh.sub_tags || []
-        appearances.value = fresh.appearances || []
-      },
-    })
-    if (gameId.value !== id) return
-    game.value = res.game
-    children.value = res.children || []
-    subTags.value = res.sub_tags || []
-    appearances.value = res.appearances || []
-  } catch (e: any) {
-    if (!cached) {
-      game.value = null
-      errorMsg.value = e?.message || '未能加载该游戏详情'
-    }
-  } finally {
-    loading.value = false
-  }
-}
-
 function goBack() {
   if (window.history.length > 1 && window.history.state?.back) {
     router.back()
@@ -95,14 +47,14 @@ function goBack() {
 }
 
 onMounted(() => {
-  loadDetail()
+  void loadDetail(gameId.value)
   onWindowScroll()
   window.addEventListener('scroll', onWindowScroll, { passive: true })
 })
 onUnmounted(() => {
   window.removeEventListener('scroll', onWindowScroll)
 })
-watch(gameId, loadDetail)
+watch(gameId, (id) => loadDetail(id))
 </script>
 
 <template>

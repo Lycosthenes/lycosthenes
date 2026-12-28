@@ -2,7 +2,6 @@ package api
 
 import (
 	"crypto/subtle"
-	"encoding/json"
 	"log"
 	"net/http"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/pkg/bilibili"
 	"biliup-clip/backend/internal/pkg/steam"
 	"biliup-clip/backend/internal/service"
@@ -23,6 +23,7 @@ import (
 )
 
 type Server struct {
+	monitor       *observability.Collector
 	cfg           *config.Config
 	db            *gorm.DB
 	bili          *bilibili.Client
@@ -36,6 +37,7 @@ type Server struct {
 	aiSvc         *service.AIAutoTagService
 	alertSvc      *service.AlertService
 	limiter       *ipRateLimiter
+	visitLimiter  *ipRateLimiter
 	changes       *service.ChangeFeed
 	respCache     *responseCache
 	randomPool    *randomClipPoolCache
@@ -51,6 +53,7 @@ type Server struct {
 // NewServer 只接收已初始化的服务，构造路由不访问数据库或启动任务。
 func NewServer(app *bootstrap.Application) *Server {
 	srv := &Server{
+		monitor:       app.Monitor,
 		cfg:           app.Config,
 		db:            app.DB,
 		bili:          app.BiliClient,
@@ -65,6 +68,7 @@ func NewServer(app *bootstrap.Application) *Server {
 		alertSvc:      app.Alerts,
 		changes:       app.Changes,
 		limiter:       newIPRateLimiter(60, time.Minute),
+		visitLimiter:  newIPRateLimiter(60, time.Minute),
 		respCache:     newResponseCache(),
 		randomPool:    newRandomClipPoolCache(),
 		sessionsCache: newSessionsSnapshotCache(),
@@ -91,7 +95,7 @@ func accessLogMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		path := c.Request.URL.Path
-		method := c.Request.Method
+		method := observability.HTTPMethod(c.Request.Method)
 		c.Next()
 
 		status := c.Writer.Status()
@@ -99,10 +103,10 @@ func accessLogMiddleware() gin.HandlerFunc {
 
 		isErr := status >= 400
 		isSlow := latency >= time.Second
-		isWrite := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
+		isWrite := isWriteMethod(method)
 
 		if !isErr && !isSlow {
-			if path == "/api/v1/health" ||
+			if path == "/api/v1/health" || path == "/api/v1/telemetry/visits" ||
 				strings.HasPrefix(path, "/assets/") ||
 				strings.HasPrefix(path, "/covers/") ||
 				path == "/logo.png" || path == "/favicon.png" || path == "/favicon.ico" || path == "/apple-touch-icon.png" {
@@ -123,18 +127,28 @@ func accessLogMiddleware() gin.HandlerFunc {
 		} else if isSlow {
 			tag = "HTTP SLOW"
 		}
-		log.Printf("[%s %d] %s %s (%s) ip=%s", tag, status, method, path, latency.Round(time.Millisecond), c.ClientIP())
+		id, _ := observability.RequestFromContext(c.Request.Context())
+		log.Printf("[%s %d] %s %s (%s) request_id=%s", tag, status, method, requestRoute(c), latency.Round(time.Millisecond), id)
 	}
 }
 
 func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 	r := gin.New()
-	r.Use(gin.Recovery())
-	r.Use(accessLogMiddleware())
+	distDir := strings.TrimSpace(s.cfg.StaticDistDir)
+	var spa bool
+	if distDir != "" {
+		st, err := os.Stat(distDir)
+		spa = err == nil && st.IsDir()
+	}
 	r.Use(func(c *gin.Context) {
 		c.Set(ctxKeyAdminEnabled, adminEnabled)
 		c.Next()
 	})
+	if s.monitor != nil {
+		r.Use(s.monitorMiddleware(adminEnabled, spa))
+	}
+	r.Use(accessLogMiddleware())
+	r.Use(gin.CustomRecoveryWithWriter(nil, recoverRequest))
 	r.Use(corsMiddleware())
 	r.Use(gzipMiddleware())
 	r.Use(s.cacheInvalidationMiddleware())
@@ -185,6 +199,7 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 				c.Next()
 			}, s.adminOnlyMiddleware())
 			{
+				s.registerMonitoring(admin)
 				admin.GET("/overview", s.handleAdminOverview)
 				admin.GET("/analytics", s.handleAdminAnalytics)
 				admin.GET("/health-check", s.handleAdminHealthCheck)
@@ -346,43 +361,42 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 
 		// 匿名去重 UI 视图偏好统计上报（仅允许白名单枚举写入，绝无删除接口）
 		v1.POST("/telemetry/ui-preference", s.writeLimitMiddleware(), s.handleReportUIPreference)
+		v1.POST("/telemetry/visits", s.handleReportVisit)
 	}
 
 	// 可选：单端口模式直接托管打包后的 Vue 前端 dist/（便于一键内网穿透或单二进制部署）
-	if distDir := strings.TrimSpace(s.cfg.StaticDistDir); distDir != "" {
-		if st, err := os.Stat(distDir); err == nil && st.IsDir() {
-			r.NoRoute(func(c *gin.Context) {
-				reqPath := c.Request.URL.Path
-				if strings.HasPrefix(reqPath, "/api/") {
-					c.JSON(http.StatusNotFound, gin.H{"error": "API route not found"})
-					return
+	if spa {
+		r.NoRoute(func(c *gin.Context) {
+			reqPath := c.Request.URL.Path
+			if strings.HasPrefix(reqPath, "/api/") {
+				c.JSON(http.StatusNotFound, gin.H{"error": "API route not found"})
+				return
+			}
+			if strings.HasPrefix(reqPath, "/covers/") {
+				c.Status(http.StatusNotFound)
+				return
+			}
+			if !adminEnabled && (reqPath == "/admin" || strings.HasPrefix(reqPath, "/admin/")) {
+				c.String(http.StatusNotFound, "404 page not found")
+				return
+			}
+			clean := filepath.Clean(strings.TrimPrefix(reqPath, "/"))
+			candidate := filepath.Join(distDir, clean)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				if strings.HasPrefix(clean, "assets/") || strings.HasPrefix(clean, "assets\\") {
+					c.Header("Cache-Control", "public, max-age=31536000, immutable")
+				} else if strings.HasPrefix(clean, "covers/") || strings.HasPrefix(clean, "covers\\") ||
+					clean == "logo.png" || clean == "favicon.png" || clean == "favicon.ico" || clean == "apple-touch-icon.png" {
+					c.Header("Cache-Control", "public, max-age=86400")
+				} else if clean == "index.html" {
+					setPublicEdgeCache(c, 60)
 				}
-				if strings.HasPrefix(reqPath, "/covers/") {
-					c.Status(http.StatusNotFound)
-					return
-				}
-				if !adminEnabled && (reqPath == "/admin" || strings.HasPrefix(reqPath, "/admin/")) {
-					c.String(http.StatusNotFound, "404 page not found")
-					return
-				}
-				clean := filepath.Clean(strings.TrimPrefix(reqPath, "/"))
-				candidate := filepath.Join(distDir, clean)
-				if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-					if strings.HasPrefix(clean, "assets/") || strings.HasPrefix(clean, "assets\\") {
-						c.Header("Cache-Control", "public, max-age=31536000, immutable")
-					} else if strings.HasPrefix(clean, "covers/") || strings.HasPrefix(clean, "covers\\") ||
-						clean == "logo.png" || clean == "favicon.png" || clean == "favicon.ico" || clean == "apple-touch-icon.png" {
-						c.Header("Cache-Control", "public, max-age=86400")
-					} else if clean == "index.html" {
-						setPublicEdgeCache(c, 60)
-					}
-					c.File(candidate)
-					return
-				}
-				setPublicEdgeCache(c, 60)
-				c.File(filepath.Join(distDir, "index.html"))
-			})
-		}
+				c.File(candidate)
+				return
+			}
+			setPublicEdgeCache(c, 60)
+			c.File(filepath.Join(distDir, "index.html"))
+		})
 	}
 
 	return r
@@ -427,7 +441,7 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 		bySession[seg.SessionID] = append(bySession[seg.SessionID], seg)
 	}
 	humanSegCount := int64(len(manual))
-	pendingAIDrafts, _, err := s.loadGalleryAIDrafts(allGames)
+	pendingAIDrafts, _, err := service.LoadGalleryAIDrafts(db, allGames)
 	if queryFailed(c, err) {
 		return
 	}
@@ -451,24 +465,24 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 		src := &srcSnap.BackupSources[i]
 		src.TitleRules = src.TitleRules.FilterOnly()
 	}
-	payload, err := json.Marshal(gin.H{
-		"target_up_mid":       srcSnap.TargetUPMID,
-		"target_up_name":      srcSnap.TargetUPName,
-		"site_title":          rtCfg.SiteTitle,
-		"gallery_title":       rtCfg.GalleryTitle,
+	payload, err := marshalMonitored(c, gin.H{
+		"target_up_mid":        srcSnap.TargetUPMID,
+		"target_up_name":       srcSnap.TargetUPName,
+		"site_title":           rtCfg.SiteTitle,
+		"gallery_title":        rtCfg.GalleryTitle,
 		"official_series_id":   srcSnap.OfficialSeriesID,
 		"official_title_rules": srcSnap.OfficialTitleRules.FilterOnly(),
 		"backup_up_mid":        srcSnap.BackupUPMID,
-		"backup_up_name":      srcSnap.BackupUPName,
-		"backup_title_filter": srcSnap.BackupTitleFilter,
-		"backup_sources":      srcSnap.BackupSources,
-		"pure_data_mode":      s.cfg.PureDataMode,
-		"admin_enabled":       adminEnabled,
-		"guestbook_mode":      rtCfg.GuestbookMode,
-		"readonly_mode":       rtCfg.ReadonlyMode,
-		"min_trust_write":     rtCfg.MinTrustWrite,
-		"announcement":        rtCfg.Announcement,
-		"announcement_level":  rtCfg.AnnouncementLevel,
+		"backup_up_name":       srcSnap.BackupUPName,
+		"backup_title_filter":  srcSnap.BackupTitleFilter,
+		"backup_sources":       srcSnap.BackupSources,
+		"pure_data_mode":       s.cfg.PureDataMode,
+		"admin_enabled":        adminEnabled,
+		"guestbook_mode":       rtCfg.GuestbookMode,
+		"readonly_mode":        rtCfg.ReadonlyMode,
+		"min_trust_write":      rtCfg.MinTrustWrite,
+		"announcement":         rtCfg.Announcement,
+		"announcement_level":   rtCfg.AnnouncementLevel,
 		"stats": gin.H{
 			"sessions":          sessionCount,
 			"videos":            videoCount,
@@ -542,7 +556,7 @@ func corsMiddleware() gin.HandlerFunc {
 		}
 		c.Header("Access-Control-Allow-Origin", origin)
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Private-User-ID, X-Admin-Token")
+		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Private-User-ID, X-Admin-Token, X-Lyco-Client")
 		c.Header("Access-Control-Max-Age", "86400")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)

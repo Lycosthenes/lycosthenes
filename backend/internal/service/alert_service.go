@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -72,6 +73,7 @@ type ChannelTestResult struct {
 type AlertService struct {
 	db     *gorm.DB
 	client *http.Client
+	sink   observability.CallSink
 	mu     sync.Mutex
 }
 
@@ -83,6 +85,9 @@ func NewAlertService(db *gorm.DB) *AlertService {
 		},
 	}
 }
+
+// SetCallSink 在启动时配置无上游请求的后台告警。
+func (s *AlertService) SetCallSink(sink observability.CallSink) { s.sink = sink }
 
 func severityRank(sev string) int {
 	switch strings.ToLower(strings.TrimSpace(sev)) {
@@ -239,16 +244,16 @@ func (s *AlertService) EmitAlert(ctx context.Context, in AlertInput) (*model.Sys
 
 	log.Printf("🔔 [Alert:%s/%s] %s — %s", alert.Category, alert.Severity, alert.Title, alert.Message)
 
-	go s.dispatchExternal(&alert)
+	go s.dispatchExternal(context.WithoutCancel(ctx), &alert)
 	return &alert, true
 }
 
-func (s *AlertService) dispatchExternal(alert *model.SystemAlert) {
+func (s *AlertService) dispatchExternal(parent context.Context, alert *model.SystemAlert) {
 	store := s.LoadChannels()
 	if !store.Enabled || len(store.Channels) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 
 	sentAny := false
@@ -402,6 +407,9 @@ func (s *AlertService) sendToChannel(ctx context.Context, ch AlertChannelConfig,
 }
 
 func (s *AlertService) postJSON(ctx context.Context, endpoint string, payload any, bearer string) error {
+	if observability.SinkFromContext(ctx) == nil {
+		ctx = observability.WithSink(ctx, s.sink)
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -414,7 +422,7 @@ func (s *AlertService) postJSON(ctx context.Context, endpoint string, payload an
 	if strings.TrimSpace(bearer) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(bearer))
 	}
-	resp, err := s.client.Do(req)
+	resp, err := observability.Do(s.client, req, observability.ProviderNotify, "push")
 	if err != nil {
 		return err
 	}

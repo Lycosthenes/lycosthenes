@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/service"
 
 	"gorm.io/gorm"
@@ -28,6 +29,9 @@ var migrations = []struct {
 	{"initial_game_catalog", initializeGameCatalog},
 	{"claim_draft_job_id", addClaimDraftJobID},
 	{"task_finished_at_indexes", indexFinishedTasks},
+	{"http_observability", migrateHTTPObservability},
+	{"anonymous_visit_events", migrateVisitEvents},
+	{"http_exception_operation_index", indexExceptionOperation},
 }
 
 func schemaVersion(db *gorm.DB) (int, error) {
@@ -195,4 +199,20 @@ func indexFinishedTasks(tx *gorm.DB) error {
 		}
 	}
 	return nil
+}
+
+func migrateHTTPObservability(tx *gorm.DB) error {
+	return tx.AutoMigrate(&observability.HTTPBucket{}, &observability.HTTPException{})
+}
+
+func migrateVisitEvents(tx *gorm.DB) error {
+	return tx.AutoMigrate(&observability.VisitEvent{})
+}
+
+func indexExceptionOperation(tx *gorm.DB) error {
+	const name = "idx_http_exc_operation"
+	if tx.Migrator().HasIndex(&observability.HTTPException{}, name) {
+		return nil
+	}
+	return tx.Migrator().CreateIndex(&observability.HTTPException{}, name)
 }

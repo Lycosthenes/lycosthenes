@@ -13,6 +13,7 @@ import (
 	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/database"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/pkg/bilibili"
 	"biliup-clip/backend/internal/service"
 
@@ -43,6 +44,7 @@ func fetchMedialistWithRetry(
 	cursor int64,
 	ps int,
 ) (*bilibili.MedialistPage, error) {
+	ctx = observability.WithOperation(ctx, observability.ProviderBilibili, "medialist")
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		page, err := client.ListMedialistResources(ctx, listType, bizID, cursor, ps)
@@ -123,6 +125,9 @@ func run() error {
 		defer conn.Close()
 	}
 	biliClient := rt.BiliClient
+	monitor := observability.NewCollector(db)
+	monitor.Start()
+	defer monitor.Stop()
 	syncSvc := rt.SyncSvc
 
 	// Preload existing BVIDs for fast O(1) skip
@@ -136,7 +141,7 @@ func run() error {
 	}
 	log.Printf("[history-sync] loaded %d existing videos in DB; target min-date=%s", len(existsSet), *minDate)
 
-	ctx := context.Background()
+	ctx := observability.WithSink(context.Background(), monitor)
 	t0 := time.Now()
 	var failures []error
 

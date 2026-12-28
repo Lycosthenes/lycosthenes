@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import {
+  Activity,
   AlertCircle,
   Bell,
   Bot,
@@ -31,7 +32,9 @@ import AdminCurationPanel, { type CurationSubTab } from '../components/admin/Adm
 import AdminCommunityPanel, { type CommunitySubTab } from '../components/admin/AdminCommunityPanel.vue'
 import AdminSessionsManager from '../components/admin/AdminSessionsManager.vue'
 
-type AdminTab = 'overview' | 'tasks' | 'curation' | 'sessions' | 'games' | 'community'
+const AdminMonitor = defineAsyncComponent(() => import('../components/admin/AdminMonitor.vue'))
+
+type AdminTab = 'overview' | 'monitor' | 'tasks' | 'curation' | 'sessions' | 'games' | 'community'
 type OverviewSubTab = 'ops' | 'config'
 type TasksSubTab = 'ai_queue' | 'sync_runs' | 'alerts'
 
@@ -395,7 +398,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <!-- 主功能导航 Tab（精简 6 项单行） -->
+      <!-- 主功能导航 Tab -->
       <div class="flex items-center gap-1.5 overflow-x-auto bg-slate-900/90 p-1.5 rounded-2xl border border-slate-800">
         <button
           @click="switchTab('overview')"
@@ -403,6 +406,14 @@ onUnmounted(() => {
           :class="activeTab === 'overview' ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40' : 'text-slate-400 hover:text-slate-200 border border-transparent'"
         >
           <LayoutDashboard class="w-3.5 h-3.5" /> 概览与配置
+        </button>
+
+        <button
+          @click="switchTab('monitor')"
+          class="px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition cursor-pointer"
+          :class="activeTab === 'monitor' ? 'bg-teal-500/20 text-teal-200 border border-teal-500/40' : 'text-slate-400 hover:text-slate-200 border border-transparent'"
+        >
+          <Activity class="w-3.5 h-3.5" /> 运行监控
         </button>
 
         <button
@@ -515,6 +526,8 @@ onUnmounted(() => {
           @changed="refreshOverviewOnly"
         />
       </div>
+
+      <AdminMonitor v-else-if="activeTab === 'monitor'" :reload-nonce="reloadNonce" />
 
       <!-- TAB 2: 任务中心（AI 视觉队列 + 同步/对账流水 + 系统告警） -->
       <AdminTaskCenter

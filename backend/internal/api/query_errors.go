@@ -5,6 +5,8 @@ import (
 	"log"
 	"net/http"
 
+	"biliup-clip/backend/internal/observability"
+
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -22,7 +24,11 @@ func storageFailed(c *gin.Context, err error, message string) bool {
 	if err == nil {
 		return false
 	}
-	log.Printf("[storage] %s %s: %v", c.Request.Method, c.FullPath(), err)
+	if r := monitorRecord(c); r != nil {
+		r.ErrorKind = observability.ErrorStorage
+	}
+	id, _ := observability.RequestFromContext(c.Request.Context())
+	log.Printf("[storage] %s %s request_id=%s (%T)", observability.HTTPMethod(c.Request.Method), requestRoute(c), id, err)
 	setPrivateNoStore(c)
 	c.JSON(http.StatusInternalServerError, gin.H{"error": message})
 	return true

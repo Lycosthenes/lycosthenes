@@ -26,6 +26,7 @@ import (
 // 3. ?bvid=BVxxx           -> 返回该视频所属场次的全部切片
 // 4. ?cid=12345            -> 投影为该单P内的本地秒数
 func (s *Server) handleGetSegments(c *gin.Context) {
+	db := s.db.WithContext(c.Request.Context())
 	setPrivateNoStore(c)
 	sessionIDStr := c.Query("session_id")
 	cidStr := c.Query("cid")
@@ -75,7 +76,7 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 
 	if bvid != "" {
 		var video model.Video
-		if err := s.db.Preload("Parts", func(db *gorm.DB) *gorm.DB {
+		if err := db.Preload("Parts", func(db *gorm.DB) *gorm.DB {
 			return db.Order("page ASC")
 		}).Where("bvid = ?", bvid).First(&video).Error; err != nil {
 			// 油猴脚本在尚未有人打标的新回放页面打开时，返回空列表（200 OK）而不是 404
@@ -140,7 +141,7 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 
 		// 仅投影最近成功任务中尚未被人工覆盖的待审草稿。
 		var latestJob model.AIAnalysisJob
-		err = s.db.Select("drafts_json").Where("session_id = ? AND status = ?", video.SessionID, service.AIJobStatusDone).
+		err = db.Select("drafts_json").Where("session_id = ? AND status = ?", video.SessionID, service.AIJobStatusDone).
 			Order("id DESC").Limit(1).Find(&latestJob).Error
 		if queryFailed(c, err) {
 			return
@@ -164,7 +165,7 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 			gameMap := make(map[uint]model.Game)
 			if len(gameIDs) > 0 {
 				var games []model.Game
-				if queryFailed(c, s.db.Where("id IN ?", gameIDs).Find(&games).Error) {
+				if queryFailed(c, db.Where("id IN ?", gameIDs).Find(&games).Error) {
 					return
 				}
 				for _, g := range games {

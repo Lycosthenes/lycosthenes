@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"biliup-clip/backend/internal/observability"
+
 	"github.com/gin-gonic/gin"
 )
 
@@ -196,6 +198,12 @@ func (rc *responseCache) ServeJSON(c *gin.Context, key string) bool {
 		return false
 	}
 	entry, revision, ok := rc.getEntry(key)
+	if r := monitorRecord(c); r != nil {
+		r.ResponseCache = observability.CacheMiss
+		if ok {
+			r.ResponseCache = observability.CacheHit
+		}
+	}
 	if !ok {
 		c.Set(responseCacheRevisionKey, revision)
 		return false

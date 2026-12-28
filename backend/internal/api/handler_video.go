@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +15,7 @@ import (
 
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/pkg/bilibili"
 	"biliup-clip/backend/internal/service"
 
@@ -99,6 +99,11 @@ func (s *Server) handleLookupSessionsByBVIDs(c *gin.Context) {
 		if len(bvids) >= 150 {
 			break
 		}
+	}
+
+	if r := monitorRecord(c); r != nil {
+		n := len(bvids)
+		r.Target = &observability.RequestTarget{BatchSize: &n}
 	}
 
 	type gameBadge struct {
@@ -252,7 +257,7 @@ func (s *Server) handleTaggedSessionsIndex(c *gin.Context) {
 		"pure_data_mode": s.cfg.PureDataMode,
 		"by_bvid":        byBVID,
 	}
-	if raw, err := json.Marshal(resp); err == nil {
+	if raw, err := marshalMonitored(c, resp); err == nil {
 		s.respCache.SetAndServeJSON(c, cacheKey, raw, 30*time.Second)
 		return
 	}
@@ -282,7 +287,7 @@ type sessionsSnapshot struct {
 	items   []cachedSessionItem
 }
 
-func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
+func (s *Server) buildSessionsSnapshot(db *gorm.DB) (*sessionsSnapshot, error) {
 	now := time.Now()
 	policy := service.DefaultSyncPolicy(30)
 	if s.syncSvc != nil {
@@ -292,7 +297,7 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 	// 列表页无需序列化全量 VideoPart 对象，改为只加载 Videos + 聚合 parts_count；
 	// 全量聚合结果缓存在内存中间快照中，翻页与关键字检索直接走 O(N) 内存切片（~1ms）
 	var sessions []model.StreamSession
-	if err := s.db.Preload("Videos").Order("stream_date DESC, id DESC").Find(&sessions).Error; err != nil {
+	if err := db.Preload("Videos").Order("stream_date DESC, id DESC").Find(&sessions).Error; err != nil {
 		return nil, err
 	}
 
@@ -301,7 +306,7 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 		Cnt     int
 	}
 	var partRows []partCountRow
-	if err := s.db.Model(&model.VideoPart{}).Select("video_id, count(*) as cnt").Group("video_id").Scan(&partRows).Error; err != nil {
+	if err := db.Model(&model.VideoPart{}).Select("video_id, count(*) as cnt").Group("video_id").Scan(&partRows).Error; err != nil {
 		return nil, err
 	}
 	partCntMap := make(map[uint]int, len(partRows))
@@ -318,16 +323,16 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 		}
 	}
 
-	tags, err := service.LoadSessionTags(s.db, nil)
+	tags, err := service.LoadSessionTags(db, nil)
 	if err != nil {
 		return nil, err
 	}
-	status, err := service.LoadSessionAIStatus(s.db)
+	status, err := service.LoadSessionAIStatus(db)
 	if err != nil {
 		return nil, err
 	}
 	var allGames []model.Game
-	if err := s.db.Select("id, type, name, name_en, aliases, color").Find(&allGames).Error; err != nil {
+	if err := db.Select("id, type, name, name_en, aliases, color").Find(&allGames).Error; err != nil {
 		return nil, err
 	}
 	gameByID := make(map[uint]model.Game, len(allGames))
@@ -411,7 +416,9 @@ func (s *Server) handleListSessions(c *gin.Context) {
 		}
 	}()
 
-	snap, err := s.getSessionsSnapshot()
+	snap, err := s.sessionsCache.forRequest(c, func() (*sessionsSnapshot, error) {
+		return s.buildSessionsSnapshot(s.db.WithContext(c.Request.Context()))
+	})
 	if err != nil {
 		queryFailed(c, err)
 		return
@@ -487,7 +494,7 @@ func (s *Server) handleListSessions(c *gin.Context) {
 		"page_size": pageSize,
 		"has_more":  hasMore,
 	}
-	if raw, err := json.Marshal(payload); err == nil {
+	if raw, err := marshalMonitored(c, payload); err == nil {
 		s.respCache.SetAndServeJSON(c, cacheKey, raw, 30*time.Second)
 		return
 	}
@@ -511,7 +518,7 @@ func (s *Server) handleGetSession(c *gin.Context) {
 	}
 
 	var sess model.StreamSession
-	if recordFailed(c, s.db.Preload("Videos.Parts").First(&sess, id).Error, "直播场次不存在") {
+	if recordFailed(c, s.db.WithContext(c.Request.Context()).Preload("Videos.Parts").First(&sess, id).Error, "直播场次不存在") {
 		return
 	}
 
@@ -552,7 +559,7 @@ func (s *Server) handleListVideos(c *gin.Context) {
 	sourceType := c.Query("source_type")
 	q := strings.TrimSpace(c.Query("q"))
 
-	tx := s.db.Model(&model.Video{}).Preload("Parts").Order("pub_date DESC")
+	tx := s.db.WithContext(c.Request.Context()).Model(&model.Video{}).Preload("Parts").Order("pub_date DESC")
 	if sourceType != "" {
 		tx = tx.Where("source_type = ?", sourceType)
 	}
@@ -577,7 +584,7 @@ func (s *Server) handleListVideos(c *gin.Context) {
 			Cnt       int64
 		}
 		var counts []countRow
-		if queryFailed(c, s.db.Model(&model.Segment{}).
+		if queryFailed(c, s.db.WithContext(c.Request.Context()).Model(&model.Segment{}).
 			Select("session_id, count(*) as cnt").
 			Where("session_id IN ? AND score > ? AND shadow_hidden = ?", sessIDs, service.HideScoreThreshold, false).
 			Group("session_id").
@@ -605,14 +612,14 @@ func (s *Server) handleGetVideo(c *gin.Context) {
 	}
 
 	var video model.Video
-	if recordFailed(c, s.db.Preload("Parts").Where("bvid = ?", bvid).First(&video).Error, "视频未收录，请先导入 BV 号") {
+	if recordFailed(c, s.db.WithContext(c.Request.Context()).Preload("Parts").Where("bvid = ?", bvid).First(&video).Error, "视频未收录，请先导入 BV 号") {
 		return
 	}
 	enrichVideoPartsOffset(&video)
 
 	var sess model.StreamSession
 	if video.SessionID > 0 {
-		if queryFailed(c, s.db.Preload("Videos.Parts").First(&sess, video.SessionID).Error) {
+		if queryFailed(c, s.db.WithContext(c.Request.Context()).Preload("Videos.Parts").First(&sess, video.SessionID).Error) {
 			return
 		}
 

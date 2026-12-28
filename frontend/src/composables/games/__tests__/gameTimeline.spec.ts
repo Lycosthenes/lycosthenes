@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { computed, createApp, effectScope, h, nextTick, reactive, type App } from 'vue'
 import type { GameAppearance, GameItem, VideoJumpSource } from '../../../api/client'
 import GameDetailContent, { type DetailStickySummary } from '../../../components/games/GameDetailContent.vue'
@@ -35,9 +35,15 @@ function appearance(id: number, overrides: Partial<GameAppearance> = {}): GameAp
   }
 }
 
+const post = vi.fn()
+beforeEach(() => {
+  vi.stubGlobal('fetch', post.mockResolvedValue({ ok: true }))
+})
+
 let mounted: App | undefined
 let scope: ReturnType<typeof effectScope> | undefined
 afterEach(() => {
+  vi.unstubAllGlobals()
   mounted?.unmount()
   mounted = undefined
   scope?.stop()
@@ -160,12 +166,15 @@ describe('game session timeline', () => {
     await nextTick()
     expect(inputs[1].value).toBe('bonus')
     expect(host.querySelectorAll('article')).toHaveLength(1)
+    expect(post).not.toHaveBeenCalled()
     const primary = host.querySelector<HTMLAnchorElement>('article a')!
     primary.addEventListener('click', (e) => e.preventDefault())
     primary.click()
     await nextTick()
     expect(getGameWatchRecord(game.id)?.last_bvid).toBe('BV1')
     expect(summaries.at(-1)?.nextEpisode?.epNo).toBe(1)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(post.mock.calls[0][1].body)).toMatchObject({ event_kind: 'version_select', session_id: 2, variant: 'official' })
     host.querySelector<HTMLButtonElement>('article button[title="点击手动标记本场已看"]')!.click()
     await nextTick()
     expect(summaries.at(-1)?.watchedSessions).toBe(1)
@@ -175,5 +184,15 @@ describe('game session timeline', () => {
     Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '撤销')!.click()
     await nextTick()
     expect(summaries.at(-1)?.watchedSessions).toBe(1)
+    expect(post).toHaveBeenCalledTimes(1)
+    for (const label of ['重看此场', '下一场 #1']) {
+      const link = Array.from(host.querySelectorAll('a')).find(a => a.textContent?.includes(label))!
+      link.addEventListener('click', e => e.preventDefault())
+      link.click()
+      await nextTick()
+    }
+    expect(post).toHaveBeenCalledTimes(3)
+    expect(JSON.parse(post.mock.calls[1][1].body)).toMatchObject({ event_kind: 'replay_open', session_id: 2 })
+    expect(JSON.parse(post.mock.calls[2][1].body)).toMatchObject({ event_kind: 'replay_open', session_id: 1 })
   })
 })

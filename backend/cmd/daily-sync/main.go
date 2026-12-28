@@ -10,6 +10,7 @@ import (
 
 	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/service"
 )
 
@@ -39,13 +40,16 @@ func main() {
 		log.Print("[daily-sync] local video metadata repair complete")
 		return
 	}
+	monitor := observability.NewCollector(db)
+	monitor.Start()
+	defer monitor.Stop()
 	syncSvc := rt.SyncSvc
 
 	timeout := 15 * time.Minute
 	if *fullReconcile {
 		timeout = 30 * time.Minute
 	}
-	root, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	root, stop := signal.NotifyContext(observability.WithSink(context.Background(), monitor), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	ctx, cancel := context.WithTimeout(root, timeout)
 	defer cancel()

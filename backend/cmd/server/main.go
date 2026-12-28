@@ -14,6 +14,7 @@ import (
 
 	"biliup-clip/backend/internal/api"
 	"biliup-clip/backend/internal/bootstrap"
+	"biliup-clip/backend/internal/observability"
 	"biliup-clip/backend/internal/service"
 )
 
@@ -38,11 +39,12 @@ func main() {
 	aiSvc := app.AI
 	srv := api.NewServer(app)
 
-	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	base := observability.WithSink(context.Background(), app.Monitor)
+	rootCtx, stopSignals := signal.NotifyContext(base, syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
 	// 停止调度与取消在途工作分开，避免收到信号时直接中断已计费的请求。
-	workCtx, cancelWork := context.WithCancel(context.Background())
+	workCtx, cancelWork := context.WithCancel(base)
 	defer cancelWork()
 	type namedHTTPServer struct {
 		name     string
@@ -100,6 +102,7 @@ func main() {
 		}
 		servers[i].listener = listener
 	}
+	app.Monitor.Start()
 	changesDone := srv.WatchChanges(rootCtx)
 	schedulerDone := aiSvc.StartScheduler(rootCtx)
 	var syncDone <-chan struct{}
@@ -164,6 +167,7 @@ func main() {
 		if err := service.InterruptUnfinishedTasks(shutdownCtx, aiSvc, syncSvc); err != nil {
 			log.Printf("[Shutdown] 写入中断状态失败，将在租约到期后恢复: %v", err)
 		}
+		_ = app.Monitor.Close(shutdownCtx)
 		// 避免在仍有执行者写入时主动关闭底层连接池。
 		if fatalErr != nil {
 			log.Fatal(fatalErr)
@@ -171,6 +175,9 @@ func main() {
 		return
 	}
 
+	if err := app.Monitor.Close(shutdownCtx); err != nil {
+		log.Printf("[Shutdown] 监控写入未完成: %v", err)
+	}
 	if sqlDB, err := db.DB(); err == nil {
 		if err := sqlDB.Close(); err != nil {
 			log.Printf("⚠️  [Shutdown] 关闭数据库连接异常: %v", err)

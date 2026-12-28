@@ -1,5 +1,6 @@
 import { computed, onScopeDispose, ref, watch, type ComputedRef } from 'vue'
 import type { GameAppearance, GameItem } from '../../api/client'
+import { reportReplay } from '../../api/visit'
 import {
   getEffectiveExactProgress,
   getGameWatchRecord,
@@ -112,7 +113,8 @@ export function useGamePlayback(
     }
   })
 
-  function onPlaySource(ap: GameAppearance, src: PlaybackSource) {
+  function onPlaySource(ap: GameAppearance, src: PlaybackSource, kind: 'replay_open' | 'version_select' = 'replay_open') {
+    reportReplay(kind, ap.session_id, src)
     recordWatchPlay({
       game: props.game,
       appearance: ap,
