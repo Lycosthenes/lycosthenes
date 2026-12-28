@@ -67,10 +67,10 @@ func (s *Server) saveUnconfirmedThumbDataURL(sessionID uint, draftID, dataURL st
 }
 
 // collectActiveCommunityUnconfirmedRequests 读取所有活跃的社区/打回「帮认游戏」求助（自动过滤 Shadowban 与已被人工切片覆盖的时段）
-func (s *Server) collectActiveCommunityUnconfirmedRequests(manualBySess map[uint][]timeInterval, validSess map[uint]bool) []model.UnconfirmedRequest {
+func (s *Server) collectActiveCommunityUnconfirmedRequests(manualBySess map[uint][]service.ManualInterval, validSess map[uint]bool) ([]model.UnconfirmedRequest, error) {
 	var rows []model.UnconfirmedRequest
 	if err := s.db.Where("status = ? AND shadow_hidden = ?", "open", false).Order("id DESC").Find(&rows).Error; err != nil || len(rows) == 0 {
-		return nil
+		return nil, err
 	}
 
 	// 批量排除 Shadowban 用户
@@ -85,9 +85,11 @@ func (s *Server) collectActiveCommunityUnconfirmedRequests(manualBySess map[uint
 	bannedSet := make(map[string]bool)
 	if len(subIDs) > 0 {
 		var banned []string
-		s.db.Model(&model.Contributor{}).
+		if err := s.db.Model(&model.Contributor{}).
 			Where("user_id IN ? AND shadowbanned = ?", subIDs, true).
-			Pluck("user_id", &banned)
+			Pluck("user_id", &banned).Error; err != nil {
+			return nil, err
+		}
 		for _, uid := range banned {
 			bannedSet[uid] = true
 		}
@@ -104,16 +106,16 @@ func (s *Server) collectActiveCommunityUnconfirmedRequests(manualBySess map[uint
 		if r.EndTime-r.StartTime < 30 {
 			continue
 		}
-		if _, _, covered, _ := draftCoveredByManual(r.StartTime, r.EndTime, manualBySess[r.SessionID]); covered {
+		if _, _, covered, _ := service.DraftCoveredByManual(r.StartTime, r.EndTime, manualBySess[r.SessionID]); covered {
 			continue
 		}
 		out = append(out, r)
 	}
-	return out
+	return out, nil
 }
 
 // syncManualCoveredCommunityRequestsForSession 在人工提交切片后，把被覆盖的社区帮认求助同步标记为 covered
-func (s *Server) syncManualCoveredCommunityRequestsForSession(sessionID uint, intervals []timeInterval) int {
+func (s *Server) syncManualCoveredCommunityRequestsForSession(sessionID uint, intervals []service.ManualInterval) int {
 	if sessionID == 0 || len(intervals) == 0 {
 		return 0
 	}
@@ -123,11 +125,11 @@ func (s *Server) syncManualCoveredCommunityRequestsForSession(sessionID uint, in
 	}
 	resolved := 0
 	for _, r := range reqs {
-		_, _, covered, bestSeg := draftCoveredByManual(r.StartTime, r.EndTime, intervals)
+		_, _, covered, bestSeg := service.DraftCoveredByManual(r.StartTime, r.EndTime, intervals)
 		if !covered || bestSeg == nil {
 			continue
 		}
-		if changed, err := s.collabSvc.CoverRequest(r.ID, bestSeg.gameID, bestSeg.uuid); err == nil && changed {
+		if changed, err := s.collabSvc.CoverRequest(r.ID, bestSeg.GameID, bestSeg.UUID); err == nil && changed {
 			resolved++
 		}
 	}
@@ -214,11 +216,11 @@ func (s *Server) handleCreateUnconfirmedRequest(c *gin.Context) {
 	s.db.Select("uuid, start_time, end_time, game_id").
 		Where("session_id = ? AND shadow_hidden = ? AND score > ?", sessionID, false, service.HideScoreThreshold).
 		Find(&manualSegs)
-	manualIntervals := make([]timeInterval, 0, len(manualSegs))
+	manualIntervals := make([]service.ManualInterval, 0, len(manualSegs))
 	for _, seg := range manualSegs {
-		manualIntervals = append(manualIntervals, timeInterval{start: seg.StartTime, end: seg.EndTime, uuid: seg.UUID, gameID: seg.GameID})
+		manualIntervals = append(manualIntervals, service.ManualInterval{Start: seg.StartTime, End: seg.EndTime, UUID: seg.UUID, GameID: seg.GameID})
 	}
-	if _, _, covered, _ := draftCoveredByManual(req.StartTime, req.EndTime, manualIntervals); covered {
+	if _, _, covered, _ := service.DraftCoveredByManual(req.StartTime, req.EndTime, manualIntervals); covered {
 		c.JSON(http.StatusConflict, gin.H{"error": "该时间段已有生效的游戏切片；若认为游戏认错了，请点击纠错反馈"})
 		return
 	}
@@ -237,7 +239,7 @@ func (s *Server) handleCreateUnconfirmedRequest(c *gin.Context) {
 		var aiDrafts []model.AIDraftSegment
 		if json.Unmarshal([]byte(latestJob.DraftsJSON), &aiDrafts) == nil {
 			for _, d := range aiDrafts {
-				if service.IsUnconfirmedAIDraft(d) && segmentIntervalOverlapRatio(req.StartTime, req.EndTime, d.StartTime, d.EndTime) >= 0.50 {
+				if service.IsUnconfirmedAIDraft(d) && service.VisiblePendingDraft(d, manualIntervals) && segmentIntervalOverlapRatio(req.StartTime, req.EndTime, d.StartTime, d.EndTime) >= 0.50 {
 					c.JSON(http.StatusConflict, gin.H{"error": "该时间段已存在 AI 待认领草稿，可直接在协作广场认领"})
 					return
 				}

@@ -94,12 +94,22 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 			return
 		}
 
-		segs, err := s.consensus.GetSegmentsForSession(video.SessionID, adoptedOnly)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		allSegments, err := s.consensus.GetSegmentsForSession(video.SessionID, false)
+		if queryFailed(c, err) {
 			return
 		}
 
+		// 展示可以只取胜出的切片，草稿覆盖判定始终使用全部有效人工切片。
+		manualIntervals := make([]service.ManualInterval, 0, len(allSegments))
+		segs := allSegments[:0]
+		for _, seg := range allSegments {
+			if seg.Score > service.HideScoreThreshold {
+				manualIntervals = append(manualIntervals, service.ManualInterval{Start: seg.StartTime, End: seg.EndTime})
+			}
+			if !adoptedOnly || seg.Adopted {
+				segs = append(segs, seg)
+			}
+		}
 		service.EnrichVideoTimeline(&video)
 		myVotes := s.loadMyVotesMap(pubUserID, segs)
 
@@ -128,86 +138,77 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 			})
 		}
 
-		manualIntervals := make([]timeInterval, 0, len(segs))
-		for _, seg := range segs {
-			manualIntervals = append(manualIntervals, timeInterval{
-				start:  seg.StartTime,
-				end:    seg.EndTime,
-				uuid:   seg.UUID,
-				gameID: seg.GameID,
-			})
-		}
-
-		// 合并投影最新视觉/AI 分段结果：人工切片优先，未被人工覆盖的 AI 草稿自动补齐空白区间，避免部分人工切片遮挡油猴全本场进度条
+		// 仅投影最近成功任务中尚未被人工覆盖的待审草稿。
 		var latestJob model.AIAnalysisJob
-		if err := s.db.Where("session_id = ? AND status = ?", video.SessionID, service.AIJobStatusDone).
-			Order("id DESC").First(&latestJob).Error; err == nil && latestJob.DraftsJSON != "" {
+		err = s.db.Select("drafts_json").Where("session_id = ? AND status = ?", video.SessionID, service.AIJobStatusDone).
+			Order("id DESC").Limit(1).Find(&latestJob).Error
+		if queryFailed(c, err) {
+			return
+		}
+		if latestJob.DraftsJSON != "" {
 			var drafts []model.AIDraftSegment
-			if json.Unmarshal([]byte(latestJob.DraftsJSON), &drafts) == nil {
-				gameIDs := make([]uint, 0, len(drafts))
-				for _, d := range drafts {
-					if d.Status != service.AIDraftStatusDismissed && d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-						gameIDs = append(gameIDs, *d.MatchedGameID)
-					}
+			if queryFailed(c, json.Unmarshal([]byte(latestJob.DraftsJSON), &drafts)) {
+				return
+			}
+			visible := drafts[:0]
+			gameIDs := make([]uint, 0, len(drafts))
+			for _, d := range drafts {
+				if !service.VisiblePendingDraft(d, manualIntervals) {
+					continue
 				}
-				gameMap := make(map[uint]model.Game)
-				if len(gameIDs) > 0 {
-					var games []model.Game
-					s.db.Where("id IN ?", gameIDs).Find(&games)
-					for _, g := range games {
-						gameMap[g.ID] = g
-					}
+				visible = append(visible, d)
+				if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
+					gameIDs = append(gameIDs, *d.MatchedGameID)
 				}
-				for _, d := range drafts {
-					if d.Status == service.AIDraftStatusDismissed || d.EndTime <= d.StartTime+1 {
-						continue
-					}
-					if len(manualIntervals) > 0 {
-						if d.Status == service.AIDraftStatusAdopted {
-							continue
-						}
-						if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, manualIntervals); covered {
-							continue
-						}
-					}
-					gName := d.SuggestedName
-					if gName == "" {
-						gName = d.GameName
-					}
-					gColor := "#8b5cf6"
-					var gPtr *model.Game
-					var gid uint
-					if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-						gid = *d.MatchedGameID
-						if g, ok := gameMap[gid]; ok {
-							gCopy := g
-							gPtr = &gCopy
-							gName = g.Name
-							if g.Color != "" {
-								gColor = g.Color
-							}
+			}
+			gameMap := make(map[uint]model.Game)
+			if len(gameIDs) > 0 {
+				var games []model.Game
+				if queryFailed(c, s.db.Where("id IN ?", gameIDs).Find(&games).Error) {
+					return
+				}
+				for _, g := range games {
+					gameMap[g.ID] = g
+				}
+			}
+			for _, d := range visible {
+				gName := d.SuggestedName
+				if gName == "" {
+					gName = d.GameName
+				}
+				gColor := "#8b5cf6"
+				var gPtr *model.Game
+				var gid uint
+				if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
+					gid = *d.MatchedGameID
+					if g, ok := gameMap[gid]; ok {
+						gCopy := g
+						gPtr = &gCopy
+						gName = g.Name
+						if g.Color != "" {
+							gColor = g.Color
 						}
 					}
-					if gName == "" {
-						gName = "未知游戏（待确认）"
-					}
-					canonical = append(canonical, canonicalSeg{
-						Segment: model.Segment{
-							UUID:      "ai-" + d.ID,
-							SessionID: video.SessionID,
-							BVID:      video.BVID,
-							StartTime: d.StartTime,
-							EndTime:   d.EndTime,
-							GameID:    gid,
-							Game:      gPtr,
-							SubTag:    d.SubTag,
-							Note:      "视觉自动分段",
-						},
-						GameName:  gName,
-						GameColor: gColor,
-						IsAIDraft: true,
-					})
 				}
+				if gName == "" {
+					gName = "未知游戏（待确认）"
+				}
+				canonical = append(canonical, canonicalSeg{
+					Segment: model.Segment{
+						UUID:      "ai-" + d.ID,
+						SessionID: video.SessionID,
+						BVID:      video.BVID,
+						StartTime: d.StartTime,
+						EndTime:   d.EndTime,
+						GameID:    gid,
+						Game:      gPtr,
+						SubTag:    d.SubTag,
+						Note:      "视觉自动分段",
+					},
+					GameName:  gName,
+					GameColor: gColor,
+					IsAIDraft: true,
+				})
 			}
 		}
 

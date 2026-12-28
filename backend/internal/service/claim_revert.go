@@ -72,8 +72,11 @@ func (s *CollaborationService) RevertClaim(id uint, shadowban bool) (claim model
 
 func restoreClaimedAIDraft(tx *gorm.DB, claim model.UnconfirmedClaimLog) error {
 	var job model.AIAnalysisJob
-	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("session_id = ? AND status = ?", claim.SessionID, "done").Order("id DESC").First(&job).Error
+	q := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("session_id = ? AND status = ?", claim.SessionID, AIJobStatusDone)
+	if claim.DraftJobID != 0 {
+		q = q.Where("id = ?", claim.DraftJobID)
+	}
+	err := q.Order("id DESC").First(&job).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil // AI 任务可能已清除，仍需撤回原切片。
 	}
@@ -105,7 +108,8 @@ func restoreClaimedAIDraft(tx *gorm.DB, claim model.UnconfirmedClaimLog) error {
 		d.Status = "pending"
 		d.AdoptedSegmentUUID = ""
 		d.Evidence = "管理员已撤回错误众包认领，等待重新识别"
-		return NewCollaborationService(tx).UpdateDrafts(job, drafts)
+		job.Drafts = drafts
+		return SaveJobDrafts(tx, &job)
 	}
 	return nil
 }

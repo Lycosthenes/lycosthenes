@@ -277,6 +277,7 @@ async function handleSelectGame(game: GameItem) {
   try {
     if (mode === 'identify' && target.draft_id) {
       await api.identifyUnconfirmedDraft(target.session_id, target.draft_id, {
+        draft_job_id: target.draft_job_id,
         game_id: game.id,
         nickname: getNickname() || undefined,
       })

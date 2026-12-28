@@ -37,6 +37,7 @@ type Server struct {
 	aiSvc         *service.AIAutoTagService
 	alertSvc      *service.AlertService
 	limiter       *ipRateLimiter
+	changes       *service.ChangeFeed
 	respCache     *responseCache
 	randomPool    *randomClipPoolCache
 	sessionsCache *sessionsSnapshotCache
@@ -98,13 +99,16 @@ func NewServer(
 		ipHashSalt:    ipSalt,
 		startedAt:     time.Now(),
 	}
+	srv.changes = service.NewChangeFeed(db, srv.onChange)
 	srv.respCache.OnInvalidate(srv.randomPool.Invalidate)
 	srv.respCache.OnInvalidate(srv.sessionsCache.Invalidate)
 	if aiSvc != nil {
+		aiSvc.SetChangeFeed(srv.changes)
 		aiSvc.SetLoadShotFunc(srv.loadOrFetchPartVideoshot)
 		aiSvc.SetAlertService(srv.alertSvc)
 	}
 	if syncSvc != nil {
+		syncSvc.SetChangeFeed(srv.changes)
 		syncSvc.SetAlertService(srv.alertSvc)
 		syncSvc.SetAIAutoTagService(aiSvc)
 	}
@@ -432,50 +436,53 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 	if adminEnabled {
 		cacheKey = "site_info:adm"
 	}
-	if s.respCache != nil {
-		if cached, ok := s.respCache.Get(cacheKey); ok {
-			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
-			return
-		}
+	if s.respCache.ServeJSON(c, cacheKey) {
+		return
 	}
 
-	var sessionCount, videoCount, gameCount, humanSegCount int64
-	s.db.Model(&model.StreamSession{}).Count(&sessionCount)
-	s.db.Model(&model.Video{}).Count(&videoCount)
-	s.db.Model(&model.Game{}).Where("type != ?", model.GameTypeCategory).Count(&gameCount)
-	s.db.Model(&model.Segment{}).Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).Count(&humanSegCount)
-
-	// 计入已在主页陈列馆公开展示的 AI 已确认切片（跳过已有正式人工片段的场次，避免重复统计）
+	var sessionCount, videoCount, gameCount int64
+	db := s.db.WithContext(c.Request.Context())
+	if queryFailed(c, db.Model(&model.StreamSession{}).Count(&sessionCount).Error) ||
+		queryFailed(c, db.Model(&model.Video{}).Count(&videoCount).Error) {
+		return
+	}
 	var allGames []model.Game
-	s.db.Find(&allGames)
+	if queryFailed(c, db.Select("id,type,name,name_en,aliases,steam_app_id,bangumi_id").Find(&allGames).Error) {
+		return
+	}
 	nonCategoryIDs := make(map[uint]bool, len(allGames))
 	for _, g := range allGames {
 		if g.Type != model.GameTypeCategory {
 			nonCategoryIDs[g.ID] = true
+			gameCount++
 		}
 	}
-	var humanSids []uint
-	s.db.Model(&model.Segment{}).Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).Distinct("session_id").Pluck("session_id", &humanSids)
-	humanSidSet := make(map[uint]bool, len(humanSids))
-	for _, sid := range humanSids {
-		humanSidSet[sid] = true
+	var manual []model.Segment
+	if queryFailed(c, db.Select("session_id,start_time,end_time").Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).Find(&manual).Error) {
+		return
 	}
-	pendingAIDrafts, _ := s.loadGalleryAIDrafts(allGames)
+	bySession := make(map[uint][]model.Segment)
+	for _, seg := range manual {
+		bySession[seg.SessionID] = append(bySession[seg.SessionID], seg)
+	}
+	humanSegCount := int64(len(manual))
+	pendingAIDrafts, _, err := s.loadGalleryAIDrafts(allGames)
+	if queryFailed(c, err) {
+		return
+	}
 	var aiVisibleCount int64
 	for _, entry := range pendingAIDrafts {
-		if humanSidSet[entry.SessionID] {
-			continue
-		}
-		if nonCategoryIDs[entry.GameID] {
+		if nonCategoryIDs[entry.GameID] && !aiDraftOverlapsHuman(entry.Draft.StartTime, entry.Draft.EndTime, bySession[entry.SessionID]) {
 			aiVisibleCount++
 		}
 	}
 
-	// 统一调用 buildCollabTaskPool 统计协作广场待处理总数与帮认数量，保证导航红点与协作广场页面 100% 一致
-	_, collabCounts, _, _ := s.buildCollabTaskPool("")
+	_, collabCounts, _, err := s.buildCollabTaskPool("")
+	if queryFailed(c, err) {
+		return
+	}
 	unconfirmedCount := int64(collabCounts.Identify)
 	collabTaskCount := int64(collabCounts.All)
-
 	totalVisibleSegments := humanSegCount + aiVisibleCount
 	rtCfg := s.loadSiteRuntimeSettings()
 	srcSnap := s.cfg.SnapshotRuntimeSources()
@@ -514,10 +521,7 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if s.respCache != nil {
-		s.respCache.Set(cacheKey, payload, 30*time.Second)
-	}
-	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+	s.respCache.SetAndServeJSON(c, cacheKey, payload, 30*time.Second)
 }
 
 func (s *Server) handleServeBrandAsset(c *gin.Context, filename string) {

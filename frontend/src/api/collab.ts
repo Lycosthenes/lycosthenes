@@ -17,6 +17,7 @@ export interface AIStatusInfo {
 }
 
 export interface AIDraftSegment {
+  draft_job_id?: number
   id: string
   start_time: number
   end_time: number
@@ -43,6 +44,7 @@ export interface AIDraftSegment {
 }
 
 export interface AIAnalysisJob {
+  draft_job_id?: number
   id: number
   session_id: number
   bvid: string
@@ -85,6 +87,7 @@ export interface SegmentItem {
 export type CollabTaskType = 'identify' | 'wrong_game' | 'time_fix' | 'source_issue'
 
 export interface CollabTaskItem {
+  draft_job_id?: number
   task_key: string
   task_type: CollabTaskType
   source_kind?: 'ai' | 'community' | 'returned' | 'feedback' | string
@@ -228,6 +231,7 @@ export interface MyFeedbackItem {
 }
 
 export interface UnconfirmedDraftItem {
+  draft_job_id?: number
   session_id: number
   draft_id: string
   stream_date: string
@@ -408,7 +412,7 @@ export const collabApi = {
 
   adoptSessionAIDrafts: (
     sessionId: number,
-    payload?: { draft_ids?: string[]; min_confidence?: number; nickname?: string }
+    payload?: { draft_job_id?: number; draft_ids?: string[]; min_confidence?: number; nickname?: string }
   ) =>
     request<{ adopted_count: number; failed_draft_ids?: string[]; segments: SegmentItem[]; job: AIAnalysisJob }>(
       `/api/v1/sessions/${sessionId}/ai-drafts/adopt`,
@@ -418,15 +422,16 @@ export const collabApi = {
       }
     ),
 
-  dismissSessionAIDraft: (sessionId: number, draftId: string) =>
+  dismissSessionAIDraft: (sessionId: number, draftId: string, draftJobId?: number) =>
     request<{ job: AIAnalysisJob }>(`/api/v1/sessions/${sessionId}/ai-drafts/${encodeURIComponent(draftId)}/dismiss`, {
       method: 'POST',
+      body: JSON.stringify({ draft_job_id: draftJobId }),
     }),
 
   updateSessionAIDraft: (
     sessionId: number,
     draftId: string,
-    payload: { start_time?: number; end_time?: number; game_id?: number; sub_tag?: string; note?: string }
+    payload: { draft_job_id?: number; start_time?: number; end_time?: number; game_id?: number; sub_tag?: string; note?: string }
   ) =>
     request<{ job: AIAnalysisJob }>(`/api/v1/sessions/${sessionId}/ai-drafts/${encodeURIComponent(draftId)}`, {
       method: 'PATCH',
@@ -463,7 +468,7 @@ export const collabApi = {
   identifyUnconfirmedDraft: (
     sessionId: number,
     draftId: string,
-    payload: { game_id: number; sub_tag?: string; note?: string; nickname?: string }
+    payload: { draft_job_id?: number; game_id: number; sub_tag?: string; note?: string; nickname?: string }
   ) =>
     request<{ identified: boolean; session_id: number; draft_id: string; game: GameItem }>(
       `/api/v1/unconfirmed-drafts/${sessionId}/${encodeURIComponent(draftId)}/identify`,

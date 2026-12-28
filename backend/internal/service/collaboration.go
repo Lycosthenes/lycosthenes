@@ -29,6 +29,7 @@ func (s *CollaborationService) CreateRequest(request *model.UnconfirmedRequest) 
 }
 
 type DraftClaim struct {
+	DraftJobID  uint
 	SessionID   uint
 	DraftID     string
 	Game        model.Game

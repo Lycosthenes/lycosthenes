@@ -32,6 +32,7 @@ const (
 type LoadPartVideoshotFunc func(ctx context.Context, part *model.VideoPart) (*bilibili.VideoshotData, error)
 
 type AIAutoTagService struct {
+	changes    *ChangeFeed
 	cfg        *config.Config
 	db         *gorm.DB
 	steam      *steam.Client
@@ -51,6 +52,8 @@ type AIAutoTagService struct {
 	workerCtx      context.Context
 	cancelWorkers  context.CancelCauseFunc
 }
+
+func (s *AIAutoTagService) SetChangeFeed(feed *ChangeFeed) { s.changes = feed }
 
 func NewAIAutoTagService(
 	cfg *config.Config,
@@ -115,10 +118,16 @@ func isUnconfirmedPlaceholderName(name string) bool {
 }
 
 func (a *AIAutoTagService) GetStatus() AIStatusInfo {
-	running := a.runningCount()
+	status, _ := a.StatusAndQuota(a.runningCount())
+	return status
+}
 
-	aiCfg := a.LoadAIConfig()
-	snap := a.GetQuotaSnapshot()
+func (a *AIAutoTagService) StatusAndQuota(running int) (AIStatusInfo, AIQuotaSnapshot) {
+	aiCfg, err := a.readAIConfig()
+	snap := AIQuotaSnapshot{Status: "blocked", StatusReason: "无法读取识别配置"}
+	if err == nil {
+		snap, _ = a.quotaSnapshot(aiCfg)
+	}
 
 	assistProvider := ""
 	assistModel := ""
@@ -137,7 +146,7 @@ func (a *AIAutoTagService) GetStatus() AIStatusInfo {
 		QuotaStatus:    snap.Status,
 		CircuitBroken:  aiCfg.CircuitBroken,
 		CircuitReason:  aiCfg.CircuitReason,
-	}
+	}, snap
 }
 
 func (a *AIAutoTagService) activeModel() string {
@@ -157,21 +166,23 @@ func (a *AIAutoTagService) GetLatestJob(sessionID uint) (*model.AIAnalysisJob, e
 		}
 		return nil, err
 	}
-	a.hydrateJobDrafts(&job)
+	if err := a.hydrateJobDrafts(&job); err != nil {
+		return nil, err
+	}
 	return &job, nil
 }
 
-func (a *AIAutoTagService) hydrateJobDrafts(job *model.AIAnalysisJob) {
+func (a *AIAutoTagService) hydrateJobDrafts(job *model.AIAnalysisJob) error {
 	if job == nil || job.DraftsJSON == "" {
 		if job != nil && job.Drafts == nil {
 			job.Drafts = []model.AIDraftSegment{}
 		}
-		return
+		return nil
 	}
 	var drafts []model.AIDraftSegment
 	if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
 		job.Drafts = []model.AIDraftSegment{}
-		return
+		return fmt.Errorf("解析任务 #%d 草稿失败: %w", job.ID, err)
 	}
 	// 批量预加载匹配到的本地游戏详情
 	var gameIDs []uint
@@ -183,7 +194,9 @@ func (a *AIAutoTagService) hydrateJobDrafts(job *model.AIAnalysisJob) {
 	gameMap := make(map[uint]model.Game)
 	if len(gameIDs) > 0 {
 		var games []model.Game
-		a.db.Preload("Parent").Where("id IN ?", gameIDs).Find(&games)
+		if err := a.db.Preload("Parent").Where("id IN ?", gameIDs).Find(&games).Error; err != nil {
+			return err
+		}
 		for _, g := range games {
 			gameMap[g.ID] = g
 		}
@@ -197,6 +210,7 @@ func (a *AIAutoTagService) hydrateJobDrafts(job *model.AIAnalysisJob) {
 		}
 	}
 	job.Drafts = drafts
+	return nil
 }
 
 // StartAnalysis 手动提交单场任务，重复请求返回现有排队或运行中的任务。

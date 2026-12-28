@@ -75,9 +75,9 @@ func (s *Server) handleAdminTasksOverview(c *gin.Context) {
 	var aiStatus service.AIStatusInfo
 	if s.aiSvc != nil {
 		queueState = s.aiSvc.GetQueueState()
-		snap := s.aiSvc.GetQuotaSnapshot()
+		var snap service.AIQuotaSnapshot
+		aiStatus, snap = s.aiSvc.StatusAndQuota(queueState.RunningCount)
 		quotaSnap = &snap
-		aiStatus = s.aiSvc.GetStatus()
 	}
 
 	var syncStatus *service.SyncStatus

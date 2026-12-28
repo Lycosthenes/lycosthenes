@@ -66,11 +66,31 @@ func AIDraftOverlapsHuman(draftStart, draftEnd float64, adopted []model.Segment)
 
 // LoadGalleryAIDrafts extracts pending AI drafts from the latest completed AI job of each session,
 // alongside the set of all adopted AI segment UUIDs across completed jobs.
-func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEntry, map[string]bool) {
+func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEntry, map[string]bool, error) {
 	adoptedUUIDs := make(map[string]bool)
 	var jobs []model.AIAnalysisJob
-	if err := db.Where("status = ?", "done").Order("id DESC").Find(&jobs).Error; err != nil || len(jobs) == 0 {
-		return nil, adoptedUUIDs
+	// 仅最近成功的任务贡献待审草稿，历史任务只需保留已采纳切片的来源标记。
+	if err := db.Select("id,session_id,bvid,created_at,drafts_json").Scopes(LatestSuccessfulAIJobs).Order("id DESC").Find(&jobs).Error; err != nil || len(jobs) == 0 {
+		return nil, adoptedUUIDs, err
+	}
+	var history []string
+	if err := db.Model(&model.AIAnalysisJob{}).Where("status = ? AND drafts_json LIKE ?", AIJobStatusDone, `%"adopted_segment_uuid"%`).
+		Where("id NOT IN (?)", db.Model(&model.AIAnalysisJob{}).Select("MAX(id)").Where("status = ?", AIJobStatusDone).Group("session_id")).
+		Pluck("drafts_json", &history).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, raw := range history {
+		var links []struct {
+			UUID string `json:"adopted_segment_uuid"`
+		}
+		if err := json.Unmarshal([]byte(raw), &links); err != nil {
+			return nil, nil, err
+		}
+		for _, link := range links {
+			if link.UUID != "" {
+				adoptedUUIDs[link.UUID] = true
+			}
+		}
 	}
 
 	steamToGameID := make(map[int64]uint, len(allGames))
@@ -103,26 +123,22 @@ func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEn
 		}
 	}
 
-	seenSession := make(map[uint]bool)
 	var pending []GalleryAIDraftEntry
 	for _, job := range jobs {
 		var drafts []model.AIDraftSegment
-		if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
+		if job.DraftsJSON == "" {
 			continue
+		}
+		if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
+			return nil, nil, fmt.Errorf("读取任务 #%d 草稿: %w", job.ID, err)
 		}
 		for _, d := range drafts {
 			if d.AdoptedSegmentUUID != "" {
 				adoptedUUIDs[d.AdoptedSegmentUUID] = true
 			}
 		}
-		// Each session only contributes pending drafts from its latest completed AI job.
-		if seenSession[job.SessionID] {
-			continue
-		}
-		seenSession[job.SessionID] = true
-
 		for _, d := range drafts {
-			if d.Status != "pending" || d.EndTime <= d.StartTime+3 {
+			if !VisiblePendingDraft(d, nil) || d.EndTime <= d.StartTime+3 {
 				continue
 			}
 			var gid uint
@@ -155,7 +171,7 @@ func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEn
 			})
 		}
 	}
-	return pending, adoptedUUIDs
+	return pending, adoptedUUIDs, nil
 }
 
 type ReportBucketDTO struct {
@@ -348,7 +364,10 @@ func (r *ReportService) BuildAnnualReport() (*AnnualReportResponse, error) {
 	}
 
 	// 2. Merge non-overlapping AI drafts.
-	aiDrafts, _ := LoadGalleryAIDrafts(r.db, allGames)
+	aiDrafts, _, err := LoadGalleryAIDrafts(r.db, allGames)
+	if err != nil {
+		return nil, err
+	}
 	for _, entry := range aiDrafts {
 		sess, ok := sessMap[entry.SessionID]
 		if !ok || len(sess.StreamDate) < 7 {

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"biliup-clip/backend/internal/model"
@@ -55,22 +54,6 @@ type randomClipPoolSnapshot struct {
 	modes   map[string]*randomModePool
 }
 
-type randomClipPoolCache struct {
-	mu      sync.RWMutex
-	buildMu sync.Mutex
-	snap    *randomClipPoolSnapshot
-}
-
-func newRandomClipPoolCache() *randomClipPoolCache {
-	return &randomClipPoolCache{}
-}
-
-func (c *randomClipPoolCache) Invalidate() {
-	c.mu.Lock()
-	c.snap = nil
-	c.mu.Unlock()
-}
-
 func normalizeRandomMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "rare":
@@ -80,39 +63,6 @@ func normalizeRandomMode(raw string) string {
 	default:
 		return "all"
 	}
-}
-
-func (s *Server) getRandomClipPool() (*randomClipPoolSnapshot, error) {
-	if s.randomPool != nil {
-		s.randomPool.mu.RLock()
-		snap := s.randomPool.snap
-		s.randomPool.mu.RUnlock()
-		if snap != nil && time.Since(snap.builtAt) < randomClipPoolTTL {
-			return snap, nil
-		}
-		// 单飞构建：并发冷启动时仅允许 1 个协程重建奖池，其余协程直接复用结果
-		s.randomPool.buildMu.Lock()
-		defer s.randomPool.buildMu.Unlock()
-
-		s.randomPool.mu.RLock()
-		snap = s.randomPool.snap
-		s.randomPool.mu.RUnlock()
-		if snap != nil && time.Since(snap.builtAt) < randomClipPoolTTL {
-			return snap, nil
-		}
-	}
-
-	snap, err := s.buildRandomClipPool()
-	if err != nil {
-		return nil, err
-	}
-
-	if s.randomPool != nil {
-		s.randomPool.mu.Lock()
-		s.randomPool.snap = snap
-		s.randomPool.mu.Unlock()
-	}
-	return snap, nil
 }
 
 func (s *Server) buildRandomClipPool() (*randomClipPoolSnapshot, error) {
@@ -191,7 +141,10 @@ func (s *Server) buildRandomClipPool() (*randomClipPoolSnapshot, error) {
 		})
 	}
 
-	pendingAIDrafts, _ := s.loadGalleryAIDrafts(allGames)
+	pendingAIDrafts, _, err := s.loadGalleryAIDrafts(allGames)
+	if err != nil {
+		return nil, err
+	}
 	for _, entry := range pendingAIDrafts {
 		if aiDraftOverlapsHuman(entry.Draft.StartTime, entry.Draft.EndTime, humanBySession[entry.SessionID]) {
 			continue
@@ -364,9 +317,9 @@ type randomClipItemDTO struct {
 }
 
 // materializeRandomClips 单次批量查询关联场次并完成 B站分P投影，自动过滤无可用片源的条目
-func (s *Server) materializeRandomClips(cands []randomClipCandidate, snap *randomClipPoolSnapshot, limit int) []randomClipItemDTO {
+func (s *Server) materializeRandomClips(cands []randomClipCandidate, snap *randomClipPoolSnapshot, limit int) ([]randomClipItemDTO, error) {
 	if len(cands) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	sessIDSet := make(map[uint]struct{}, len(cands))
@@ -380,7 +333,7 @@ func (s *Server) materializeRandomClips(cands []randomClipCandidate, snap *rando
 
 	var sessions []model.StreamSession
 	if err := s.db.Preload("Videos.Parts").Where("id IN ?", sessIDs).Find(&sessions).Error; err != nil {
-		return nil
+		return nil, err
 	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
 	for i := range sessions {
@@ -452,7 +405,7 @@ func (s *Server) materializeRandomClips(cands []randomClipCandidate, snap *rando
 			},
 		})
 	}
-	return items
+	return items, nil
 }
 
 // GET /api/v1/games/random-clip?mode=all|rare|classic&exclude_uuid=...
@@ -463,8 +416,7 @@ func (s *Server) handleRandomGameClip(c *gin.Context) {
 	excludeUUID := strings.TrimSpace(c.Query("exclude_uuid"))
 
 	snap, err := s.getRandomClipPool()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if queryFailed(c, err) {
 		return
 	}
 	modePool := snap.modes[mode]
@@ -475,7 +427,10 @@ func (s *Server) handleRandomGameClip(c *gin.Context) {
 
 	// 一次抽 4 个候选做批量投影兜底，确保返回的 1 条必然有可用片源
 	cands := pickWeightedCandidates(modePool, 4, excludeUUID)
-	items := s.materializeRandomClips(cands, snap, 1)
+	items, err := s.materializeRandomClips(cands, snap, 1)
+	if queryFailed(c, err) {
+		return
+	}
 	if len(items) == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "暂无可跳转的游戏切片，请重试"})
 		return
@@ -512,8 +467,7 @@ func (s *Server) handleRandomGameDeck(c *gin.Context) {
 	}
 
 	snap, err := s.getRandomClipPool()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if queryFailed(c, err) {
 		return
 	}
 	modePool := snap.modes[mode]
@@ -524,7 +478,10 @@ func (s *Server) handleRandomGameDeck(c *gin.Context) {
 
 	// 多抽 8 条作为投影失败的安全余量，保证最终输出尽量满 16 张且游戏互不重复
 	cands := pickWeightedCandidates(modePool, randomDeckSize+8, "")
-	items := s.materializeRandomClips(cands, snap, randomDeckSize)
+	items, err := s.materializeRandomClips(cands, snap, randomDeckSize)
+	if queryFailed(c, err) {
+		return
+	}
 	if len(items) == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "暂无可跳转的游戏切片"})
 		return

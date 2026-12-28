@@ -188,7 +188,7 @@ type gameUsageAggregate struct {
 }
 
 // collectAdminGameUsage 聚合全库每款游戏在人工 segments、生效中 AI 草稿、场次去重、子项目上的完整引用计数
-func (s *Server) collectAdminGameUsage(games []model.Game) map[uint]*gameUsageAggregate {
+func (s *Server) collectAdminGameUsage(games []model.Game) (map[uint]*gameUsageAggregate, error) {
 	stats := make(map[uint]*gameUsageAggregate, len(games))
 	getStat := func(id uint) *gameUsageAggregate {
 		st, ok := stats[id]
@@ -212,10 +212,12 @@ func (s *Server) collectAdminGameUsage(games []model.Game) map[uint]*gameUsageAg
 		SessionID uint
 	}
 	var segRows []segRow
-	s.db.Model(&model.Segment{}).
+	if err := s.db.Model(&model.Segment{}).
 		Select("game_id, session_id").
 		Where("shadow_hidden = ?", false).
-		Scan(&segRows)
+		Scan(&segRows).Error; err != nil {
+		return nil, err
+	}
 	for _, r := range segRows {
 		if r.GameID == 0 {
 			continue
@@ -228,7 +230,10 @@ func (s *Server) collectAdminGameUsage(games []model.Game) map[uint]*gameUsageAg
 	}
 
 	// 2. 已完成 AI 分析草稿（与前台陈列馆一致的匹配逻辑，覆盖未采纳但已展示的游戏）
-	pendingAIDrafts, _ := s.loadGalleryAIDrafts(games)
+	pendingAIDrafts, _, err := s.loadGalleryAIDrafts(games)
+	if err != nil {
+		return nil, err
+	}
 	for _, entry := range pendingAIDrafts {
 		if entry.GameID == 0 {
 			continue
@@ -240,7 +245,7 @@ func (s *Server) collectAdminGameUsage(games []model.Game) map[uint]*gameUsageAg
 		}
 	}
 
-	return stats
+	return stats, nil
 }
 
 type adminGameSummary struct {
@@ -307,7 +312,10 @@ func (s *Server) handleAdminListGames(c *gin.Context) {
 	var games []model.Game
 	s.db.Preload("Parent").Order("id DESC").Find(&games)
 
-	usage := s.collectAdminGameUsage(games)
+	usage, usageErr := s.collectAdminGameUsage(games)
+	if queryFailed(c, usageErr) {
+		return
+	}
 	q := strings.ToLower(strings.TrimSpace(c.Query("q")))
 
 	summary := adminGameSummary{Total: len(games)}
@@ -807,7 +815,10 @@ func (s *Server) handleAdminDeleteGame(c *gin.Context) {
 
 	var allGames []model.Game
 	s.db.Find(&allGames)
-	usage := s.collectAdminGameUsage(allGames)
+	usage, usageErr := s.collectAdminGameUsage(allGames)
+	if queryFailed(c, usageErr) {
+		return
+	}
 	st := usage[game.ID]
 	if st != nil && (st.SegmentCount > 0 || st.AIDraftCount > 0 || st.ChildCount > 0) {
 		c.JSON(http.StatusConflict, gin.H{
@@ -1140,7 +1151,10 @@ func (s *Server) handleAdminDetectDuplicateGames(c *gin.Context) {
 	var games []model.Game
 	s.db.Preload("Parent").Order("id ASC").Find(&games)
 
-	usage := s.collectAdminGameUsage(games)
+	usage, usageErr := s.collectAdminGameUsage(games)
+	if queryFailed(c, usageErr) {
+		return
+	}
 
 	type normInfo struct {
 		name     string
@@ -1407,7 +1421,10 @@ func (s *Server) handleAdminBatchGames(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		usage := s.collectAdminGameUsage(allGames)
+		usage, usageErr := s.collectAdminGameUsage(allGames)
+		if queryFailed(c, usageErr) {
+			return
+		}
 		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
 			for _, g := range targets {
 				st := usage[g.ID]

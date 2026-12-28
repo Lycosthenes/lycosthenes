@@ -159,6 +159,13 @@ function mapStart(streamTs: number): MappedVideoPosition {
       自动分段未完成：{{ aiJob.error_msg || '未知错误' }}
     </div>
 
+    <p
+      v-if="pendingAIDraftsCount && aiJob?.draft_job_id && aiJob.draft_job_id !== aiJob.id"
+      class="text-xs text-slate-400"
+    >
+      时间轴保留上次成功分析的草稿（任务 #{{ aiJob.draft_job_id }}）
+    </p>
+
     <!-- 管理员对 AI/视觉条目的紧凑批量动作条 -->
     <div
       v-if="isAdminMode && pendingAIDraftsCount > 0"

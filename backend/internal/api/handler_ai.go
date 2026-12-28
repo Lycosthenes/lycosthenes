@@ -21,9 +21,8 @@ func (s *Server) handleGetSessionAIDrafts(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的场次 ID"})
 		return
 	}
-	job, err := s.aiSvc.GetLatestJob(uint(sid))
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	job, err := s.aiSvc.GetWorkbenchAIJob(uint(sid))
+	if queryFailed(c, err) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -129,6 +128,7 @@ func (s *Server) handleAdoptSessionAIDrafts(c *gin.Context) {
 	}
 
 	var req struct {
+		DraftJobID    uint     `json:"draft_job_id"`
 		DraftIDs      []string `json:"draft_ids"`      // 为空表示一键采纳全部待审核草稿
 		MinConfidence int      `json:"min_confidence"` // 可选：仅采纳置信度 >= 此值的草稿
 		Nickname      string   `json:"nickname"`
@@ -146,6 +146,7 @@ func (s *Server) handleAdoptSessionAIDrafts(c *gin.Context) {
 		pubUserID,
 		req.Nickname,
 		s.isAdmin(c),
+		req.DraftJobID,
 	)
 	if err != nil {
 		draftWriteError(c, err)
@@ -165,7 +166,16 @@ func (s *Server) handleDismissSessionAIDraft(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "缺少草稿 ID"})
 		return
 	}
-	job, err := s.aiSvc.DismissDraft(uint(sid), draftID)
+	var req struct {
+		DraftJobID uint `json:"draft_job_id"`
+	}
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "忽略参数无效"})
+			return
+		}
+	}
+	job, err := s.aiSvc.DismissDraft(uint(sid), draftID, req.DraftJobID)
 	if err != nil {
 		draftWriteError(c, err)
 		return
@@ -185,17 +195,18 @@ func (s *Server) handleUpdateSessionAIDraft(c *gin.Context) {
 		return
 	}
 	var req struct {
-		StartTime *float64 `json:"start_time"`
-		EndTime   *float64 `json:"end_time"`
-		GameID    *uint    `json:"game_id"`
-		SubTag    *string  `json:"sub_tag"`
-		Note      *string  `json:"note"`
+		DraftJobID uint     `json:"draft_job_id"`
+		StartTime  *float64 `json:"start_time"`
+		EndTime    *float64 `json:"end_time"`
+		GameID     *uint    `json:"game_id"`
+		SubTag     *string  `json:"sub_tag"`
+		Note       *string  `json:"note"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	job, err := s.aiSvc.UpdateDraft(uint(sid), draftID, req.StartTime, req.EndTime, req.GameID, req.SubTag, req.Note)
+	job, err := s.aiSvc.UpdateDraft(uint(sid), draftID, req.StartTime, req.EndTime, req.GameID, req.SubTag, req.Note, req.DraftJobID)
 	if err != nil {
 		draftWriteError(c, err)
 		return

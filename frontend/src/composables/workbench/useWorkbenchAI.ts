@@ -20,8 +20,11 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
   const adoptingAI = ref(false)
   const editingDraftForPicker = ref<AIDraftSegment | null>(null)
   let aiPollTimer: number | undefined
+  const draftJobId = computed(() => aiJob.value?.draft_job_id ?? (aiJob.value?.status === 'done' ? aiJob.value.id : undefined))
   const pendingAIDrafts = computed(() =>
-    (aiJob.value?.drafts || []).filter((d) => d.status === 'pending')
+    (aiJob.value?.drafts || [])
+      .filter((d) => d.status === 'pending' && !d.adopted_segment_uuid)
+      .map((d) => ({ ...d, draft_job_id: draftJobId.value }))
   )
   const highConfPendingDrafts = computed(() =>
     pendingAIDrafts.value.filter((d) => d.confidence >= 75)
@@ -81,7 +84,11 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
       const res = await api.startSessionAIAnalysis(session.value.id, video.value?.bvid, ignoreBudget)
       if (current !== generation) return
       stopPolling()
-      aiJob.value = res.job
+      // 新任务仍在排队或执行时，保留已有成果，直至收到新一轮成功结果。
+      const previous = aiJob.value
+      aiJob.value = previous && res.job.status !== 'done'
+        ? { ...res.job, draft_job_id: draftJobId.value, drafts: previous.drafts }
+        : res.job
       if (isActive(res.job.status)) {
         showToast(res.job.status === 'queued' ? 'AI 分析已排队，开始后会自动显示进度' : 'AI 分析已启动，进度显示在右侧时间轴顶部', 'info')
         schedulePoll(1800)
@@ -107,19 +114,29 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
     }
   }
 
+  // 写入接口返回实际修改的成功任务。保留正在轮询的任务状态，并按服务器最新覆盖规则刷新。
+  function refreshAfterWrite(saved: AIAnalysisJob) {
+    const current = aiJob.value
+    if (current && draftJobId.value === saved.id) {
+      const visible = new Set(current.drafts.map((d) => d.id))
+      aiJob.value = { ...current, drafts: saved.drafts.filter((d) => visible.has(d.id) && d.status === 'pending') }
+    }
+    void fetchSessionAIDrafts()
+  }
+
   async function adoptAIDrafts(draftIds?: string[], minConfidence = 0) {
     if (!session.value || adoptingAI.value) return
     adoptingAI.value = true
     const current = generation
     try {
       const res = await api.adoptSessionAIDrafts(session.value.id, {
+        draft_job_id: draftJobId.value,
         draft_ids: draftIds,
         min_confidence: minConfidence,
         nickname: getNickname(),
       })
       if (current !== generation) return
-      stopPolling()
-      aiJob.value = res.job
+      refreshAfterWrite(res.job)
       await reloadSegments()
       if (current !== generation) return
       refreshAllSessions()
@@ -143,10 +160,9 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
     if (!session.value) return
     const current = generation
     try {
-      const res = await api.dismissSessionAIDraft(session.value.id, draftId)
+      const res = await api.dismissSessionAIDraft(session.value.id, draftId, draftJobId.value)
       if (current !== generation) return
-      stopPolling()
-      aiJob.value = res.job
+      refreshAfterWrite(res.job)
       onDismiss(draftId)
       refreshAllSessions()
       window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
@@ -160,10 +176,12 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
     if (!session.value) return
     const current = generation
     try {
-      const { job } = await api.updateSessionAIDraft(session.value.id, draft.id, { game_id: game.id })
+      const { job } = await api.updateSessionAIDraft(session.value.id, draft.id, {
+        draft_job_id: draft.draft_job_id ?? draftJobId.value,
+        game_id: game.id,
+      })
       if (current !== generation) return
-      stopPolling()
-      aiJob.value = job
+      refreshAfterWrite(job)
       window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
       showToast('已将分段游戏更换为「' + game.name + '」', 'success')
     } catch (error: any) {

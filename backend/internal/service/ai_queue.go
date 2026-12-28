@@ -162,6 +162,7 @@ func (a *AIAutoTagService) enqueueAnalysis(sess model.StreamSession, preferred, 
 		}
 		return existing, false, err
 	}
+	a.changes.Publish(AIStatusChanged)
 	return &job, true, nil
 }
 
@@ -387,6 +388,9 @@ func (a *AIAutoTagService) CancelJob(jobID uint) (*model.AIAnalysisJob, error) {
 				cancelFn()
 			}
 		}
+		if tx.RowsAffected == 1 {
+			a.changes.Publish(AIStatusChanged)
+		}
 		prev := job.Status
 		if err := a.db.First(&job, jobID).Error; err != nil {
 			return nil, err
@@ -460,6 +464,9 @@ func (a *AIAutoTagService) ClearQueuedJobs() (int64, error) {
 			"error_msg":   "管理员清空待执行队列",
 			"finished_at": &now,
 		})
+	if tx.Error == nil && tx.RowsAffected > 0 {
+		a.changes.Publish(AIStatusChanged)
+	}
 	return tx.RowsAffected, tx.Error
 }
 
@@ -497,12 +504,16 @@ func (a *AIAutoTagService) dispatchNext() bool {
 		if a.cancelFuncs[oldID] != nil {
 			return false
 		}
-		return queued.Updates(map[string]any{
+		result := queued.Updates(map[string]any{
 			"status":      AIJobStatusCanceled,
 			"stage":       "场次已有运行中任务，跳过重复排队",
 			"error_kind":  "canceled",
 			"finished_at": time.Now(),
-		}).Error == nil
+		})
+		if result.Error == nil && result.RowsAffected > 0 {
+			a.changes.Publish(AIStatusChanged)
+		}
+		return result.Error == nil
 	}
 
 	var running int64
@@ -539,12 +550,16 @@ func (a *AIAutoTagService) dispatchNext() bool {
 		return false
 	}
 	if len(sess.Videos) == 0 {
-		return queued.Updates(map[string]any{
+		result := queued.Updates(map[string]any{
 			"status":      AIJobStatusFailed,
 			"stage":       "场次不存在或缺少视频源",
 			"error_msg":   "场次不存在或该场次下无可用视频源",
 			"finished_at": time.Now(),
-		}).Error == nil
+		})
+		if result.Error == nil && result.RowsAffected > 0 {
+			a.changes.Publish(AIStatusChanged)
+		}
+		return result.Error == nil
 	}
 
 	chosenVideo := pickBestAnalysisVideo(sess.Videos, next.BVID)
@@ -574,6 +589,7 @@ func (a *AIAutoTagService) dispatchNext() bool {
 			IgnoreBudget: next.IgnoreBudget,
 			IsAuto:       isAuto,
 		})
+		a.changes.Publish(AIStatusChanged)
 	}
 	return true
 }
@@ -586,7 +602,7 @@ func (a *AIAutoTagService) StartScheduler(ctx context.Context) <-chan struct{} {
 		tick := time.NewTicker(heartbeatInterval)
 		defer tick.Stop()
 		for ctx.Err() == nil {
-			if err := RecoverExpiredTasks(a.db.WithContext(ctx), time.Now()); err != nil {
+			if err := recoverExpiredTasks(a.db.WithContext(ctx), time.Now(), a.changes); err != nil {
 				if ctx.Err() == nil {
 					log.Printf("[Tasks] 恢复中断任务失败: %v", err)
 				}

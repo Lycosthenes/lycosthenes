@@ -1,14 +1,12 @@
 package api
 
 import (
-	"bytes"
 	"compress/gzip"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -121,134 +119,6 @@ func gzipMiddleware() gin.HandlerFunc {
 	}
 }
 
-// ==================== 轻量内存 TTL 缓存（含大响应预压缩 + 写操作自动失效） ====================
-
-const respCachePreGzipMinBytes = 2048
-
-type cacheEntry struct {
-	payload   []byte
-	gzipped   []byte
-	expiresAt time.Time
-}
-
-type responseCache struct {
-	mu      sync.RWMutex
-	entries map[string]cacheEntry
-	hooks   []func()
-}
-
-func newResponseCache() *responseCache {
-	return &responseCache{
-		entries: make(map[string]cacheEntry),
-	}
-}
-
-func (rc *responseCache) OnInvalidate(fn func()) {
-	if fn == nil {
-		return
-	}
-	rc.mu.Lock()
-	rc.hooks = append(rc.hooks, fn)
-	rc.mu.Unlock()
-}
-
-func precompressGzip(raw []byte) []byte {
-	if len(raw) < respCachePreGzipMinBytes {
-		return nil
-	}
-	var buf bytes.Buffer
-	buf.Grow(len(raw) / 4)
-	w := gzipWriterPool.Get().(*gzip.Writer)
-	w.Reset(&buf)
-	_, err := w.Write(raw)
-	closeErr := w.Close()
-	w.Reset(io.Discard)
-	gzipWriterPool.Put(w)
-	if err != nil || closeErr != nil {
-		return nil
-	}
-	out := make([]byte, buf.Len())
-	copy(out, buf.Bytes())
-	return out
-}
-
-func (rc *responseCache) Get(key string) ([]byte, bool) {
-	rc.mu.RLock()
-	e, ok := rc.entries[key]
-	rc.mu.RUnlock()
-	if !ok || time.Now().After(e.expiresAt) {
-		return nil, false
-	}
-	return e.payload, true
-}
-
-func (rc *responseCache) getEntry(key string) (cacheEntry, bool) {
-	rc.mu.RLock()
-	e, ok := rc.entries[key]
-	rc.mu.RUnlock()
-	if !ok || time.Now().After(e.expiresAt) {
-		return cacheEntry{}, false
-	}
-	return e, true
-}
-
-func (rc *responseCache) Set(key string, payload []byte, ttl time.Duration) {
-	rc.setAndReturn(key, payload, ttl)
-}
-
-func (rc *responseCache) setAndReturn(key string, payload []byte, ttl time.Duration) cacheEntry {
-	entry := cacheEntry{
-		payload:   payload,
-		gzipped:   precompressGzip(payload),
-		expiresAt: time.Now().Add(ttl),
-	}
-	rc.mu.Lock()
-	if len(rc.entries) > 256 {
-		now := time.Now()
-		for k, v := range rc.entries {
-			if now.After(v.expiresAt) {
-				delete(rc.entries, k)
-			}
-		}
-	}
-	rc.entries[key] = entry
-	rc.mu.Unlock()
-	return entry
-}
-
-func writeEntryJSON(c *gin.Context, entry cacheEntry) {
-	if len(entry.gzipped) > 0 && strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") {
-		c.Header("Content-Encoding", "gzip")
-		c.Header("Vary", "Accept-Encoding")
-		c.Data(http.StatusOK, "application/json; charset=utf-8", entry.gzipped)
-		return
-	}
-	c.Data(http.StatusOK, "application/json; charset=utf-8", entry.payload)
-}
-
-// ServeJSON 若缓存命中则直接输出（大响应直接输出预压缩 gzip 字节，零重复压缩 CPU 开销）
-func (rc *responseCache) ServeJSON(c *gin.Context, key string) bool {
-	if rc == nil {
-		return false
-	}
-	entry, ok := rc.getEntry(key)
-	if !ok {
-		return false
-	}
-	writeEntryJSON(c, entry)
-	return true
-}
-
-// SetAndServeJSON 写入缓存并直接输出（复用当次预压缩结果）
-func (rc *responseCache) SetAndServeJSON(c *gin.Context, key string, payload []byte, ttl time.Duration) {
-	if rc == nil {
-		c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
-		return
-	}
-	entry := rc.setAndReturn(key, payload, ttl)
-	writeEntryJSON(c, entry)
-}
-
 // setPublicEdgeCache 为公开只读响应设置 CDN 边缘短缓存头（浏览器始终重新校验 max-age=0，Cloudflare 边缘可按 s-maxage 缓存并后台刷新）
 func setPublicEdgeCache(c *gin.Context, edgeTTLSeconds int) {
 	if c.GetBool(ctxKeyAdminEnabled) || edgeTTLSeconds <= 0 {
@@ -266,36 +136,6 @@ func setPrivateNoStore(c *gin.Context) {
 	c.Header("CDN-Cache-Control", "no-store")
 }
 
-// InvalidatePrefixes 仅清除 key 匹配指定前缀的缓存条目，不触发全量 snapshots/pools 重建
-func (rc *responseCache) InvalidatePrefixes(prefixes ...string) {
-	if rc == nil || len(prefixes) == 0 {
-		return
-	}
-	rc.mu.Lock()
-	for k := range rc.entries {
-		for _, p := range prefixes {
-			if p != "" && strings.HasPrefix(k, p) {
-				delete(rc.entries, k)
-				break
-			}
-		}
-	}
-	rc.mu.Unlock()
-}
-
-func (rc *responseCache) InvalidateAll() {
-	if rc == nil {
-		return
-	}
-	rc.mu.Lock()
-	rc.entries = make(map[string]cacheEntry)
-	hooks := append([]func(){}, rc.hooks...)
-	rc.mu.Unlock()
-	for _, fn := range hooks {
-		fn()
-	}
-}
-
 type cacheInvalidationScope int
 
 const (
@@ -305,58 +145,88 @@ const (
 	cacheScopeFeedback
 	cacheScopeCollabRequest
 	cacheScopeGameCatalog
+	cacheScopeSessions
+	cacheScopeDrafts
+	cacheScopeAIStatus
+	cacheScopeGames
 	cacheScopeAll
 )
 
 func (s *Server) invalidateSiteSettingsCaches() {
-	if s.respCache != nil {
-		s.respCache.InvalidatePrefixes("site_info:")
-	}
+	s.respCache.InvalidatePrefixes("site_info:")
 }
 
-func (s *Server) invalidateIdentityCaches() {
-	if s.respCache != nil {
-		s.respCache.InvalidatePrefixes("contrib_leaderboard:")
-	}
+// InvalidateAIStatus 只更新场次状态。排队、取消和失败均不替换上一份成功的草稿。
+func (s *Server) InvalidateAIStatus() {
+	s.sessionsCache.Invalidate()
+	s.respCache.InvalidatePrefixes("sessions:")
 }
 
-func (s *Server) invalidateFeedbackCaches() {
-	if s.respCache != nil {
-		s.respCache.InvalidatePrefixes("site_info:", "game_detail:", "contrib_leaderboard:")
-	}
+// InvalidateSessions 使录像来源、分 P、时长和场次摘要的所有投影失效。
+func (s *Server) InvalidateSessions() {
+	s.sessionsCache.Invalidate()
+	s.randomPool.Invalidate()
+	s.respCache.InvalidatePrefixes("sessions:", "tagged_index", "site_info:", "unconfirmed:",
+		"game_detail:", "gallery:", "annual_report:", "random-deck:")
 }
 
-func (s *Server) invalidateCollabRequestCaches() {
-	if s.respCache != nil {
-		s.respCache.InvalidatePrefixes("site_info:", "unconfirmed:")
-	}
+// InvalidateDrafts 草稿会参与场次筛选、游戏时长统计和随机切片抽取。
+func (s *Server) InvalidateDrafts() {
+	s.InvalidateSessions()
 }
 
-func (s *Server) invalidateGameCatalogCaches() {
-	if s.respCache != nil {
-		s.respCache.InvalidatePrefixes("site_info:", "gallery:", "games_search:", "game_detail:", "annual_report:")
-	}
+// InvalidateGames 更新已有游戏时，场次标签和随机池中的游戏卡片也需要刷新。
+func (s *Server) InvalidateGames() {
+	s.InvalidateSessions()
+	s.respCache.InvalidatePrefixes("games_search:")
 }
 
-func (s *Server) applyCacheInvalidation(scope cacheInvalidationScope) {
+// invalidateScope 仅失效本机缓存，其他进程的写入通知也可调用。
+func (s *Server) invalidateScope(scope cacheInvalidationScope) {
+	if s.consensus != nil && (scope == cacheScopeAll || scope == cacheScopeSessions || scope == cacheScopeGames) {
+		s.consensus.InvalidateAll()
+	}
 	switch scope {
 	case cacheScopeNone:
 		return
 	case cacheScopeSiteInfo:
 		s.invalidateSiteSettingsCaches()
 	case cacheScopeIdentity:
-		s.invalidateIdentityCaches()
+		s.respCache.InvalidatePrefixes("contrib_leaderboard:")
 	case cacheScopeFeedback:
-		s.invalidateFeedbackCaches()
+		s.respCache.InvalidatePrefixes("site_info:", "game_detail:", "contrib_leaderboard:")
 	case cacheScopeCollabRequest:
-		s.invalidateCollabRequestCaches()
+		s.respCache.InvalidatePrefixes("site_info:", "unconfirmed:")
 	case cacheScopeGameCatalog:
-		s.invalidateGameCatalogCaches()
+		// 新建条目可能按别名或第三方平台 ID 补全之前未匹配的草稿。
+		s.randomPool.Invalidate()
+		s.respCache.InvalidatePrefixes("site_info:", "gallery:", "games_search:", "game_detail:", "annual_report:", "random-deck:")
+	case cacheScopeSessions:
+		s.InvalidateSessions()
+	case cacheScopeDrafts:
+		s.InvalidateDrafts()
+	case cacheScopeGames:
+		s.InvalidateGames()
+	case cacheScopeAIStatus:
+		s.InvalidateAIStatus()
 	default:
-		if s.respCache != nil {
-			s.respCache.InvalidateAll()
-		}
+		s.respCache.InvalidateAll()
 	}
+}
+
+func (s *Server) applyCacheInvalidation(scope cacheInvalidationScope) {
+	if scope != cacheScopeNone {
+		s.invalidateScope(scope)
+		s.recordHTTPChange(scope)
+	}
+}
+
+const cacheCommittedKey = "api.cache.committed"
+
+// invalidateCommitted 用于已确认写入成功的业务操作，避免中间件再按路径重复通知。
+func (s *Server) invalidateCommitted(c *gin.Context, scope cacheInvalidationScope) {
+	s.applyCacheInvalidation(scope)
+	c.Set(cacheCommittedKey, true)
 }
 
 // classifyCacheInvalidation 按写接口语义收敛缓存失效范围，避免只读 POST、埋点或局部互动清空全站重型快照。
@@ -379,7 +249,10 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 		"/api/v1/admin/alerts/ack-all",
 		"/api/v1/admin/alerts/channels",
 		"/api/v1/admin/alerts/test",
-		"/api/v1/admin/sync/policy",
+		"/api/v1/admin/sources/preview-rules",
+		"/api/v1/videos/sync-up",
+		"/api/v1/videos/import",
+		"/api/v1/admin/sync/trigger",
 		"/api/v1/admin/system/cleanup-thumbs",
 		"/api/v1/admin/games/merge/preview",
 		"/api/v1/admin/games/enrich/preview":
@@ -388,7 +261,7 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 	if strings.HasPrefix(path, "/api/v1/videos/") && strings.HasSuffix(path, "/videoshot-cache") {
 		return cacheScopeNone
 	}
-	if strings.HasPrefix(path, "/api/v1/admin/alerts/") || strings.HasPrefix(path, "/api/v1/admin/tasks/ai/") {
+	if strings.HasPrefix(path, "/api/v1/admin/alerts/") {
 		return cacheScopeNone
 	}
 	if strings.HasPrefix(path, "/api/v1/admin/guestbook/") && path != "/api/v1/admin/guestbook/settings" {
@@ -398,8 +271,7 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 	// 2. 仅影响 site_info 配置与统计的接口
 	switch path {
 	case "/api/v1/admin/site-settings",
-		"/api/v1/admin/guestbook/settings",
-		"/api/v1/admin/sources/config":
+		"/api/v1/admin/guestbook/settings":
 		return cacheScopeSiteInfo
 	}
 
@@ -421,9 +293,32 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 		return cacheScopeCollabRequest
 	}
 
-	// 6. 新建游戏条目（不触发场次聚合和随机切片池重建）
+	// 6. 新建游戏条目
 	if path == "/api/v1/games/steam" || path == "/api/v1/games/custom" || path == "/api/v1/admin/games" {
 		return cacheScopeGameCatalog
+	}
+
+	// 7. AI 调度与录播同步由服务层在每次写入后通知，跳过 HTTP 重复通知。
+	// 采纳会同时写入切片、积分和投票，保留全量失效。
+	switch {
+	case strings.HasPrefix(path, "/api/v1/admin/tasks/ai/"):
+		return cacheScopeNone
+	case strings.HasSuffix(path, "/refresh") && (strings.HasPrefix(path, "/api/v1/admin/videos/") || strings.HasPrefix(path, "/api/v1/admin/sessions/")):
+		return cacheScopeNone
+	case strings.HasPrefix(path, "/api/v1/admin/ai-jobs/"):
+		return cacheScopeDrafts
+	case strings.HasPrefix(path, "/api/v1/sessions/"):
+		switch {
+		case strings.HasSuffix(path, "/ai-analyze"), strings.HasSuffix(path, "/ai-prepare"):
+			return cacheScopeNone
+		case strings.Contains(path, "/ai-drafts/") && !strings.HasSuffix(path, "/adopt"):
+			return cacheScopeDrafts
+		}
+	case strings.HasPrefix(path, "/api/v1/admin/games/"):
+		return cacheScopeGames
+	case path == "/api/v1/admin/sources/config", path == "/api/v1/admin/sync/policy",
+		strings.HasPrefix(path, "/api/v1/videos/"), strings.HasPrefix(path, "/api/v1/admin/videos/"):
+		return cacheScopeSessions
 	}
 
 	return cacheScopeAll
@@ -432,7 +327,7 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 func (s *Server) cacheInvalidationMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Next()
-		if c.Writer.Status() >= 400 {
+		if c.Writer.Status() >= 400 || c.GetBool(cacheCommittedKey) {
 			return
 		}
 		scope := classifyCacheInvalidation(c.Request.Method, c.Request.URL.Path)

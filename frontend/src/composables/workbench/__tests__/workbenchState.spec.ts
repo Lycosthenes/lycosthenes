@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, ref } from 'vue'
-import { api, type AIDraftSegment, type AIAnalysisJob, type SegmentItem, type StreamSession } from '../../../api/client'
+import { api, type AIDraftSegment, type AIAnalysisJob, type GameItem, type SegmentItem, type StreamSession } from '../../../api/client'
 import { buildTimelineItems, itemSegmentUUID } from '../timelineItems'
 import { useWorkbenchAI } from '../useWorkbenchAI'
 
@@ -124,6 +124,61 @@ describe('工作台 AI 请求生命周期', () => {
     expect(ai.isAIRunning.value).toBe(false)
     expect(ai.aiJob.value?.status).toBe(status)
     expect(refreshAllSessions).toHaveBeenCalledTimes(status === 'done' ? 1 : 0)
+  })
+
+  it('重新分析时保留旧草稿，修改旧草稿后继续轮询新任务', async () => {
+    const { ai } = setup()
+    const old = response(10, 'done')
+    const retry = response(11, 'running')
+    retry.job!.draft_job_id = 10
+    vi.spyOn(api, 'getSessionAIDrafts')
+      .mockResolvedValueOnce(old)
+      .mockResolvedValueOnce(retry)
+      .mockResolvedValueOnce(response(11, 'done'))
+    vi.spyOn(api, 'startSessionAIAnalysis').mockResolvedValueOnce({ job: { ...retry.job!, drafts: [] } })
+    const update = vi.spyOn(api, 'updateSessionAIDraft').mockResolvedValueOnce({ job: old.job! })
+    await ai.fetchSessionAIDrafts()
+    await ai.triggerAIAnalysis()
+    expect(ai.pendingAIDrafts.value).toHaveLength(2)
+    await ai.updateDraftGame(ai.pendingAIDrafts.value[0]!, { id: 3 } as GameItem)
+    expect(update).toHaveBeenCalledWith(1, 'a', { draft_job_id: 10, game_id: 3 })
+    expect(ai.aiJob.value).toMatchObject({ id: 11, status: 'running', draft_job_id: 10 })
+    await vi.advanceTimersByTimeAsync(2400)
+    expect(ai.aiJob.value).toMatchObject({ id: 11, status: 'done' })
+    expect(ai.pendingAIDrafts.value[0]?.draft_job_id).toBe(11)
+  })
+
+  it('打开选游戏弹窗后新结果完成，仍按弹窗原来的任务 ID 提交', async () => {
+    const { ai } = setup()
+    const old = response(1, 'done')
+    const newer = response(2, 'done')
+    vi.spyOn(api, 'getSessionAIDrafts')
+      .mockResolvedValueOnce(old)
+      .mockResolvedValueOnce(newer)
+    const update = vi.spyOn(api, 'updateSessionAIDraft').mockRejectedValueOnce(new Error('草稿状态已变更'))
+    await ai.fetchSessionAIDrafts()
+    const selected = ai.pendingAIDrafts.value[0]!
+    await ai.fetchSessionAIDrafts()
+    await ai.updateDraftGame(selected, { id: 8 } as GameItem)
+    expect(update).toHaveBeenCalledWith(1, 'a', { draft_job_id: 1, game_id: 8 })
+    expect(ai.aiJob.value?.id).toBe(2)
+  })
+
+  it('任务失败后忽略和采纳都指向上一次成功的任务', async () => {
+    const { ai } = setup()
+    const failed = response(9, 'failed')
+    failed.job!.draft_job_id = 8
+    vi.spyOn(api, 'getSessionAIDrafts').mockResolvedValue(failed)
+    const dismiss = vi.spyOn(api, 'dismissSessionAIDraft').mockResolvedValueOnce({ job: response(8, 'done').job! })
+    const adopt = vi.spyOn(api, 'adoptSessionAIDrafts').mockResolvedValueOnce({
+      job: response(8, 'done').job!, adopted_count: 1, segments: [],
+    })
+    await ai.fetchSessionAIDrafts()
+    await ai.dismissAIDraft('b')
+    await ai.adoptAIDrafts()
+    expect(dismiss).toHaveBeenCalledWith(1, 'b', 8)
+    expect(adopt).toHaveBeenCalledWith(1, expect.objectContaining({ draft_job_id: 8 }))
+    expect(ai.aiJob.value).toMatchObject({ id: 9, status: 'failed', draft_job_id: 8 })
   })
 
   it('离开工作台时清理定时器', async () => {

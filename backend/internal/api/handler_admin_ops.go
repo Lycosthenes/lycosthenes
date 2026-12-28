@@ -199,7 +199,7 @@ func (s *Server) handleAdminUpdateSiteSettings(c *gin.Context) {
 		_ = s.upsertAppSetting(SettingKeySiteGalleryTitle, gt)
 		changes = append(changes, "gallery_title="+gt)
 	}
-	s.invalidateSiteSettingsCaches()
+	s.invalidateCommitted(c, cacheScopeSiteInfo)
 	s.writeAuditLog(c, "update_site_settings", "site", "global", strings.Join(changes, " "))
 	c.JSON(http.StatusOK, s.loadSiteRuntimeSettings())
 }
@@ -537,9 +537,7 @@ func (s *Server) handleAdminResolveConflict(c *gin.Context) {
 		s.consensus.InvalidateSession(sid)
 		s.syncManualCoveredDraftsForSession(sid)
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeAll)
 	s.writeAuditLog(c, "resolve_conflict", "segment", req.KeepUUID, fmt.Sprintf("lock=%v soft_deleted=%d", req.LockKept, deletedCount))
 	c.JSON(http.StatusOK, gin.H{
 		"ok":            true,
@@ -629,9 +627,7 @@ func (s *Server) handleAdminRestoreSegment(c *gin.Context) {
 	}
 	s.consensus.InvalidateSession(seg.SessionID)
 	s.syncManualCoveredDraftsForSession(seg.SessionID)
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeAll)
 	s.writeAuditLog(c, "restore_segment", "segment", seg.UUID, seg.BVID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "uuid": seg.UUID})
 }
@@ -738,9 +734,7 @@ func (s *Server) handleAdminBatchSegments(c *gin.Context) {
 		s.consensus.InvalidateSession(sid)
 		s.syncManualCoveredDraftsForSession(sid)
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeAll)
 	s.writeAuditLog(c, "batch_segments", "segment", req.Action, fmt.Sprintf("affected=%d game_id=%d", affected, req.GameID))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "affected": affected})
 }
@@ -872,13 +866,20 @@ func (s *Server) handleAdminListAIJobs(c *gin.Context) {
 	}
 
 	var jobs []model.AIAnalysisJob
-	s.db.Where("status = ?", "done").Order("id DESC").Find(&jobs)
-
+	if queryFailed(c, s.db.Scopes(service.LatestSuccessfulAIJobs).Order("id DESC").Find(&jobs).Error) {
+		return
+	}
 	var sessions []model.StreamSession
-	s.db.Preload("Videos").Find(&sessions)
+	if queryFailed(c, s.db.Preload("Videos").Find(&sessions).Error) {
+		return
+	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
 	for _, ss := range sessions {
 		sessMap[ss.ID] = ss
+	}
+	manual, _, _, err := s.loadCollabManualState()
+	if queryFailed(c, err) {
+		return
 	}
 
 	type aiJobSummary struct {
@@ -895,13 +896,8 @@ func (s *Server) handleAdminListAIJobs(c *gin.Context) {
 		UpdatedAt        string `json:"updated_at"`
 	}
 
-	seen := make(map[uint]bool)
 	rows := make([]aiJobSummary, 0)
 	for _, j := range jobs {
-		if seen[j.SessionID] {
-			continue
-		}
-		seen[j.SessionID] = true
 		ss, ok := sessMap[j.SessionID]
 		if !ok {
 			continue
@@ -910,12 +906,14 @@ func (s *Server) handleAdminListAIJobs(c *gin.Context) {
 			continue
 		}
 		var drafts []model.AIDraftSegment
-		_ = json.Unmarshal([]byte(j.DraftsJSON), &drafts)
+		if j.DraftsJSON != "" && queryFailed(c, json.Unmarshal([]byte(j.DraftsJSON), &drafts)) {
+			return
+		}
 		confirmed, unconf, dismissed := 0, 0, 0
 		for _, d := range drafts {
 			if d.Status == "dismissed" {
 				dismissed++
-			} else if service.IsUnconfirmedAIDraft(d) {
+			} else if service.IsUnconfirmedAIDraft(d) && service.VisiblePendingDraft(d, manual[j.SessionID]) {
 				unconf++
 			} else if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
 				confirmed++
@@ -997,9 +995,7 @@ func (s *Server) handleAdminDismissUnconfirmedDraft(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeDrafts)
 	s.writeAuditLog(c, "dismiss_unconfirmed_draft", "ai_draft", fmt.Sprintf("%d:%s", sid64, draftID), "admin dismissed")
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -1028,9 +1024,7 @@ func (s *Server) handleAdminDeleteSessionAIJobs(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeDrafts)
 	s.writeAuditLog(c, "delete_ai_jobs", "session", strconv.FormatUint(sid64, 10), fmt.Sprintf("deleted_jobs=%d", deleted))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "deleted": deleted})
 }
@@ -1230,9 +1224,7 @@ func (s *Server) handleAdminCleanupEmptySessions(c *gin.Context) {
 			deleted++
 		}
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeSessions)
 	s.writeAuditLog(c, "cleanup_empty_sessions", "session", "batch", fmt.Sprintf("deleted=%d", deleted))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "deleted": deleted})
 }
@@ -1278,9 +1270,7 @@ func (s *Server) handleAdminSplitVideoToNewSession(c *gin.Context) {
 	}
 	s.consensus.InvalidateSession(oldSessID)
 	s.consensus.InvalidateSession(newSess.ID)
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeSessions)
 	s.writeAuditLog(c, "split_session", "video", video.BVID, fmt.Sprintf("old_session=%d new_session=%d", oldSessID, newSess.ID))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "new_session": newSess})
 }
@@ -1314,9 +1304,7 @@ func (s *Server) handleAdminDeleteVideo(c *gin.Context) {
 		return
 	}
 	s.consensus.InvalidateSession(oldSessID)
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeSessions)
 	s.writeAuditLog(c, "delete_video", "video", bvid, fmt.Sprintf("session=%d title=%s", oldSessID, video.Title))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "bvid": bvid})
 }

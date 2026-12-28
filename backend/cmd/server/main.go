@@ -107,6 +107,7 @@ func main() {
 		}
 		servers[i].listener = listener
 	}
+	changesDone := srv.WatchChanges(rootCtx)
 	schedulerDone := aiSvc.StartScheduler(rootCtx)
 	var syncDone <-chan struct{}
 	if !cfg.PureDataMode {
@@ -161,7 +162,7 @@ func main() {
 		log.Println("[Shutdown] 等待超时，取消仍在执行的识别和同步任务")
 		cancelWork()
 		aiSvc.CancelWorkers()
-	}, httpDone, schedulerDone, syncDone, workersDone)
+	}, httpDone, schedulerDone, syncDone, workersDone, changesDone)
 	if !drained {
 		log.Println("[Shutdown] 仍有任务未退出，记录本进程的中断任务")
 		for _, entry := range servers {

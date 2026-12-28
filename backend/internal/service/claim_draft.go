@@ -37,11 +37,8 @@ func IsUnconfirmedAIDraft(d model.AIDraftSegment) bool {
 // UpdateDrafts compares the entire original snapshot because all drafts from
 // the job share one column. A stale copy must never undo another claim.
 func (s *CollaborationService) UpdateDrafts(job model.AIAnalysisJob, drafts []model.AIDraftSegment) error {
-	if job.Status != AIJobStatusDone {
-		return ErrDraftChanged
-	}
 	job.Drafts = drafts
-	return SaveJobDrafts(s.db, &job)
+	return saveCurrentDrafts(s.db, &job)
 }
 
 // SaveJobDrafts 只替换读到的草稿快照。成功后保留新原文，供批量采纳中的下一次条件更新使用。
@@ -67,6 +64,9 @@ func (s *CollaborationService) ClaimAIDraft(in DraftClaim) (bool, error) {
 	var job model.AIAnalysisJob
 	if err := s.db.Where("session_id = ? AND status = ?", in.SessionID, "done").Order("id DESC").First(&job).Error; err != nil {
 		return false, err
+	}
+	if in.DraftJobID != 0 && in.DraftJobID != job.ID {
+		return false, ErrDraftChanged
 	}
 	var drafts []model.AIDraftSegment
 	if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
@@ -107,17 +107,19 @@ func (s *CollaborationService) ClaimAIDraft(in DraftClaim) (bool, error) {
 	d.Confidence = 92
 	d.Evidence = "众包视觉认领确认 (by " + who + " · " + time.Now().Format("01-02") + ")"
 
-	// Gallery sessions with manual segments no longer display pending drafts.
-	var manual int64
-	if err := s.db.Model(&model.Segment{}).
-		Where("session_id = ? AND shadow_hidden = ? AND score > ?", in.SessionID, false, HideScoreThreshold).
-		Count(&manual).Error; err != nil {
+	// 已有人工切片的场次沿用认领后自动采纳行为。认领前重新检查人工覆盖。
+	intervals, err := loadManualIntervals(s.db, in.SessionID)
+	if err != nil {
 		return false, err
 	}
+	if !VisiblePendingDraft(*d, intervals) {
+		return false, ErrDraftChanged
+	}
+	manual := len(intervals)
 	if manual > 0 {
 		d.Status, d.AdoptedSegmentUUID = "adopted", uuid.NewString()
 	}
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	err = s.db.Transaction(func(tx *gorm.DB) error {
 		if err := NewCollaborationService(tx).UpdateDrafts(job, drafts); err != nil {
 			return err
 		}
@@ -132,7 +134,7 @@ func (s *CollaborationService) ClaimAIDraft(in DraftClaim) (bool, error) {
 			}
 		}
 		if err := tx.Create(&model.UnconfirmedClaimLog{
-			SessionID: in.SessionID, DraftID: in.DraftID, PrevLabel: prev,
+			SessionID: in.SessionID, DraftJobID: job.ID, DraftID: in.DraftID, PrevLabel: prev,
 			StartTime: d.StartTime, EndTime: d.EndTime, GameID: in.Game.ID,
 			GameName: in.Game.Name, SubTag: d.SubTag, AdoptedSegmentUUID: d.AdoptedSegmentUUID,
 			SubmitterID: in.Contributor.UserID, Nickname: in.Contributor.Nickname,

@@ -58,7 +58,7 @@ func aiDraftOverlapsHuman(draftStart, draftEnd float64, adopted []model.Segment)
 	return service.AIDraftOverlapsHuman(draftStart, draftEnd, adopted)
 }
 
-func (s *Server) loadGalleryAIDrafts(allGames []model.Game) ([]galleryAIDraftEntry, map[string]bool) {
+func (s *Server) loadGalleryAIDrafts(allGames []model.Game) ([]galleryAIDraftEntry, map[string]bool, error) {
 	return service.LoadGalleryAIDrafts(s.db, allGames)
 }
 
@@ -94,14 +94,18 @@ func (s *Server) handleListGamesGallery(c *gin.Context) {
 	}
 
 	var sessions []model.StreamSession
-	s.db.Find(&sessions)
+	if queryFailed(c, s.db.Find(&sessions).Error) {
+		return
+	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
 	for _, sess := range sessions {
 		sessMap[sess.ID] = sess
 	}
 
 	var sessionIDs []uint
-	s.db.Model(&model.Segment{}).Distinct("session_id").Pluck("session_id", &sessionIDs)
+	if queryFailed(c, s.db.Model(&model.Segment{}).Distinct("session_id").Pluck("session_id", &sessionIDs).Error) {
+		return
+	}
 
 	type monthAgg struct {
 		totalSec   float64
@@ -153,13 +157,16 @@ func (s *Server) handleListGamesGallery(c *gin.Context) {
 	directStats := make(map[uint]*aggStat)
 	rolledStats := make(map[uint]*aggStat)
 
-	pendingAIDrafts, adoptedAISegUUIDs := s.loadGalleryAIDrafts(allGames)
+	pendingAIDrafts, adoptedAISegUUIDs, err := s.loadGalleryAIDrafts(allGames)
+	if queryFailed(c, err) {
+		return
+	}
 	sessionHumanSegs := make(map[uint][]model.Segment)
 
 	for _, sid := range sessionIDs {
 		adopted, err := s.consensus.GetSegmentsForSession(sid, true)
-		if err != nil {
-			continue
+		if queryFailed(c, err) {
+			return
 		}
 		if len(adopted) > 0 {
 			sessionHumanSegs[sid] = adopted
@@ -1181,7 +1188,9 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 	}
 
 	var childGames []model.Game
-	s.db.Where("parent_id = ?", game.ID).Order("id ASC").Find(&childGames)
+	if queryFailed(c, s.db.Where("parent_id = ?", game.ID).Order("id ASC").Find(&childGames).Error) {
+		return
+	}
 
 	targetGameIDs := make([]uint, 0, 1+len(childGames))
 	targetSet := make(map[uint]model.Game, 1+len(childGames))
@@ -1193,11 +1202,18 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 	}
 
 	var allGamesForAI []model.Game
-	s.db.Find(&allGamesForAI)
-	pendingAIDrafts, adoptedAISegUUIDs := s.loadGalleryAIDrafts(allGamesForAI)
+	if queryFailed(c, s.db.Find(&allGamesForAI).Error) {
+		return
+	}
+	pendingAIDrafts, adoptedAISegUUIDs, err := s.loadGalleryAIDrafts(allGamesForAI)
+	if queryFailed(c, err) {
+		return
+	}
 
 	var sessionIDs []uint
-	s.db.Model(&model.Segment{}).Where("game_id IN ?", targetGameIDs).Distinct("session_id").Pluck("session_id", &sessionIDs)
+	if queryFailed(c, s.db.Model(&model.Segment{}).Where("game_id IN ?", targetGameIDs).Distinct("session_id").Pluck("session_id", &sessionIDs).Error) {
+		return
+	}
 
 	sidSeen := make(map[uint]bool, len(sessionIDs))
 	for _, sid := range sessionIDs {
@@ -1216,7 +1232,9 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 
 	var sessions []model.StreamSession
 	if len(sessionIDs) > 0 {
-		s.db.Preload("Videos.Parts").Where("id IN ?", sessionIDs).Find(&sessions)
+		if queryFailed(c, s.db.Preload("Videos.Parts").Where("id IN ?", sessionIDs).Find(&sessions).Error) {
+			return
+		}
 	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
 	for i := range sessions {
@@ -1241,8 +1259,8 @@ func (s *Server) handleGetGameDetail(c *gin.Context) {
 			continue
 		}
 		adopted, err := s.consensus.GetSegmentsForSession(sid, true)
-		if err != nil {
-			continue
+		if queryFailed(c, err) {
+			return
 		}
 		if len(adopted) > 0 {
 			sessionHumanSegs[sid] = adopted

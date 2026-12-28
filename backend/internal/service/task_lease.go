@@ -62,11 +62,15 @@ func withTaskHeartbeat(parent context.Context, db *gorm.DB, table any, id uint, 
 	return ctx, func() { cancel(); <-done }
 }
 
-func interruptAI(q *gorm.DB, now time.Time, reason string) error {
-	return q.Updates(map[string]any{
+func interruptAI(q *gorm.DB, now time.Time, reason string, feed *ChangeFeed) error {
+	result := q.Updates(map[string]any{
 		"status": AIJobStatusFailed, "stage": reason, "error_kind": "interrupted",
 		"error_msg": "任务中断，确认上游计费情况后可手动重试", "finished_at": now,
-	}).Error
+	})
+	if result.Error == nil && result.RowsAffected > 0 {
+		feed.Publish(AIStatusChanged)
+	}
+	return result.Error
 }
 
 func interruptSync(q *gorm.DB, now time.Time, reason string) error {
@@ -77,7 +81,9 @@ func interruptSync(q *gorm.DB, now time.Time, reason string) error {
 
 // RecoverExpiredTasks 仅由服务端调度器调用，CLI 初始化不干预其他进程。
 // 过期任务可能已产生费用，仅记录中断，等待人工重试。
-func RecoverExpiredTasks(db *gorm.DB, now time.Time) error {
+func RecoverExpiredTasks(db *gorm.DB, now time.Time) error { return recoverExpiredTasks(db, now, nil) }
+
+func recoverExpiredTasks(db *gorm.DB, now time.Time, feed *ChangeFeed) error {
 	expired := func(table any, legacyColumn string) *gorm.DB {
 		legacyExpired := legacyColumn + " < ?"
 		if db.Dialector.Name() == "sqlite" {
@@ -88,7 +94,7 @@ func RecoverExpiredTasks(db *gorm.DB, now time.Time) error {
 			Where("lease_until <= ? OR (lease_until IS NULL AND "+legacyExpired+")", now.UTC(), now.Add(-legacyTaskGrace))
 	}
 	return errors.Join(
-		interruptAI(expired(&model.AIAnalysisJob{}, "updated_at"), now, "执行者心跳超时"),
+		interruptAI(expired(&model.AIAnalysisJob{}, "updated_at"), now, "执行者心跳超时", feed),
 		interruptSync(expired(&model.SyncTaskRun{}, "started_at"), now, "执行者心跳超时"),
 	)
 }
@@ -97,7 +103,7 @@ func RecoverExpiredTasks(db *gorm.DB, now time.Time) error {
 func InterruptUnfinishedTasks(ctx context.Context, ai *AIAutoTagService, syncSvc *StreamSyncService) error {
 	now := time.Now()
 	return errors.Join(
-		interruptAI(ai.db.WithContext(ctx).Model(&model.AIAnalysisJob{}).Where("status = ? AND worker_id = ?", AIJobStatusRunning, ai.workerID), now, "服务停止超时"),
+		interruptAI(ai.db.WithContext(ctx).Model(&model.AIAnalysisJob{}).Where("status = ? AND worker_id = ?", AIJobStatusRunning, ai.workerID), now, "服务停止超时", nil),
 		interruptSync(syncSvc.db.WithContext(ctx).Model(&model.SyncTaskRun{}).Where("status = ? AND worker_id = ?", "running", syncSvc.workerID), now, "服务停止超时"),
 	)
 }

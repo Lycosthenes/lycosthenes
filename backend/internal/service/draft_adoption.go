@@ -24,9 +24,9 @@ type AdoptDraftsResult struct {
 // AdoptDrafts 每条草稿独立提交。失败的草稿保留原状，重试不会重复采纳已经入库的条目。
 func (a *AIAutoTagService) AdoptDrafts(
 	ctx context.Context, sessionID uint, draftIDs []string, minConfidence int,
-	pubUserID, nickname string, isAdmin bool,
+	pubUserID, nickname string, isAdmin bool, draftJobID ...uint,
 ) (*AdoptDraftsResult, error) {
-	job, err := a.GetLatestJob(sessionID)
+	job, err := a.draftSource(sessionID, draftJobID)
 	if err != nil {
 		return nil, err
 	}
@@ -34,6 +34,10 @@ func (a *AIAutoTagService) AdoptDrafts(
 		return nil, errors.New("当前直播场次尚无 AI 分析草稿")
 	}
 
+	intervals, err := loadManualIntervals(a.db.WithContext(ctx), sessionID)
+	if err != nil {
+		return nil, err
+	}
 	want := make(map[string]bool)
 	for _, id := range draftIDs {
 		if id = strings.TrimSpace(id); id != "" {
@@ -45,7 +49,7 @@ func (a *AIAutoTagService) AdoptDrafts(
 	var firstErr error
 	var stale bool
 	for i, d := range job.Drafts {
-		if d.Status != AIDraftStatusPending || d.AdoptedSegmentUUID != "" || d.EndTime <= d.StartTime+3 {
+		if !VisiblePendingDraft(d, intervals) || d.EndTime <= d.StartTime+3 {
 			continue
 		}
 		if len(want) > 0 && !want[d.ID] || len(want) == 0 && minConfidence > 0 && d.Confidence < minConfidence {
@@ -72,13 +76,14 @@ func (a *AIAutoTagService) AdoptDrafts(
 			continue
 		}
 		result.Segments = append(result.Segments, seg)
+		intervals = append(intervals, ManualInterval{Start: seg.StartTime, End: seg.EndTime})
 		if a.consensus != nil {
 			a.consensus.InvalidateSession(sessionID)
 		}
 	}
 	result.AdoptedCount = len(result.Segments)
 	if stale {
-		latest, err := a.GetLatestJob(sessionID)
+		latest, err := a.draftSource(sessionID, nil)
 		if err == nil && latest != nil {
 			result.Job = latest
 		}
@@ -116,7 +121,7 @@ func (a *AIAutoTagService) adoptDraft(ctx context.Context, job *model.AIAnalysis
 		seg.GameID = game.ID
 		d.MatchedGameID, d.MatchedGame = &game.ID, game
 		d.Status, d.AdoptedSegmentUUID = AIDraftStatusAdopted, seg.UUID
-		if err := SaveJobDrafts(tx, &next); err != nil {
+		if err := saveCurrentDrafts(tx, &next); err != nil {
 			return err
 		}
 		if err := requireDraftWrite(tx.Create(&seg), "创建切片"); err != nil {

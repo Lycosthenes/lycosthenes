@@ -114,6 +114,7 @@ func main() {
 	db := rt.DB
 	biliClient := rt.BiliClient
 	syncSvc := rt.SyncSvc
+	syncSvc.SetChangeFeed(service.NewChangeFeed(db, nil))
 
 	// Preload existing BVIDs for fast O(1) skip
 	var existingBVIDs []string

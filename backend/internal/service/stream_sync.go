@@ -211,6 +211,7 @@ type RefreshResult struct {
 }
 
 type StreamSyncService struct {
+	changes   *ChangeFeed
 	cfg       *config.Config
 	db        *gorm.DB
 	bili      *bilibili.Client
@@ -240,6 +241,8 @@ type StreamSyncService struct {
 	backupCursors       map[int64]int64
 	backupHasMoreMap    map[int64]bool
 }
+
+func (s *StreamSyncService) SetChangeFeed(feed *ChangeFeed) { s.changes = feed }
 
 func NewStreamSyncService(
 	cfg *config.Config,
@@ -1367,6 +1370,9 @@ func (s *StreamSyncService) UpsertVideoFromView(
 	if err != nil {
 		return nil, fmt.Errorf("同步 %s 失败: %w", view.BVID, err)
 	}
+	if changed {
+		s.changes.Publish(SessionsChanged)
+	}
 	if changed && s.consensus != nil {
 		if oldSessionID != 0 && oldSessionID != video.SessionID {
 			s.consensus.InvalidateSession(oldSessionID)
@@ -1644,11 +1650,15 @@ func (s *StreamSyncService) AutoRepairSplitSessions() (mergedCount int, offsetUp
 		// 如果只有 1 个场次，仅检查其多段官方 offset_sec 或直播日修正
 		if len(list) == 1 {
 			only := list[0]
-			if only.StreamDate != bDate {
+			dateChanged := only.StreamDate != bDate
+			if dateChanged {
 				_ = s.db.Model(only).Update("stream_date", bDate).Error
 				_ = s.db.Model(&model.Video{}).Where("session_id = ?", only.ID).Update("stream_date", bDate).Error
 			}
 			n, updateErr := recomputeSessionOfficialOffsets(s.db, only.ID)
+			if n > 0 || dateChanged {
+				s.changes.Publish(SessionsChanged)
+			}
 			offsetUpdated += n
 			if updateErr != nil {
 				return mergedCount, offsetUpdated, details, updateErr
@@ -1799,6 +1809,7 @@ func (s *StreamSyncService) AutoRepairSplitSessions() (mergedCount int, offsetUp
 			return mergedCount, offsetUpdated, details, txErr
 		}
 
+		s.changes.Publish(SessionsChanged)
 		mergedCount += len(mergedIDs)
 		if s.consensus != nil {
 			s.consensus.InvalidateSession(dst.ID)

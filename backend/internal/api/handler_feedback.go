@@ -388,6 +388,29 @@ func bestOverlappingSegment(start, end float64, segs []model.Segment) *model.Seg
 	return nil
 }
 
+// feedbackDrafts 反馈需要保留已采纳的引用，但不应重新显示更早版本的草稿。
+func (s *Server) feedbackDrafts(sessionIDs []uint) (map[string]model.AIDraftSegment, error) {
+	var jobs []model.AIAnalysisJob
+	if err := s.db.Scopes(service.LatestSuccessfulAIJobs).Select("session_id", "drafts_json").
+		Where("session_id IN ?", sessionIDs).Find(&jobs).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]model.AIDraftSegment)
+	for _, job := range jobs {
+		if job.DraftsJSON == "" {
+			continue
+		}
+		var drafts []model.AIDraftSegment
+		if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
+			return nil, err
+		}
+		for _, d := range drafts {
+			out[fmt.Sprintf("%d:%s", job.SessionID, d.ID)] = d
+		}
+	}
+	return out, nil
+}
+
 // GET /api/v1/feedback/mine — 获取当前浏览器身份（X-Private-User-ID）提交过的反馈及处理进度回执
 func (s *Server) handleListMyFeedback(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
@@ -470,22 +493,12 @@ func (s *Server) handleListMyFeedback(c *gin.Context) {
 	}
 
 	// 如存在绑定到 ai-draft-... 的历史反馈，加载对应场次的最新完成 AI 草稿
-	draftByKey := make(map[string]model.AIDraftSegment)
+	var draftByKey map[string]model.AIDraftSegment
 	if needAIDraft && len(sessIDs) > 0 {
-		var jobs []model.AIAnalysisJob
-		s.db.Where("session_id IN ? AND status = ?", sessIDs, "done").Order("id DESC").Find(&jobs)
-		seenJobSess := make(map[uint]bool)
-		for _, j := range jobs {
-			if seenJobSess[j.SessionID] || strings.TrimSpace(j.DraftsJSON) == "" {
-				continue
-			}
-			seenJobSess[j.SessionID] = true
-			var drafts []model.AIDraftSegment
-			if json.Unmarshal([]byte(j.DraftsJSON), &drafts) == nil {
-				for _, d := range drafts {
-					draftByKey[fmt.Sprintf("%d:%s", j.SessionID, d.ID)] = d
-				}
-			}
+		var err error
+		draftByKey, err = s.feedbackDrafts(sessIDs)
+		if queryFailed(c, err) {
+			return
 		}
 	}
 
@@ -716,24 +729,16 @@ func (s *Server) handleAdminListFeedback(c *gin.Context) {
 		}
 	}
 
-	draftByKey := make(map[string]model.AIDraftSegment)
+	var draftByKey map[string]model.AIDraftSegment
 	if needAIDraft && len(sessIDs) > 0 {
-		var jobs []model.AIAnalysisJob
-		s.db.Where("session_id IN ? AND status = ?", sessIDs, "done").Order("id DESC").Find(&jobs)
-		seenJob := make(map[uint]bool)
-		for _, j := range jobs {
-			if seenJob[j.SessionID] || strings.TrimSpace(j.DraftsJSON) == "" {
-				continue
-			}
-			seenJob[j.SessionID] = true
-			var drafts []model.AIDraftSegment
-			if json.Unmarshal([]byte(j.DraftsJSON), &drafts) == nil {
-				for _, d := range drafts {
-					draftByKey[fmt.Sprintf("%d:%s", j.SessionID, d.ID)] = d
-					if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-						gameIDSet[*d.MatchedGameID] = true
-					}
-				}
+		var err error
+		draftByKey, err = s.feedbackDrafts(sessIDs)
+		if queryFailed(c, err) {
+			return
+		}
+		for _, d := range draftByKey {
+			if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
+				gameIDSet[*d.MatchedGameID] = true
 			}
 		}
 	}

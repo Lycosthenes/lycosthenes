@@ -22,134 +22,42 @@ import (
 
 var safeThumbFilenameRe = regexp.MustCompile(`^[0-9]+_[a-zA-Z0-9_-]+\.jpg$`)
 
-type timeInterval struct {
-	start  float64
-	end    float64
-	uuid   string
-	gameID uint
-}
-
-// draftCoveredByManual 计算某段 AI 草稿 [start, end] 被同一场次有效人工切片集合覆盖的时长与比例（区间并集去重）。
-// 当覆盖率 >= 50% 或未覆盖剩余时长 < 60s 时，视为该时段已由人工完成打标。
-func draftCoveredByManual(start, end float64, segs []timeInterval) (coveredSec float64, ratio float64, isCovered bool, bestSeg *timeInterval) {
-	dur := end - start
-	if dur <= 0 || len(segs) == 0 {
-		return 0, 0, false, nil
-	}
-	var clipped []timeInterval
-	var maxSingleOverlap float64
-	for i := range segs {
-		ovS := segs[i].start
-		if start > ovS {
-			ovS = start
-		}
-		ovE := segs[i].end
-		if end < ovE {
-			ovE = end
-		}
-		if ovE > ovS {
-			ov := ovE - ovS
-			clipped = append(clipped, timeInterval{start: ovS, end: ovE})
-			if ov > maxSingleOverlap {
-				maxSingleOverlap = ov
-				cp := segs[i]
-				bestSeg = &cp
-			}
-		}
-	}
-	if len(clipped) == 0 {
-		return 0, 0, false, nil
-	}
-	sort.Slice(clipped, func(i, j int) bool {
-		if clipped[i].start != clipped[j].start {
-			return clipped[i].start < clipped[j].start
-		}
-		return clipped[i].end < clipped[j].end
-	})
-	curS, curE := clipped[0].start, clipped[0].end
-	for _, iv := range clipped[1:] {
-		if iv.start <= curE {
-			if iv.end > curE {
-				curE = iv.end
-			}
-		} else {
-			coveredSec += curE - curS
-			curS, curE = iv.start, iv.end
-		}
-	}
-	coveredSec += curE - curS
-	ratio = coveredSec / dur
-	uncoveredSec := dur - coveredSec
-	isCovered = ratio >= 0.50 || (coveredSec > 0 && uncoveredSec < 60)
-	return coveredSec, ratio, isCovered, bestSeg
-}
-
 type rawUnconfirmedDraft struct {
+	jobID uint
 	sid   uint
 	bvid  string
 	draft model.AIDraftSegment
 }
 
-// collectActiveUnconfirmedDrafts 是全站「待认领未知游戏」的单一真相来源，
-// 同时被 GET /api/v1/unconfirmed-drafts 与 GET /api/v1/site/info 调用，保证列表与导航红点 100% 一致。
-// 会自动排除已被同场次有效人工切片（覆盖率 >= 50% 或剩余 < 60s）覆盖的时间段。
+// collectActiveUnconfirmedDrafts 让独立帮认列表与协作广场共享同一批有效草稿。
 func (s *Server) collectActiveUnconfirmedDrafts() ([]rawUnconfirmedDraft, map[uint]bool, error) {
-	var jobs []model.AIAnalysisJob
-	if err := s.db.Where("status = ?", "done").Order("id DESC").Find(&jobs).Error; err != nil {
+	manual, _, valid, err := s.loadCollabManualState()
+	if err != nil {
 		return nil, nil, err
 	}
+	return s.activeUnconfirmedDrafts(manual, valid)
+}
 
-	// 读取全部有效正式人工切片，按 session_id 聚合时间区间
-	var manualSegs []model.Segment
-	s.db.Select("uuid, session_id, start_time, end_time, game_id").
-		Where("shadow_hidden = ? AND score > ?", false, service.HideScoreThreshold).
-		Find(&manualSegs)
-	manualBySess := make(map[uint][]timeInterval)
-	for _, seg := range manualSegs {
-		if seg.SessionID == 0 || seg.EndTime <= seg.StartTime {
-			continue
-		}
-		manualBySess[seg.SessionID] = append(manualBySess[seg.SessionID], timeInterval{
-			start:  seg.StartTime,
-			end:    seg.EndTime,
-			uuid:   seg.UUID,
-			gameID: seg.GameID,
-		})
+func (s *Server) activeUnconfirmedDrafts(manualBySess map[uint][]service.ManualInterval, validSess map[uint]bool) ([]rawUnconfirmedDraft, map[uint]bool, error) {
+	var jobs []model.AIAnalysisJob
+	if err := s.db.Scopes(service.LatestSuccessfulAIJobs).Select("id", "session_id", "bvid", "drafts_json").Order("id DESC").Find(&jobs).Error; err != nil {
+		return nil, nil, err
 	}
-
-	// 仅统计仍然存在于 stream_sessions 表中的场次，杜绝孤儿计数
-	var existingSessionIDs []uint
-	s.db.Model(&model.StreamSession{}).Pluck("id", &existingSessionIDs)
-	validSess := make(map[uint]bool, len(existingSessionIDs))
-	for _, id := range existingSessionIDs {
-		validSess[id] = true
-	}
-
-	seenSess := make(map[uint]bool)
 	var rawList []rawUnconfirmedDraft
 	sidSet := make(map[uint]bool)
-
 	for _, job := range jobs {
-		if seenSess[job.SessionID] {
-			continue
-		}
-		seenSess[job.SessionID] = true
-		if !validSess[job.SessionID] {
+		if !validSess[job.SessionID] || job.DraftsJSON == "" {
 			continue
 		}
 		var drafts []model.AIDraftSegment
 		if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
-			continue
+			return nil, nil, fmt.Errorf("解析任务 #%d 草稿失败: %w", job.ID, err)
 		}
-		segs := manualBySess[job.SessionID]
 		for _, d := range drafts {
-			if !service.IsUnconfirmedAIDraft(d) {
+			if !service.IsUnconfirmedAIDraft(d) || !service.VisiblePendingDraft(d, manualBySess[job.SessionID]) {
 				continue
 			}
-			if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, segs); covered {
-				continue
-			}
-			rawList = append(rawList, rawUnconfirmedDraft{sid: job.SessionID, bvid: job.BVID, draft: d})
+			rawList = append(rawList, rawUnconfirmedDraft{jobID: job.ID, sid: job.SessionID, bvid: job.BVID, draft: d})
 			sidSet[job.SessionID] = true
 		}
 	}
@@ -170,18 +78,18 @@ func (s *Server) syncManualCoveredDraftsForSession(sessionID uint) int {
 		return 0
 	}
 
-	intervals := make([]timeInterval, 0, len(manualSegs))
+	intervals := make([]service.ManualInterval, 0, len(manualSegs))
 	gameBySegUUID := make(map[string]*model.Game, len(manualSegs))
 	for i := range manualSegs {
 		seg := manualSegs[i]
 		if seg.EndTime <= seg.StartTime {
 			continue
 		}
-		intervals = append(intervals, timeInterval{
-			start:  seg.StartTime,
-			end:    seg.EndTime,
-			uuid:   seg.UUID,
-			gameID: seg.GameID,
+		intervals = append(intervals, service.ManualInterval{
+			Start:  seg.StartTime,
+			End:    seg.EndTime,
+			UUID:   seg.UUID,
+			GameID: seg.GameID,
 		})
 		if seg.Game != nil {
 			gameBySegUUID[seg.UUID] = seg.Game
@@ -204,16 +112,16 @@ func (s *Server) syncManualCoveredDraftsForSession(sessionID uint) int {
 		if !service.IsUnconfirmedAIDraft(drafts[i]) {
 			continue
 		}
-		_, _, covered, bestSeg := draftCoveredByManual(drafts[i].StartTime, drafts[i].EndTime, intervals)
+		_, _, covered, bestSeg := service.DraftCoveredByManual(drafts[i].StartTime, drafts[i].EndTime, intervals)
 		if !covered || bestSeg == nil {
 			continue
 		}
-		gid := bestSeg.gameID
+		gid := bestSeg.GameID
 		drafts[i].Status = "adopted"
-		drafts[i].AdoptedSegmentUUID = bestSeg.uuid
+		drafts[i].AdoptedSegmentUUID = bestSeg.UUID
 		drafts[i].MatchedGameID = &gid
 		drafts[i].MatchSource = "local"
-		if g := gameBySegUUID[bestSeg.uuid]; g != nil {
+		if g := gameBySegUUID[bestSeg.UUID]; g != nil {
 			drafts[i].GameName = g.Name
 			drafts[i].SuggestedName = g.Name
 			drafts[i].SuggestedNameEN = g.NameEN
@@ -245,6 +153,7 @@ func (s *Server) backfillManualCoveredDrafts() int {
 }
 
 type unconfirmedDraftItem struct {
+	DraftJobID   uint                          `json:"draft_job_id"`
 	SessionID    uint                          `json:"session_id"`
 	DraftID      string                        `json:"draft_id"`
 	StreamDate   string                        `json:"stream_date"`
@@ -294,11 +203,8 @@ func (s *Server) handleListUnconfirmedDrafts(c *gin.Context) {
 	c.Header("Cache-Control", "no-cache")
 	c.Header("CDN-Cache-Control", "no-store")
 	cacheKey := "unconfirmed:" + c.Request.URL.RawQuery
-	if s.respCache != nil {
-		if cached, ok := s.respCache.Get(cacheKey); ok {
-			c.Data(http.StatusOK, "application/json; charset=utf-8", cached)
-			return
-		}
+	if s.respCache.ServeJSON(c, cacheKey) {
+		return
 	}
 
 	onlyWithThumb := c.Query("with_thumb") == "true"
@@ -307,8 +213,7 @@ func (s *Server) handleListUnconfirmedDrafts(c *gin.Context) {
 	sortBy := strings.TrimSpace(c.DefaultQuery("sort", "thumb_first"))
 
 	rawList, sidSet, err := s.collectActiveUnconfirmedDrafts()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if queryFailed(c, err) {
 		return
 	}
 
@@ -318,7 +223,9 @@ func (s *Server) handleListUnconfirmedDrafts(c *gin.Context) {
 	}
 	var sessions []model.StreamSession
 	if len(sids) > 0 {
-		s.db.Preload("Videos.Parts").Where("id IN ?", sids).Find(&sessions)
+		if queryFailed(c, s.db.Preload("Videos.Parts").Where("id IN ?", sids).Find(&sessions).Error) {
+			return
+		}
 	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
 	for i := range sessions {
@@ -382,6 +289,7 @@ func (s *Server) handleListUnconfirmedDrafts(c *gin.Context) {
 
 		items = append(items, unconfirmedDraftItem{
 			SessionID:    r.sid,
+			DraftJobID:   r.jobID,
 			DraftID:      r.draft.ID,
 			StreamDate:   sess.StreamDate,
 			SessionTitle: sess.Title,
@@ -429,14 +337,12 @@ func (s *Server) handleListUnconfirmedDrafts(c *gin.Context) {
 		"with_thumb_count": withThumbCount,
 		"months":           months,
 	}
-	if s.respCache != nil {
-		if raw, err := json.Marshal(resp); err == nil {
-			s.respCache.Set(cacheKey, raw, 30*time.Second)
-			c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
-			return
-		}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
 	}
-	c.JSON(http.StatusOK, resp)
+	s.respCache.SetAndServeJSON(c, cacheKey, raw, 30*time.Second)
 }
 
 // POST /api/v1/unconfirmed-drafts/:sessionId/:draftId/identify — 众包帮认未知游戏（受沙盒限流与防捣乱机制保护）
@@ -461,9 +367,10 @@ func (s *Server) handleIdentifyUnconfirmedDraft(c *gin.Context) {
 	}
 
 	var req struct {
-		GameID   uint   `json:"game_id" binding:"required"`
-		SubTag   string `json:"sub_tag"`
-		Nickname string `json:"nickname"`
+		GameID     uint   `json:"game_id" binding:"required"`
+		DraftJobID uint   `json:"draft_job_id"`
+		SubTag     string `json:"sub_tag"`
+		Nickname   string `json:"nickname"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.GameID == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择有效的游戏"})
@@ -498,7 +405,7 @@ func (s *Server) handleIdentifyUnconfirmedDraft(c *gin.Context) {
 	}
 
 	claim := service.DraftClaim{
-		SessionID: uint(sid64), DraftID: draftID, Game: game, SubTag: strings.TrimSpace(req.SubTag),
+		SessionID: uint(sid64), DraftJobID: req.DraftJobID, DraftID: draftID, Game: game, SubTag: strings.TrimSpace(req.SubTag),
 		Contributor: *contrib, IPHash: ipHash, Admin: admin,
 	}
 	if strings.HasPrefix(draftID, "u-") {

@@ -24,8 +24,10 @@ type cachedSegments struct {
 }
 
 type ConsensusService struct {
-	db    *gorm.DB
-	cache sync.Map // map[uint]cachedSegments (按 StreamSession ID 高速内存缓存)
+	db       *gorm.DB
+	cacheMu  sync.RWMutex
+	revision uint64
+	cache    sync.Map // map[uint]cachedSegments (按 StreamSession ID 高速内存缓存)
 }
 
 func NewConsensusService(db *gorm.DB) *ConsensusService {
@@ -42,7 +44,17 @@ func HashPrivateUserID(privateID string) string {
 }
 
 func (s *ConsensusService) InvalidateSession(sessionID uint) {
+	s.cacheMu.Lock()
+	s.revision++
 	s.cache.Delete(sessionID)
+	s.cacheMu.Unlock()
+}
+
+func (s *ConsensusService) InvalidateAll() {
+	s.cacheMu.Lock()
+	s.revision++
+	s.cache.Clear()
+	s.cacheMu.Unlock()
 }
 
 // GetSegmentsForSession 返回某场直播统一时间轴 (T_stream) 下的众包片段
@@ -57,6 +69,9 @@ func (s *ConsensusService) GetSegmentsForSession(sessionID uint, adoptedOnly boo
 		}
 	}
 
+	s.cacheMu.RLock()
+	rev := s.revision
+	s.cacheMu.RUnlock()
 	var list []model.Segment
 	if err := s.db.Preload("Game.Parent").
 		Where("session_id = ? AND shadow_hidden = ?", sessionID, false).
@@ -65,11 +80,15 @@ func (s *ConsensusService) GetSegmentsForSession(sessionID uint, adoptedOnly boo
 	}
 
 	all, adopted := ResolveOverlappingSegments(list)
-	s.cache.Store(sessionID, cachedSegments{
-		all:     all,
-		adopted: adopted,
-		exp:     time.Now().Add(5 * time.Minute),
-	})
+	s.cacheMu.RLock()
+	if s.revision == rev {
+		s.cache.Store(sessionID, cachedSegments{
+			all:     all,
+			adopted: adopted,
+			exp:     time.Now().Add(5 * time.Minute),
+		})
+	}
+	s.cacheMu.RUnlock()
 
 	if adoptedOnly {
 		return cloneSegments(adopted), nil

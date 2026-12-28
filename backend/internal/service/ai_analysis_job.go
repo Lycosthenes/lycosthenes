@@ -112,7 +112,17 @@ func (a *AIAutoTagService) updateRunningJob(jobID uint, updates map[string]any) 
 		log.Printf("[AI] 更新任务 #%d 失败: %v", jobID, tx.Error)
 		return false
 	}
-	return tx.RowsAffected == 1
+	if tx.RowsAffected != 1 {
+		return false
+	}
+	if status, ok := updates["status"].(string); ok {
+		if status == AIJobStatusDone {
+			a.changes.Publish(DraftsChanged)
+		} else {
+			a.changes.Publish(AIStatusChanged)
+		}
+	}
+	return true
 }
 
 func (a *AIAutoTagService) finishAnalysisJob(jobID uint, sess *model.StreamSession, result analysisResult, err error, started time.Time) {

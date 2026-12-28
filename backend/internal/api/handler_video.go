@@ -121,7 +121,11 @@ func (s *Server) handleLookupSessionsByBVIDs(c *gin.Context) {
 	}
 
 	var videos []model.Video
-	s.db.Select("bvid, session_id, offset_sec, source_type").Where("bvid IN ?", bvids).Find(&videos)
+	db := s.db.WithContext(c.Request.Context())
+	if err := db.Select("bvid, session_id, offset_sec, source_type").Where("bvid IN ?", bvids).Find(&videos).Error; err != nil {
+		queryFailed(c, err)
+		return
+	}
 	if len(videos) == 0 {
 		c.JSON(http.StatusOK, gin.H{"pure_data_mode": s.cfg.PureDataMode, "by_bvid": byBVID})
 		return
@@ -136,127 +140,61 @@ func (s *Server) handleLookupSessionsByBVIDs(c *gin.Context) {
 		}
 	}
 
-	// 1) 查询命中场次的已发布人工切片及关联游戏
-	var segs []model.Segment
-	if len(sessIDs) > 0 {
-		s.db.Preload("Game").
-			Where("session_id IN ? AND score > ? AND shadow_hidden = ?", sessIDs, service.HideScoreThreshold, false).
-			Order("start_time ASC").
-			Find(&segs)
+	tags, err := service.LoadSessionTags(db, sessIDs)
+	if err != nil {
+		queryFailed(c, err)
+		return
 	}
-	segCountMap := make(map[uint]int64, len(sessIDs))
-	sessGamesMap := make(map[uint][]gameBadge, len(sessIDs))
-	sessSeenGame := make(map[uint]map[string]bool, len(sessIDs))
-	addGame := func(sid uint, g gameBadge) {
-		if g.Name == "" || strings.HasPrefix(g.Name, "未知游戏") || strings.Contains(g.Name, "待确认") {
+	gids := make(map[uint]bool)
+	for _, tag := range tags {
+		for _, gid := range tag.GameIDs {
+			gids[gid] = true
+		}
+	}
+	gameByID := make(map[uint]model.Game, len(gids))
+	if len(gids) > 0 {
+		ids := make([]uint, 0, len(gids))
+		for id := range gids {
+			ids = append(ids, id)
+		}
+		var games []model.Game
+		if err := db.Select("id, name, color, type").Where("id IN ?", ids).Find(&games).Error; err != nil {
+			queryFailed(c, err)
 			return
 		}
-		if sessSeenGame[sid] == nil {
-			sessSeenGame[sid] = make(map[string]bool)
-		}
-		key := strings.ToLower(g.Name)
-		if sessSeenGame[sid][key] || len(sessGamesMap[sid]) >= 6 {
-			return
-		}
-		sessSeenGame[sid][key] = true
-		sessGamesMap[sid] = append(sessGamesMap[sid], g)
-	}
-	manualIntervalsBySess := make(map[uint][]timeInterval, len(sessIDs))
-	for _, seg := range segs {
-		segCountMap[seg.SessionID]++
-		manualIntervalsBySess[seg.SessionID] = append(manualIntervalsBySess[seg.SessionID], timeInterval{
-			start:  seg.StartTime,
-			end:    seg.EndTime,
-			uuid:   seg.UUID,
-			gameID: seg.GameID,
-		})
-		if seg.Game != nil && seg.Game.Type != model.GameTypeCategory {
-			color := seg.Game.Color
-			if color == "" {
-				color = "#3b82f6"
-			}
-			addGame(seg.SessionID, gameBadge{ID: seg.Game.ID, Name: seg.Game.Name, Color: color})
+		for _, g := range games {
+			gameByID[g.ID] = g
 		}
 	}
-
-	// 2) 查询命中场次的最新已完成视觉/AI分段草稿
-	aiDraftCountMap := make(map[uint]int, len(sessIDs))
-	if len(sessIDs) > 0 {
-		var jobs []model.AIAnalysisJob
-		s.db.Select("id, session_id, drafts_json").
-			Where("session_id IN ? AND status = ?", sessIDs, "done").
-			Order("id DESC").
-			Find(&jobs)
-
-		seenJob := make(map[uint]bool, len(sessIDs))
-		draftsBySess := make(map[uint][]model.AIDraftSegment)
-		neededGameIDs := make([]uint, 0)
-		seenGID := make(map[uint]bool)
-
-		for _, j := range jobs {
-			if seenJob[j.SessionID] || j.DraftsJSON == "" {
+	sessGamesMap := make(map[uint][]gameBadge, len(tags))
+	for sid, tag := range tags {
+		seen := make(map[string]bool)
+		for idx, gid := range tag.GameIDs {
+			g := gameByID[gid]
+			name := strings.ToLower(g.Name)
+			if g.Type == model.GameTypeCategory || name == "" || strings.HasPrefix(name, "未知游戏") || strings.Contains(name, "待确认") || seen[name] {
 				continue
 			}
-			seenJob[j.SessionID] = true
-			var drafts []model.AIDraftSegment
-			if json.Unmarshal([]byte(j.DraftsJSON), &drafts) != nil {
-				continue
-			}
-			draftsBySess[j.SessionID] = drafts
-			for _, d := range drafts {
-				if d.Status == service.AIDraftStatusPending {
-					aiDraftCountMap[j.SessionID]++
-				}
-				if d.Status != "dismissed" && d.MatchedGameID != nil && *d.MatchedGameID > 0 && !seenGID[*d.MatchedGameID] {
-					seenGID[*d.MatchedGameID] = true
-					neededGameIDs = append(neededGameIDs, *d.MatchedGameID)
+			seen[name] = true
+			if g.Color == "" {
+				g.Color = "#3b82f6"
+				if idx >= tag.ManualGames {
+					g.Color = "#8b5cf6"
 				}
 			}
-		}
-
-		gameByID := make(map[uint]model.Game)
-		if len(neededGameIDs) > 0 {
-			var gs []model.Game
-			s.db.Select("id, name, color, type").Where("id IN ?", neededGameIDs).Find(&gs)
-			for _, g := range gs {
-				gameByID[g.ID] = g
-			}
-		}
-
-		for sid, drafts := range draftsBySess {
-			intervals := manualIntervalsBySess[sid]
-			for _, d := range drafts {
-				if d.Status == "dismissed" || d.Kind == "category" {
-					continue
-				}
-				if len(intervals) > 0 {
-					if d.Status == service.AIDraftStatusAdopted {
-						continue
-					}
-					if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, intervals); covered {
-						continue
-					}
-				}
-				if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-					if g, ok := gameByID[*d.MatchedGameID]; ok && g.Type != model.GameTypeCategory {
-						color := g.Color
-						if color == "" {
-							color = "#8b5cf6"
-						}
-						addGame(sid, gameBadge{ID: g.ID, Name: g.Name, Color: color})
-					}
-				}
+			sessGamesMap[sid] = append(sessGamesMap[sid], gameBadge{ID: g.ID, Name: g.Name, Color: g.Color})
+			if len(sessGamesMap[sid]) == 6 {
+				break
 			}
 		}
 	}
-
 	for _, v := range videos {
 		byBVID[v.BVID] = lookupEntry{
 			SessionID:    v.SessionID,
 			OffsetSec:    v.OffsetSec,
 			SourceType:   v.SourceType,
-			SegmentCount: segCountMap[v.SessionID],
-			AIDraftCount: aiDraftCountMap[v.SessionID],
+			SegmentCount: tags[v.SessionID].Segments,
+			AIDraftCount: tags[v.SessionID].Pending,
 			Games:        sessGamesMap[v.SessionID],
 		}
 	}
@@ -275,46 +213,17 @@ func (s *Server) handleTaggedSessionsIndex(c *gin.Context) {
 		return
 	}
 
-	type segCountRow struct {
-		SessionID uint
-		Cnt       int64
+	db := s.db.WithContext(c.Request.Context())
+	tags, err := service.LoadSessionTags(db, nil)
+	if err != nil {
+		queryFailed(c, err)
+		return
 	}
-	var segRows []segCountRow
-	s.db.Model(&model.Segment{}).
-		Select("session_id, count(*) as cnt").
-		Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).
-		Group("session_id").
-		Scan(&segRows)
-
-	segMap := make(map[uint]int64, len(segRows))
-	for _, r := range segRows {
-		segMap[r.SessionID] = r.Cnt
-	}
-
-	// 统计每场最新 AI 草稿待审数
-	var jobs []model.AIAnalysisJob
-	s.db.Order("id DESC").Find(&jobs)
-	aiDraftMap := make(map[uint]int)
-	seenJob := make(map[uint]bool)
-	for _, j := range jobs {
-		if seenJob[j.SessionID] {
-			continue
-		}
-		seenJob[j.SessionID] = true
-		if j.DraftsJSON != "" {
-			var drafts []model.AIDraftSegment
-			if json.Unmarshal([]byte(j.DraftsJSON), &drafts) == nil {
-				for _, d := range drafts {
-					if d.Status == service.AIDraftStatusPending {
-						aiDraftMap[j.SessionID]++
-					}
-				}
-			}
-		}
-	}
-
 	var videos []model.Video
-	s.db.Select("bvid, session_id, offset_sec, source_type").Find(&videos)
+	if err := db.Select("bvid, session_id, offset_sec, source_type").Find(&videos).Error; err != nil {
+		queryFailed(c, err)
+		return
+	}
 
 	type bvidIndexItem struct {
 		SessionID    uint    `json:"session_id"`
@@ -325,8 +234,8 @@ func (s *Server) handleTaggedSessionsIndex(c *gin.Context) {
 	}
 	byBVID := make(map[string]bvidIndexItem)
 	for _, v := range videos {
-		sc := segMap[v.SessionID]
-		ac := aiDraftMap[v.SessionID]
+		sc := tags[v.SessionID].Segments
+		ac := tags[v.SessionID].Pending
 		if sc == 0 && ac == 0 {
 			continue
 		}
@@ -372,53 +281,6 @@ type sessionsSnapshot struct {
 	items   []cachedSessionItem
 }
 
-type sessionsSnapshotCache struct {
-	mu      sync.RWMutex
-	buildMu sync.Mutex
-	snap    *sessionsSnapshot
-}
-
-func newSessionsSnapshotCache() *sessionsSnapshotCache {
-	return &sessionsSnapshotCache{}
-}
-
-func (c *sessionsSnapshotCache) Invalidate() {
-	c.mu.Lock()
-	c.snap = nil
-	c.mu.Unlock()
-}
-
-func (s *Server) getSessionsSnapshot() (*sessionsSnapshot, error) {
-	if s.sessionsCache != nil {
-		s.sessionsCache.mu.RLock()
-		snap := s.sessionsCache.snap
-		s.sessionsCache.mu.RUnlock()
-		if snap != nil && time.Since(snap.builtAt) < sessionsSnapshotTTL {
-			return snap, nil
-		}
-		s.sessionsCache.buildMu.Lock()
-		defer s.sessionsCache.buildMu.Unlock()
-
-		s.sessionsCache.mu.RLock()
-		snap = s.sessionsCache.snap
-		s.sessionsCache.mu.RUnlock()
-		if snap != nil && time.Since(snap.builtAt) < sessionsSnapshotTTL {
-			return snap, nil
-		}
-	}
-
-	snap, err := s.buildSessionsSnapshot()
-	if err != nil {
-		return nil, err
-	}
-	if s.sessionsCache != nil {
-		s.sessionsCache.mu.Lock()
-		s.sessionsCache.snap = snap
-		s.sessionsCache.mu.Unlock()
-	}
-	return snap, nil
-}
-
 func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 	now := time.Now()
 	policy := service.DefaultSyncPolicy(30)
@@ -438,7 +300,9 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 		Cnt     int
 	}
 	var partRows []partCountRow
-	s.db.Model(&model.VideoPart{}).Select("video_id, count(*) as cnt").Group("video_id").Scan(&partRows)
+	if err := s.db.Model(&model.VideoPart{}).Select("video_id, count(*) as cnt").Group("video_id").Scan(&partRows).Error; err != nil {
+		return nil, err
+	}
 	partCntMap := make(map[uint]int, len(partRows))
 	for _, r := range partRows {
 		partCntMap[r.VideoID] = r.Cnt
@@ -453,62 +317,23 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 		}
 	}
 
-	type segGameRow struct {
-		SessionID uint
-		GameID    uint
-		StartTime float64
-		EndTime   float64
+	tags, err := service.LoadSessionTags(s.db, nil)
+	if err != nil {
+		return nil, err
 	}
-	var segGameRows []segGameRow
-	s.db.Model(&model.Segment{}).
-		Select("session_id, game_id, start_time, end_time").
-		Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).
-		Order("start_time ASC").
-		Scan(&segGameRows)
-
-	cntMap := make(map[uint]int64, len(segGameRows))
-	sessGameIDs := make(map[uint][]uint)
-	sessGameSeen := make(map[uint]map[uint]bool)
-	manualBySess := make(map[uint][]timeInterval)
-	addSessGame := func(sid, gid uint) {
-		if gid == 0 {
-			return
-		}
-		if sessGameSeen[sid] == nil {
-			sessGameSeen[sid] = make(map[uint]bool)
-		}
-		if !sessGameSeen[sid][gid] {
-			sessGameSeen[sid][gid] = true
-			sessGameIDs[sid] = append(sessGameIDs[sid], gid)
-		}
+	status, err := service.LoadSessionAIStatus(s.db)
+	if err != nil {
+		return nil, err
 	}
-	for _, r := range segGameRows {
-		cntMap[r.SessionID]++
-		addSessGame(r.SessionID, r.GameID)
-		manualBySess[r.SessionID] = append(manualBySess[r.SessionID], timeInterval{
-			start:  r.StartTime,
-			end:    r.EndTime,
-			gameID: r.GameID,
-		})
-	}
-
 	var allGames []model.Game
-	s.db.Select("id, type, name, name_en, aliases, color").Find(&allGames)
+	if err := s.db.Select("id, type, name, name_en, aliases, color").Find(&allGames).Error; err != nil {
+		return nil, err
+	}
 	gameByID := make(map[uint]model.Game, len(allGames))
 	gameSearchText := make(map[uint]string, len(allGames))
 	for _, g := range allGames {
 		gameByID[g.ID] = g
 		gameSearchText[g.ID] = strings.ToLower(g.Name + " " + g.NameEN + " " + g.Aliases)
-	}
-
-	// 批量查询每场直播最新 AI 分析任务状态、待审核草稿数与已匹配游戏列表
-	var aiJobs []model.AIAnalysisJob
-	s.db.Select("id, session_id, status, drafts_json").Order("id DESC").Find(&aiJobs)
-	aiJobMap := make(map[uint]model.AIAnalysisJob)
-	for _, j := range aiJobs {
-		if _, exists := aiJobMap[j.SessionID]; !exists {
-			aiJobMap[j.SessionID] = j
-		}
 	}
 
 	items := make([]cachedSessionItem, 0, len(sessions))
@@ -518,35 +343,14 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 		if len(sess.Videos) == 0 {
 			continue
 		}
-		enrichSessionSummary(sess, cntMap[sess.ID])
+		tag := tags[sess.ID]
+		enrichSessionSummary(sess, tag.Segments)
 		sess.CompletenessStatus, sess.CompletenessDetail = service.ComputeSessionCompleteness(sess, now, policy)
-		if aj, ok := aiJobMap[sess.ID]; ok {
-			sess.AIJobStatus = aj.Status
-			if aj.DraftsJSON != "" {
-				var ds []model.AIDraftSegment
-				if err := json.Unmarshal([]byte(aj.DraftsJSON), &ds); err == nil {
-					pending := 0
-					intervals := manualBySess[sess.ID]
-					for _, d := range ds {
-						if d.Status == service.AIDraftStatusPending {
-							if len(intervals) > 0 {
-								if _, _, covered, _ := draftCoveredByManual(d.StartTime, d.EndTime, intervals); covered {
-									continue
-								}
-							}
-							pending++
-							if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-								addSessGame(sess.ID, *d.MatchedGameID)
-							}
-						}
-					}
-					sess.AIDraftCount = pending
-				}
-			}
-		}
+		sess.AIJobStatus = status[sess.ID]
+		sess.AIDraftCount = tag.Pending
 
 		// 组装本场游戏标签胶囊（排除杂谈/休息等 category 常规环节）
-		if gids := sessGameIDs[sess.ID]; len(gids) > 0 {
+		if gids := tag.GameIDs; len(gids) > 0 {
 			chips := make([]model.SessionGameChip, 0, len(gids))
 			for _, gid := range gids {
 				if g, ok := gameByID[gid]; ok && g.Type != model.GameTypeCategory {
@@ -572,7 +376,7 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 			sb.WriteByte('\n')
 			sb.WriteString(strings.ToLower(v.OwnerName))
 		}
-		for _, gid := range sessGameIDs[sess.ID] {
+		for _, gid := range tag.GameIDs {
 			if txt := gameSearchText[gid]; txt != "" {
 				sb.WriteByte('\n')
 				sb.WriteString(txt)
@@ -601,7 +405,7 @@ func (s *Server) handleListSessions(c *gin.Context) {
 
 	snap, err := s.getSessionsSnapshot()
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		queryFailed(c, err)
 		return
 	}
 
@@ -610,7 +414,21 @@ func (s *Server) handleListSessions(c *gin.Context) {
 	completeness := c.Query("completeness") // all | live_updating | waiting_official | complete | missing_official | missing_third_party | duration_mismatch | attention
 	qLower := strings.ToLower(strings.TrimSpace(c.Query("q")))
 
-	filtered := make([]model.StreamSession, 0, len(snap.items))
+	page, _ := strconv.Atoi(c.Query("page"))
+	pageSize, _ := strconv.Atoi(c.Query("page_size"))
+	start, limit := 0, len(snap.items)
+	if pageSize > 0 {
+		pageSize = min(pageSize, 100)
+		page = max(page, 1)
+		// 极大页码不参与乘法，避免整数溢出。
+		start = len(snap.items)
+		if page-1 <= len(snap.items)/pageSize {
+			start = (page - 1) * pageSize
+		}
+		limit = min(limit, pageSize)
+	}
+	total := 0
+	outItems := make([]model.StreamSession, 0, limit)
 	for i := range snap.items {
 		it := &snap.items[i]
 		sess := &it.sess
@@ -647,34 +465,12 @@ func (s *Server) handleListSessions(c *gin.Context) {
 			continue
 		}
 
-		filtered = append(filtered, *sess)
+		if total >= start && len(outItems) < limit {
+			outItems = append(outItems, *sess)
+		}
+		total++
 	}
-
-	total := len(filtered)
-	page, _ := strconv.Atoi(c.Query("page"))
-	pageSize, _ := strconv.Atoi(c.Query("page_size"))
-
-	outItems := filtered
-	hasMore := false
-	if pageSize > 0 {
-		if pageSize > 100 {
-			pageSize = 100
-		}
-		if page < 1 {
-			page = 1
-		}
-		start := (page - 1) * pageSize
-		if start >= total {
-			outItems = []model.StreamSession{}
-		} else {
-			end := start + pageSize
-			if end > total {
-				end = total
-			}
-			outItems = filtered[start:end]
-			hasMore = end < total
-		}
-	}
+	hasMore := start+len(outItems) < total
 
 	payload := gin.H{
 		"items":     outItems,

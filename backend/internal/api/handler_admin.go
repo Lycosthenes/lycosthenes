@@ -59,17 +59,13 @@ func (s *Server) handleAdminOverview(c *gin.Context) {
 	activeUnconfirmed, _, _ := s.collectActiveUnconfirmedDrafts()
 	rtCfg := s.loadSiteRuntimeSettings()
 
-	// 统计待审 AI 草稿场次数
-	var jobs []model.AIAnalysisJob
-	s.db.Where("status = ?", service.AIJobStatusDone).Order("id DESC").Find(&jobs)
-	seenSess := make(map[uint]bool)
+	tags, err := service.LoadSessionTags(s.db.WithContext(c.Request.Context()), nil)
+	if queryFailed(c, err) {
+		return
+	}
 	pendingAIDrafts := 0
-	for _, j := range jobs {
-		if seenSess[j.SessionID] {
-			continue
-		}
-		seenSess[j.SessionID] = true
-		if strings.Contains(j.DraftsJSON, `"status":"pending"`) {
+	for _, tag := range tags {
+		if tag.Pending > 0 {
 			pendingAIDrafts++
 		}
 	}
@@ -511,9 +507,7 @@ func (s *Server) handleAdminPatchSession(c *gin.Context) {
 	if s.consensus != nil {
 		s.consensus.InvalidateSession(sess.ID)
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeSessions)
 	s.writeAuditLog(c, "patch_session", "session", strconv.FormatUint(sid, 10), fmt.Sprintf("date=%s title=%s", sess.StreamDate, sess.Title))
 	c.JSON(http.StatusOK, sess)
 }
@@ -558,9 +552,7 @@ func (s *Server) handleAdminRecomputeSessionOffsets(c *gin.Context) {
 		if s.consensus != nil {
 			s.consensus.InvalidateSession(sess.ID)
 		}
-		if s.respCache != nil {
-			s.respCache.InvalidateAll()
-		}
+		s.invalidateCommitted(c, cacheScopeSessions)
 		s.writeAuditLog(c, "recompute_offsets", "session", strconv.FormatUint(sid, 10), fmt.Sprintf("updated=%d", len(updatedList)))
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -621,9 +613,7 @@ func (s *Server) handleAdminBindVideoToSession(c *gin.Context) {
 			s.consensus.InvalidateSession(oldSessID)
 			s.consensus.InvalidateSession(targetSess.ID)
 		}
-		if s.respCache != nil {
-			s.respCache.InvalidateAll()
-		}
+		s.invalidateCommitted(c, cacheScopeSessions)
 		s.writeAuditLog(c, "bind_video_rebind", "video", bvid, fmt.Sprintf("session %d -> %d offset=%.1f variant=%s", oldSessID, targetSess.ID, existing.OffsetSec, existing.Variant))
 		c.JSON(http.StatusOK, gin.H{
 			"ok":     true,
@@ -654,10 +644,14 @@ func (s *Server) handleAdminBindVideoToSession(c *gin.Context) {
 	}
 	if req.Variant == model.VariantOfficial || req.Variant == model.VariantClean || req.Variant == model.VariantDanmaku {
 		video.Variant = req.Variant
-		_ = s.db.Model(video).Update("variant", video.Variant).Error
-	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
+		if err := s.db.Model(video).Update("variant", video.Variant).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		s.invalidateCommitted(c, cacheScopeSessions)
+	} else {
+		// UpsertVideoByBVID 已在提交后通知。
+		c.Set(cacheCommittedKey, true)
 	}
 	s.writeAuditLog(c, "bind_video_import", "video", bvid, fmt.Sprintf("imported into session=%d variant=%s offset=%.1f", targetSess.ID, video.Variant, video.OffsetSec))
 	c.JSON(http.StatusOK, gin.H{
@@ -729,9 +723,7 @@ func (s *Server) handleAdminPatchVideo(c *gin.Context) {
 		s.consensus.InvalidateSession(oldSess)
 		s.consensus.InvalidateSession(video.SessionID)
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeSessions)
 	s.writeAuditLog(c, "patch_video", "video", video.BVID, fmt.Sprintf("offset=%.1f source=%s variant=%s sync=%s session=%d", video.OffsetSec, video.SourceType, video.Variant, video.SyncStatus, video.SessionID))
 	c.JSON(http.StatusOK, video)
 }
@@ -802,9 +794,7 @@ func (s *Server) handleAdminPatchSyncPolicy(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
+	s.invalidateCommitted(c, cacheScopeSessions)
 	s.writeAuditLog(c, "patch_sync_policy", "sync", "policy", fmt.Sprintf("auto=%v scan=%dm upd=%dm quiet=%dh grace=%dh mismatch=%dm recent=%dd full=%v(%dd)",
 		saved.AutoSyncEnabled, saved.ScanIntervalMinutes, saved.UpdatingRefreshMinutes, saved.SettleQuietHours, saved.MissingGraceHours, saved.DurationMismatchMinutes,
 		saved.RecentReconcileDays, saved.FullReconcileEnabled, saved.FullReconcileIntervalDays))
@@ -849,9 +839,6 @@ func (s *Server) handleAdminTriggerSync(c *gin.Context) {
 			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "status": s.syncSvc.GetStatus()})
 			return
 		}
-		if s.respCache != nil {
-			s.respCache.InvalidateAll()
-		}
 		s.writeAuditLog(c, "reconcile_streams", "sync", mode,
 			fmt.Sprintf("pages=%d scanned=%d imported=+%d updated_parts=%d anomaly_fixed=%d locked=%d risk_abort=%v dur=%ds",
 				res.PagesFetched, res.ScannedItems, res.ImportedVideos, res.UpdatedParts, res.AnomalyFixed, res.SkippedLocked, res.AbortedByRisk, res.DurationSec))
@@ -869,9 +856,6 @@ func (s *Server) handleAdminTriggerSync(c *gin.Context) {
 		if err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 			return
-		}
-		if s.respCache != nil {
-			s.respCache.InvalidateAll()
 		}
 		s.writeAuditLog(c, "trigger_sync", "sync", "refresh_updating", fmt.Sprintf("checked=%d updated=%d settled=%d", res.Checked, res.Updated, res.Settled))
 		c.JSON(http.StatusOK, gin.H{
@@ -895,9 +879,6 @@ func (s *Server) handleAdminTriggerSync(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error(), "status": s.syncSvc.GetStatus()})
 		return
-	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
 	}
 	s.writeAuditLog(c, "trigger_sync", "sync", mode, fmt.Sprintf("official=+%d backup=+%d new_sessions=%d", res.ImportedOfficial, res.ImportedBackup, res.NewSessions))
 	c.JSON(http.StatusOK, gin.H{
@@ -924,9 +905,6 @@ func (s *Server) handleAdminRefreshSession(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
 	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
-	}
 	s.writeAuditLog(c, "refresh_session", "session", strconv.FormatUint(sid, 10), fmt.Sprintf("checked=%d updated=%d failed=%d", res.Checked, res.Updated, res.Failed))
 	c.JSON(http.StatusOK, gin.H{
 		"ok":         true,
@@ -946,9 +924,6 @@ func (s *Server) handleAdminRefreshVideo(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
 		return
-	}
-	if s.respCache != nil {
-		s.respCache.InvalidateAll()
 	}
 	s.writeAuditLog(c, "refresh_video", "video", bvid, fmt.Sprintf("parts %d->%d dur=%d sync=%s", oldParts, newParts, video.Duration, video.SyncStatus))
 	c.JSON(http.StatusOK, gin.H{

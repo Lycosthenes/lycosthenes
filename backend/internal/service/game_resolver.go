@@ -263,8 +263,8 @@ func (a *AIAutoTagService) prepareDraftGame(ctx context.Context, d *model.AIDraf
 }
 
 // DismissDraft 忽略某条 AI 草稿
-func (a *AIAutoTagService) DismissDraft(sessionID uint, draftID string) (*model.AIAnalysisJob, error) {
-	job, err := a.GetLatestJob(sessionID)
+func (a *AIAutoTagService) DismissDraft(sessionID uint, draftID string, draftJobID ...uint) (*model.AIAnalysisJob, error) {
+	job, err := a.draftSource(sessionID, draftJobID)
 	if err != nil {
 		return nil, err
 	}
@@ -285,15 +285,15 @@ func (a *AIAutoTagService) DismissDraft(sessionID uint, draftID string) (*model.
 	if !found {
 		return nil, errors.New("草稿条目不存在")
 	}
-	if err := SaveJobDrafts(a.db, job); err != nil {
+	if err := saveCurrentDrafts(a.db, job); err != nil {
 		return nil, err
 	}
 	return job, nil
 }
 
 // UpdateDraft 允许人工在工作台预览中直接微调草稿时间、绑定游戏或玩法标签，再点击一键采纳
-func (a *AIAutoTagService) UpdateDraft(sessionID uint, draftID string, startTime, endTime *float64, gameID *uint, subTag, note *string) (*model.AIAnalysisJob, error) {
-	job, err := a.GetLatestJob(sessionID)
+func (a *AIAutoTagService) UpdateDraft(sessionID uint, draftID string, startTime, endTime *float64, gameID *uint, subTag, note *string, draftJobID ...uint) (*model.AIAnalysisJob, error) {
+	job, err := a.draftSource(sessionID, draftJobID)
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +343,7 @@ func (a *AIAutoTagService) UpdateDraft(sessionID uint, draftID string, startTime
 	if !found {
 		return nil, errors.New("草稿条目不存在")
 	}
-	if err := SaveJobDrafts(a.db, job); err != nil {
+	if err := saveCurrentDrafts(a.db, job); err != nil {
 		return nil, err
 	}
 	return job, nil

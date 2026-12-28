@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -34,6 +33,7 @@ type CollabTaskItem struct {
 	Sources             []service.VideoJumpProjection `json:"sources"`
 	ThumbURL            string                        `json:"thumb_url,omitempty"`
 	DraftID             string                        `json:"draft_id,omitempty"`
+	DraftJobID          uint                          `json:"draft_job_id,omitempty"`
 	RequestID           uint                          `json:"request_id,omitempty"`
 	SegmentUUID         string                        `json:"segment_uuid,omitempty"`
 	GameID              uint                          `json:"game_id,omitempty"`
@@ -89,33 +89,37 @@ type collabPoolLookups struct {
 }
 
 // loadCollabManualState 加载有效人工切片索引与有效场次集合，供帮认求助覆盖过滤和纠错关联复用
-func (s *Server) loadCollabManualState() (map[uint][]timeInterval, map[string]model.Segment, map[uint]bool) {
+func (s *Server) loadCollabManualState() (map[uint][]service.ManualInterval, map[string]model.Segment, map[uint]bool, error) {
 	var manualSegs []model.Segment
-	s.db.Select("uuid, session_id, start_time, end_time, game_id, locked").
+	if err := s.db.Select("uuid, session_id, start_time, end_time, game_id, locked").
 		Where("shadow_hidden = ? AND score > ?", false, service.HideScoreThreshold).
-		Find(&manualSegs)
-	manualBySess := make(map[uint][]timeInterval)
+		Find(&manualSegs).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	manualBySess := make(map[uint][]service.ManualInterval)
 	segByUUID := make(map[string]model.Segment, len(manualSegs))
 	for _, seg := range manualSegs {
 		segByUUID[seg.UUID] = seg
 		if seg.SessionID == 0 || seg.EndTime <= seg.StartTime {
 			continue
 		}
-		manualBySess[seg.SessionID] = append(manualBySess[seg.SessionID], timeInterval{
-			start:  seg.StartTime,
-			end:    seg.EndTime,
-			uuid:   seg.UUID,
-			gameID: seg.GameID,
+		manualBySess[seg.SessionID] = append(manualBySess[seg.SessionID], service.ManualInterval{
+			Start:  seg.StartTime,
+			End:    seg.EndTime,
+			UUID:   seg.UUID,
+			GameID: seg.GameID,
 		})
 	}
 
 	var existingSessionIDs []uint
-	s.db.Model(&model.StreamSession{}).Pluck("id", &existingSessionIDs)
+	if err := s.db.Model(&model.StreamSession{}).Pluck("id", &existingSessionIDs).Error; err != nil {
+		return nil, nil, nil, err
+	}
 	validSess := make(map[uint]bool, len(existingSessionIDs))
 	for _, id := range existingSessionIDs {
 		validSess[id] = true
 	}
-	return manualBySess, segByUUID, validSess
+	return manualBySess, segByUUID, validSess, nil
 }
 
 // collectCollabFeedbackGroups 加载活跃公开纠错反馈（过滤 Shadowban），按 (session_id, segment_uuid, task_type) 去重聚合
@@ -123,12 +127,14 @@ func (s *Server) collectCollabFeedbackGroups(
 	validSess map[uint]bool,
 	segByUUID map[string]model.Segment,
 	sidSet map[uint]bool,
-) ([]string, map[string]*collabFeedbackGroup, map[uint]bool) {
+) ([]string, map[string]*collabFeedbackGroup, map[uint]bool, error) {
 	var openFbs []model.FeedbackReport
-	s.db.Where("status = ?", "open").
+	if err := s.db.Where("status = ?", "open").
 		Order("agree_count DESC, id DESC").
 		Limit(300).
-		Find(&openFbs)
+		Find(&openFbs).Error; err != nil {
+		return nil, nil, nil, err
+	}
 
 	bannedFbUsers := make(map[string]bool)
 	if len(openFbs) > 0 {
@@ -142,7 +148,9 @@ func (s *Server) collectCollabFeedbackGroups(
 		}
 		if len(uList) > 0 {
 			var banned []string
-			s.db.Model(&model.Contributor{}).Where("user_id IN ? AND shadowbanned = ?", uList, true).Pluck("user_id", &banned)
+			if err := s.db.Model(&model.Contributor{}).Where("user_id IN ? AND shadowbanned = ?", uList, true).Pluck("user_id", &banned).Error; err != nil {
+				return nil, nil, nil, err
+			}
 			for _, u := range banned {
 				bannedFbUsers[u] = true
 			}
@@ -182,12 +190,14 @@ func (s *Server) collectCollabFeedbackGroups(
 
 	if len(missingSegUUIDs) > 0 {
 		var extraSegs []model.Segment
-		s.db.Unscoped().Select("uuid, session_id, start_time, end_time, game_id, locked").Where("uuid IN ?", missingSegUUIDs).Find(&extraSegs)
+		if err := s.db.Unscoped().Select("uuid, session_id, start_time, end_time, game_id, locked").Where("uuid IN ?", missingSegUUIDs).Find(&extraSegs).Error; err != nil {
+			return nil, nil, nil, err
+		}
 		for _, sg := range extraSegs {
 			segByUUID[sg.UUID] = sg
 		}
 	}
-	return fbGroupOrder, fbGroups, needDraftLookup
+	return fbGroupOrder, fbGroups, needDraftLookup, nil
 }
 
 // loadCollabPoolLookups 批量预加载任务池所需的 AI 草稿、场次视频分P以及游戏元数据
@@ -196,27 +206,17 @@ func (s *Server) loadCollabPoolLookups(
 	needDraftLookup map[uint]bool,
 	fbGroups map[string]*collabFeedbackGroup,
 	segByUUID map[string]model.Segment,
-) collabPoolLookups {
-	aiDraftLookup := make(map[string]model.AIDraftSegment)
+) (collabPoolLookups, error) {
+	var aiDraftLookup map[string]model.AIDraftSegment
 	if len(needDraftLookup) > 0 {
 		sids := make([]uint, 0, len(needDraftLookup))
 		for sid := range needDraftLookup {
 			sids = append(sids, sid)
 		}
-		var jobs []model.AIAnalysisJob
-		s.db.Where("session_id IN ? AND status = ?", sids, "done").Order("id DESC").Find(&jobs)
-		seenJ := make(map[uint]bool)
-		for _, j := range jobs {
-			if seenJ[j.SessionID] {
-				continue
-			}
-			seenJ[j.SessionID] = true
-			var drafts []model.AIDraftSegment
-			if json.Unmarshal([]byte(j.DraftsJSON), &drafts) == nil {
-				for _, d := range drafts {
-					aiDraftLookup[fmt.Sprintf("%d:%s", j.SessionID, d.ID)] = d
-				}
-			}
+		var err error
+		aiDraftLookup, err = s.feedbackDrafts(sids)
+		if err != nil {
+			return collabPoolLookups{}, err
 		}
 	}
 
@@ -226,7 +226,9 @@ func (s *Server) loadCollabPoolLookups(
 	}
 	var sessions []model.StreamSession
 	if len(sids) > 0 {
-		s.db.Preload("Videos.Parts").Where("id IN ?", sids).Find(&sessions)
+		if err := s.db.Preload("Videos.Parts").Where("id IN ?", sids).Find(&sessions).Error; err != nil {
+			return collabPoolLookups{}, err
+		}
 	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
 	for i := range sessions {
@@ -258,7 +260,9 @@ func (s *Server) loadCollabPoolLookups(
 			gids = append(gids, gid)
 		}
 		var games []model.Game
-		s.db.Select("id, name, header_image").Where("id IN ?", gids).Find(&games)
+		if err := s.db.Select("id, name, header_image").Where("id IN ?", gids).Find(&games).Error; err != nil {
+			return collabPoolLookups{}, err
+		}
 		for _, gm := range games {
 			gameMap[gm.ID] = gm
 		}
@@ -268,7 +272,7 @@ func (s *Server) loadCollabPoolLookups(
 		sessMap:       sessMap,
 		gameMap:       gameMap,
 		aiDraftLookup: aiDraftLookup,
-	}
+	}, nil
 }
 
 func projectCollabVideoSources(sess model.StreamSession, preferredBVID string, previewTS, endTS float64) (string, []service.VideoJumpProjection) {
@@ -291,22 +295,34 @@ func projectCollabVideoSources(sess model.StreamSession, preferredBVID string, p
 // buildCollabTaskPool 构建全站统一协作广场任务池（被 GET /api/v1/collab/tasks 和 GET /api/v1/site/info 共用，保证数字 100% 一致）
 func (s *Server) buildCollabTaskPool(viewerPubUserID string) ([]CollabTaskItem, collabPoolCounts, []string, error) {
 	// 1) 加载全部 AI 未知草稿与社区/打回帮认求助（复用统一人工覆盖过滤）
-	aiRawList, sidSet, err := s.collectActiveUnconfirmedDrafts()
+	manualBySess, segByUUID, validSess, err := s.loadCollabManualState()
+	if err != nil {
+		return nil, collabPoolCounts{}, nil, err
+	}
+	aiRawList, sidSet, err := s.activeUnconfirmedDrafts(manualBySess, validSess)
 	if err != nil {
 		return nil, collabPoolCounts{}, nil, err
 	}
 
-	manualBySess, segByUUID, validSess := s.loadCollabManualState()
-	commReqs := s.collectActiveCommunityUnconfirmedRequests(manualBySess, validSess)
+	commReqs, err := s.collectActiveCommunityUnconfirmedRequests(manualBySess, validSess)
+	if err != nil {
+		return nil, collabPoolCounts{}, nil, err
+	}
 	for _, r := range commReqs {
 		sidSet[r.SessionID] = true
 	}
 
 	// 2) 加载并聚合所有活跃公开纠错反馈
-	fbGroupOrder, fbGroups, needDraftLookup := s.collectCollabFeedbackGroups(validSess, segByUUID, sidSet)
+	fbGroupOrder, fbGroups, needDraftLookup, err := s.collectCollabFeedbackGroups(validSess, segByUUID, sidSet)
+	if err != nil {
+		return nil, collabPoolCounts{}, nil, err
+	}
 
 	// 3) 批量预加载关联的 AI 草稿、场次视频分P、游戏信息
-	lookups := s.loadCollabPoolLookups(sidSet, needDraftLookup, fbGroups, segByUUID)
+	lookups, err := s.loadCollabPoolLookups(sidSet, needDraftLookup, fbGroups, segByUUID)
+	if err != nil {
+		return nil, collabPoolCounts{}, nil, err
+	}
 	thumbDir := s.unconfirmedThumbsDir()
 
 	items := make([]CollabTaskItem, 0, len(aiRawList)+len(commReqs)+len(fbGroups))
@@ -397,6 +413,7 @@ func (s *Server) buildCollabTaskPool(viewerPubUserID string) ([]CollabTaskItem, 
 			Sources:      sources,
 			ThumbURL:     thumbURL,
 			DraftID:      r.draft.ID,
+			DraftJobID:   r.jobID,
 			ClueNote:     r.draft.SuggestedName,
 			HeatScore:    heat,
 			CreatedAt:    sess.CreatedAt,
@@ -559,8 +576,7 @@ func (s *Server) handleListCollabTasks(c *gin.Context) {
 
 	viewerPubID := s.extractPublicUserID(c)
 	items, counts, months, err := s.buildCollabTaskPool(viewerPubID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if queryFailed(c, err) {
 		return
 	}
 

@@ -379,6 +379,7 @@ type GuestbookMessage struct {
 
 // UnconfirmedClaimLog 记录每一次「帮认游戏」众包认领流水，供本机后台审核与一键精准撤回
 type UnconfirmedClaimLog struct {
+	DraftJobID         uint       `gorm:"column:draft_job_id" json:"draft_job_id,omitempty"`
 	ID                 uint       `gorm:"column:id;primaryKey" json:"id"`
 	SessionID          uint       `gorm:"column:session_id;index;not null" json:"session_id"`
 	DraftID            string     `gorm:"column:draft_id;index;size:64;not null" json:"draft_id"`

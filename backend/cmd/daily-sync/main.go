@@ -33,6 +33,7 @@ func main() {
 	db := rt.DB
 	biliClient := rt.BiliClient
 	syncSvc := rt.SyncSvc
+	syncSvc.SetChangeFeed(service.NewChangeFeed(db, nil))
 
 	timeout := 15 * time.Minute
 	if *fullReconcile {
