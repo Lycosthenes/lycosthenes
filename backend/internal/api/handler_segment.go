@@ -542,6 +542,14 @@ func (s *Server) resolveAuthoritativeSession(ctx context.Context, rawBVID string
 	return 0, "", gorm.ErrRecordNotFound
 }
 
+func segmentWriteFailed(c *gin.Context, err error) bool {
+	if errors.Is(err, service.ErrDraftChanged) || errors.Is(err, service.ErrRequestClosed) {
+		c.JSON(http.StatusConflict, gin.H{"error": "待认领片段已更新，请刷新后重试"})
+		return true
+	}
+	return writeFailed(c, err)
+}
+
 func (s *Server) handleCreateSegment(c *gin.Context) {
 	pubUserID := s.extractPublicUserID(c)
 	if pubUserID == "" {
@@ -627,6 +635,12 @@ func (s *Server) handleCreateSegment(c *gin.Context) {
 		if sessionID == 0 {
 			return gorm.ErrRecordNotFound
 		}
+		syncCoverage := func() error {
+			if shadowHidden {
+				return nil
+			}
+			return service.NewCollaborationService(tx).SyncManualCoveredDrafts(sessionID)
+		}
 
 		// 同一提交者修改游戏 ID 或微调起止时间时直接放行原地更新（不产生重复冲突副本，也不依赖前端删除指令）：
 		// 1) 若显式传入 replace_uuid 且属于当前提交者本人且未锁定，直接原地更新；
@@ -638,12 +652,16 @@ func (s *Server) handleCreateSegment(c *gin.Context) {
 			if err := tx.Where("uuid = ? AND session_id = ? AND submitter_id = ? AND locked = ? AND shadow_hidden = ?",
 				replaceUUID, sessionID, pubUserID, false, false).First(&cand).Error; err == nil {
 				ownTarget = &cand
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
 			}
 		}
 		if ownTarget == nil && !shadowHidden {
 			var ownSegs []model.Segment
-			tx.Where("session_id = ? AND submitter_id = ? AND locked = ? AND shadow_hidden = ?",
-				sessionID, pubUserID, false, false).Order("updated_at DESC, created_at DESC").Find(&ownSegs)
+			if err := tx.Where("session_id = ? AND submitter_id = ? AND locked = ? AND shadow_hidden = ?",
+				sessionID, pubUserID, false, false).Order("updated_at DESC, created_at DESC").Find(&ownSegs).Error; err != nil {
+				return err
+			}
 			bestRatio := 0.55
 			for i := range ownSegs {
 				r := segmentIntervalOverlapRatio(req.StartTime, req.EndTime, ownSegs[i].StartTime, ownSegs[i].EndTime)
@@ -666,7 +684,7 @@ func (s *Server) handleCreateSegment(c *gin.Context) {
 			}
 			seg = *ownTarget
 			updatedInPlace = true
-			return nil
+			return syncCoverage()
 		}
 
 		seg = model.Segment{
@@ -706,21 +724,22 @@ func (s *Server) handleCreateSegment(c *gin.Context) {
 		if !shadowHidden {
 			contrib.Reputation++
 		}
-		return tx.Save(contrib).Error
-	})
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "未找到关联的直播场次（请携带 video_meta 完成首次登记）"})
-			return
+		if err := tx.Save(contrib).Error; err != nil {
+			return err
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return syncCoverage()
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "未找到关联的直播场次（请携带 video_meta 完成首次登记）"})
+		return
+	}
+	if segmentWriteFailed(c, err) {
 		return
 	}
 
 	feedbackStatus := ""
 	if !shadowHidden {
 		s.consensus.InvalidateSession(sessionID)
-		s.syncManualCoveredDraftsForSession(sessionID)
 		if req.ResolvesFeedbackID > 0 {
 			_, feedbackStatus = s.feedbackSvc.ApplyFixLink(req.ResolvesFeedbackID, seg, game.Name, pubUserID, contrib.Nickname, updatedInPlace, admin)
 		}

@@ -69,14 +69,14 @@ func TestTaskLeasesRenewAndRecoverOnlyExpired(t *testing.T) {
 			t.Fatal("missing interruption")
 		}
 	}
-	if runs := other.ListSyncTaskRuns(1); len(runs) != 1 || runs[0].Status != "running" || !runs[0].HeartbeatAt.Equal(later) {
+	if runs, err := other.ListSyncTaskRuns(1); err != nil || len(runs) != 1 || runs[0].Status != "running" || !runs[0].HeartbeatAt.Equal(later) {
 		t.Fatalf("live sync lost: %+v", runs)
 	}
 	if err := RecoverExpiredTasks(b.db, later.Add(taskLease)); err != nil {
 		t.Fatal(err)
 	}
 	s.finishSyncTaskRun(run, "done", "late result", 0, 0, 0, "")
-	if runs := s.ListSyncTaskRuns(1); len(runs) != 1 || runs[0].Status != "failed" || runs[0].FinishedAt == nil {
+	if runs, err := s.ListSyncTaskRuns(1); err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].FinishedAt == nil {
 		t.Fatalf("late result overwrote recovery: %+v", runs)
 	}
 	if a.updateRunningJob(jobs[0].ID, map[string]any{"status": "done"}) {
@@ -128,7 +128,7 @@ func TestSyncStopsAcceptingAndRecordsCancellation(t *testing.T) {
 	if _, err := s.RefreshUpdatingVideos(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if runs := s.ListSyncTaskRuns(1); len(runs) != 1 || runs[0].Status != "failed" || runs[0].FinishedAt == nil {
+	if runs, err := s.ListSyncTaskRuns(1); err != nil || len(runs) != 1 || runs[0].Status != "failed" || runs[0].FinishedAt == nil {
 		t.Fatalf("sync cancellation: %+v", runs)
 	}
 	done := s.StartBackgroundLoop(context.Background())
@@ -138,7 +138,7 @@ func TestSyncStopsAcceptingAndRecordsCancellation(t *testing.T) {
 	if _, err := s.SyncStreams(context.Background(), SyncRequest{}, "manual"); !errors.Is(err, ErrServiceStopping) {
 		t.Fatal(err)
 	}
-	if runs := s.ListSyncTaskRuns(5); len(runs) != 1 {
+	if runs, err := s.ListSyncTaskRuns(5); err != nil || len(runs) != 1 {
 		t.Fatal("sync accepted after stop")
 	}
 }
@@ -170,7 +170,7 @@ func TestForcedShutdownOnlyInterruptsOwnRunningTasks(t *testing.T) {
 			t.Fatalf("AI %d: %+v %v", i, job, err)
 		}
 	}
-	if runs := other.ListSyncTaskRuns(2); len(runs) != 2 || runs[0].Status != "running" || runs[1].Status != "failed" {
+	if runs, err := other.ListSyncTaskRuns(2); err != nil || len(runs) != 2 || runs[0].Status != "running" || runs[1].Status != "failed" {
 		t.Fatalf("wrong shutdown scope: %+v", runs)
 	}
 }

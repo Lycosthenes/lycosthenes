@@ -35,13 +35,23 @@ func NewChangeFeed(db *gorm.DB, local func(Change)) *ChangeFeed {
 	return &ChangeFeed{db: db, local: local, seen: make(map[Change]string)}
 }
 
+// SetHandler 由 Web 服务绑定本机缓存失效回调。CLI 只需要记录共享版本。
+func (f *ChangeFeed) SetHandler(fn func(Change)) {
+	f.mu.Lock()
+	f.local = fn
+	f.mu.Unlock()
+}
+
 // Publish 仅在业务事务提交后调用。失败时本机仍立即失效，其他进程由 TTL 兜底。
 func (f *ChangeFeed) Publish(kind Change) {
 	if f == nil {
 		return
 	}
-	if f.local != nil {
-		f.local(kind)
+	f.mu.Lock()
+	local := f.local
+	f.mu.Unlock()
+	if local != nil {
+		local(kind)
 	}
 	f.Record(kind)
 }
@@ -80,9 +90,10 @@ func (f *ChangeFeed) Poll(ctx context.Context) error {
 		f.mu.Lock()
 		changed := f.seen[kind] != r.Value
 		f.seen[kind] = r.Value
+		local := f.local
 		f.mu.Unlock()
-		if changed && f.local != nil {
-			f.local(kind)
+		if changed && local != nil {
+			local(kind)
 		}
 	}
 	return nil

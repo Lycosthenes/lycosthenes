@@ -114,28 +114,6 @@ func (s *Server) collectActiveCommunityUnconfirmedRequests(manualBySess map[uint
 	return out, nil
 }
 
-// syncManualCoveredCommunityRequestsForSession 在人工提交切片后，把被覆盖的社区帮认求助同步标记为 covered
-func (s *Server) syncManualCoveredCommunityRequestsForSession(sessionID uint, intervals []service.ManualInterval) int {
-	if sessionID == 0 || len(intervals) == 0 {
-		return 0
-	}
-	var reqs []model.UnconfirmedRequest
-	if err := s.db.Where("session_id = ? AND status = ?", sessionID, "open").Find(&reqs).Error; err != nil || len(reqs) == 0 {
-		return 0
-	}
-	resolved := 0
-	for _, r := range reqs {
-		_, _, covered, bestSeg := service.DraftCoveredByManual(r.StartTime, r.EndTime, intervals)
-		if !covered || bestSeg == nil {
-			continue
-		}
-		if changed, err := s.collabSvc.CoverRequest(r.ID, bestSeg.GameID, bestSeg.UUID); err == nil && changed {
-			resolved++
-		}
-	}
-	return resolved
-}
-
 // POST /api/v1/unconfirmed-requests — Lv.0+ 观众在工作台发布「帮认游戏」片段（受全局写门槛/新手配额/防重护栏保护）
 func (s *Server) handleCreateUnconfirmedRequest(c *gin.Context) {
 	pubUserID := s.extractPublicUserID(c)
@@ -413,13 +391,11 @@ func (s *Server) identifyCommunityUnconfirmedRequest(c *gin.Context, claim servi
 		c.JSON(http.StatusConflict, gin.H{"error": "该片段刚被其他观众认领或已关闭！"})
 		return
 	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "认领保存失败: " + err.Error()})
+	if segmentWriteFailed(c, err) {
 		return
 	}
 
 	s.consensus.InvalidateSession(claim.SessionID)
-	s.syncManualCoveredDraftsForSession(claim.SessionID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"ok":           true,
@@ -513,12 +489,11 @@ func (s *Server) handleProposeFeedbackFix(c *gin.Context) {
 	case errors.Is(err, service.ErrFeedbackRange):
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未能获取有效的片段时间范围，请前往工作台操作"})
 		return
-	case err != nil:
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "提交修正失败: " + err.Error()})
+	}
+	if segmentWriteFailed(c, err) {
 		return
 	}
 	s.consensus.InvalidateSession(result.SessionID)
-	s.syncManualCoveredDraftsForSession(result.SessionID)
 	c.JSON(http.StatusOK, gin.H{
 		"ok":            true,
 		"segment_uuid":  result.SegmentUUID,

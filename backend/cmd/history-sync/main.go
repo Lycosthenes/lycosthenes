@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -18,20 +19,20 @@ import (
 	"gorm.io/gorm"
 )
 
-func saveSetting(db *gorm.DB, key, val string) {
-	_ = db.Save(&model.AppSetting{Key: key, Value: val}).Error
-}
-
-func loadCursor(db *gorm.DB, key string) int64 {
-	v := strings.TrimSpace(database.GetSetting(db, key))
+func loadCursor(db *gorm.DB, key string) (int64, error) {
+	var setting model.AppSetting
+	if err := db.Where("key = ?", key).Limit(1).Find(&setting).Error; err != nil {
+		return 0, err
+	}
+	v := strings.TrimSpace(setting.Value)
 	if v == "" {
-		return 0
+		return 0, nil
 	}
 	id, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || id <= 0 {
-		return 0
+	if err != nil || id < 0 {
+		return 0, fmt.Errorf("invalid sync cursor %s", key)
 	}
-	return id
+	return id, nil
 }
 
 func fetchMedialistWithRetry(
@@ -90,6 +91,12 @@ func fetchExcludedSeriesBVIDs(ctx context.Context, client *bilibili.Client, seri
 }
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatalf("[history-sync] %v", err)
+	}
+}
+
+func run() error {
 	minDate := flag.String("min-date", "2021-01-01", "Earliest broadcast date (YYYY-MM-DD) to pull")
 	sourceFilter := flag.String("source", "all", "Source filter: all | official | backup | <mid>")
 	syncOfficial := flag.Bool("official", true, "Sync configured official series")
@@ -108,17 +115,21 @@ func main() {
 		LogPrefix:       "[history-sync]",
 	})
 	if err != nil {
-		log.Fatalf("[history-sync] init runtime failed: %v", err)
+		return fmt.Errorf("init runtime: %w", err)
 	}
 	cfg := rt.Config
 	db := rt.DB
+	if conn, err := db.DB(); err == nil {
+		defer conn.Close()
+	}
 	biliClient := rt.BiliClient
 	syncSvc := rt.SyncSvc
-	syncSvc.SetChangeFeed(service.NewChangeFeed(db, nil))
 
 	// Preload existing BVIDs for fast O(1) skip
 	var existingBVIDs []string
-	db.Model(&model.Video{}).Pluck("bvid", &existingBVIDs)
+	if err := db.Model(&model.Video{}).Pluck("bvid", &existingBVIDs).Error; err != nil {
+		return fmt.Errorf("load existing videos: %w", err)
+	}
 	existsSet := make(map[string]bool, len(existingBVIDs)+2000)
 	for _, bv := range existingBVIDs {
 		existsSet[bv] = true
@@ -127,21 +138,26 @@ func main() {
 
 	ctx := context.Background()
 	t0 := time.Now()
+	var failures []error
 
 	// 1. Official Series (13046 -> Series 266150)
 	if runOfficial && cfg.OfficialSeriesID > 0 {
 		cur := int64(0)
 		if !*fromTopOfficial {
-			cur = loadCursor(db, "sync_official_cursor_oid")
+			cur, err = loadCursor(db, "sync_official_cursor_oid")
+			if err != nil {
+				return err
+			}
 		}
 		log.Printf("[history-sync] === Step 1: Official Series %d (start cursor=%d) ===", cfg.OfficialSeriesID, cur)
 		scanned, imported, skippedShort, pageNum := 0, 0, 0, 0
 		oldestDate := ""
+		canAdvance := true
 		for {
 			pageNum++
 			page, err := fetchMedialistWithRetry(ctx, biliClient, bilibili.MedialistTypeSeries, cfg.OfficialSeriesID, cur, 20)
 			if err != nil {
-				log.Printf("[history-sync] official stopped on error at page %d (cursor=%d): %v", pageNum, cur, err)
+				failures = append(failures, fmt.Errorf("official stopped on error at page %d (cursor=%d): %w", pageNum, cur, err))
 				break
 			}
 			if len(page.Items) == 0 {
@@ -170,7 +186,8 @@ func main() {
 				if _, uErr := syncSvc.UpsertVideoFromView(ctx, item, service.UpsertVideoOpts{
 					SourceType: model.SourceOfficial,
 				}); uErr != nil {
-					log.Printf("[history-sync] official upsert warn %s: %v", item.BVID, uErr)
+					canAdvance = false
+					failures = append(failures, fmt.Errorf("official upsert warn %s: %w", item.BVID, uErr))
 				} else {
 					existsSet[item.BVID] = true
 					imported++
@@ -180,8 +197,10 @@ func main() {
 				}
 			}
 
-			if cur > 0 {
-				saveSetting(db, "sync_official_cursor_oid", strconv.FormatInt(cur, 10))
+			if canAdvance && cur > 0 {
+				if err := database.SetSetting(db, "sync_official_cursor_oid", strconv.FormatInt(cur, 10)); err != nil {
+					return fmt.Errorf("save sync cursor: %w", err)
+				}
 			}
 			if pageNum%10 == 0 || !page.HasMore || stopReached {
 				log.Printf("[history-sync] official page=%d scanned=%d imported=%d skipped_short=%d oldest=%s has_more=%v",
@@ -208,7 +227,10 @@ func main() {
 			cursorKey := src.CursorSettingKey()
 			cur := int64(0)
 			if !*fromTopBackup {
-				cur = loadCursor(db, cursorKey)
+				cur, err = loadCursor(db, cursorKey)
+				if err != nil {
+					return err
+				}
 			}
 			excludedBVIDs := fetchExcludedSeriesBVIDs(ctx, biliClient, src.ExcludeSeriesIDs, *delayMs)
 			if len(excludedBVIDs) > 0 {
@@ -222,11 +244,12 @@ func main() {
 			scanned, matched, imported, skippedShort, skippedSeries, pageNum := 0, 0, 0, 0, 0, 0
 			oldestPub := ""
 			oldestMatched := ""
+			canAdvance := true
 			for {
 				pageNum++
 				page, err := fetchMedialistWithRetry(ctx, biliClient, src.EffectiveListType(), src.EffectiveBizID(), cur, 20)
 				if err != nil {
-					log.Printf("[history-sync] backup %s(%d) stopped on error at page %d (cursor=%d): %v", src.Name, src.MID, pageNum, cur, err)
+					failures = append(failures, fmt.Errorf("backup %s(%d) stopped on error at page %d (cursor=%d): %w", src.Name, src.MID, pageNum, cur, err))
 					break
 				}
 				if len(page.Items) == 0 {
@@ -271,15 +294,18 @@ func main() {
 						SourceType:  model.SourceThirdParty,
 						VariantMode: src.VariantMode,
 					}); uErr != nil {
-						log.Printf("[history-sync] backup %s upsert warn %s: %v", src.ShortName, item.BVID, uErr)
+						canAdvance = false
+						failures = append(failures, fmt.Errorf("backup %s upsert warn %s: %w", src.ShortName, item.BVID, uErr))
 					} else {
 						existsSet[item.BVID] = true
 						imported++
 					}
 				}
 
-				if cur > 0 {
-					saveSetting(db, cursorKey, strconv.FormatInt(cur, 10))
+				if canAdvance && cur > 0 {
+					if err := database.SetSetting(db, cursorKey, strconv.FormatInt(cur, 10)); err != nil {
+						return fmt.Errorf("save sync cursor: %w", err)
+					}
 				}
 
 				stopReached := pageOldestPub != "" && pageOldestPub < *minDate
@@ -301,7 +327,7 @@ func main() {
 	log.Printf("[history-sync] === Step 3: AutoRepairSplitSessions ===")
 	merged, offsets, details, err := syncSvc.AutoRepairSplitSessions()
 	if err != nil {
-		log.Printf("[history-sync] AutoRepairSplitSessions error: %v", err)
+		failures = append(failures, fmt.Errorf("repair split sessions: %w", err))
 	} else {
 		log.Printf("[history-sync] AutoRepairSplitSessions done: merged=%d sessions, offset_updated=%d videos", merged, offsets)
 		for i, d := range details {
@@ -314,5 +340,9 @@ func main() {
 		}
 	}
 
+	if len(failures) > 0 {
+		return errors.Join(failures...)
+	}
 	log.Printf("[history-sync] ALL DONE in %s!", time.Since(t0).Round(100*time.Millisecond))
+	return nil
 }

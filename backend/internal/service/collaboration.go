@@ -93,6 +93,9 @@ func (s *CollaborationService) ClaimRequest(in DraftClaim) (string, error) {
 		if err := creditSegment(tx, userID, 2); err != nil {
 			return err
 		}
+		if err := NewCollaborationService(tx).SyncManualCoveredDrafts(request.SessionID); err != nil {
+			return err
+		}
 		if request.SubmitterID != "" && request.SubmitterID != userID {
 			return tx.Model(&model.Contributor{}).Where("user_id = ?", request.SubmitterID).
 				UpdateColumn("reputation", gorm.Expr("reputation + 1")).Error

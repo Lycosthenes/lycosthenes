@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"log"
 	"os/signal"
@@ -20,20 +19,27 @@ func main() {
 	reconcileDays := flag.Int("reconcile-days", 30, "L2: days to reconcile via medialist diff & anomaly self-heal (0 to disable)")
 	fullReconcile := flag.Bool("full-reconcile", false, "L3: run full medialist & parts reconciliation across all active sources")
 	cacheShots := flag.Bool("cache-shots", true, "Pre-cache videoshot metadata for newly synced latest sessions")
+	repairOnly := flag.Bool("repair-videos-only", false, "Recheck local video metadata and exit without fetching remote data")
 	flag.Parse()
 
 	// 仅本机离线定时同步任务临时允许请求 B站拉取最新录播；线上 Web 服务由自身启动参数控制
 	rt, err := bootstrap.InitRuntime(bootstrap.Options{
-		ForceDirectBili: true,
-		LogPrefix:       "[daily-sync]",
+		ForceDirectBili:  !*repairOnly,
+		ForceVideoRepair: *repairOnly,
+		LogPrefix:        "[daily-sync]",
 	})
 	if err != nil {
 		log.Fatalf("[daily-sync] init runtime failed: %v", err)
 	}
 	db := rt.DB
-	biliClient := rt.BiliClient
+	if conn, err := db.DB(); err == nil {
+		defer conn.Close()
+	}
+	if *repairOnly {
+		log.Print("[daily-sync] local video metadata repair complete")
+		return
+	}
 	syncSvc := rt.SyncSvc
-	syncSvc.SetChangeFeed(service.NewChangeFeed(db, nil))
 
 	timeout := 15 * time.Minute
 	if *fullReconcile {
@@ -98,7 +104,10 @@ func main() {
 	// Step 3: 为最新同步场次预热 video_parts.videoshot_json 元数据（不下载图片），供公网工作台与离线 vision-tagger 使用
 	if *cacheShots && *count > 0 {
 		var recentSessions []model.StreamSession
-		db.Preload("Videos.Parts").Order("stream_date DESC, id DESC").Limit(*count).Find(&recentSessions)
+		if err := db.WithContext(ctx).Preload("Videos.Parts").Order("stream_date DESC, id DESC").Limit(*count).Find(&recentSessions).Error; err != nil {
+			log.Printf("[daily-sync] load recent sessions: %v", err)
+			return
+		}
 		cachedParts := 0
 		for _, sess := range recentSessions {
 			for _, v := range sess.Videos {
@@ -107,12 +116,10 @@ func main() {
 					if part.VideoshotJSON != "" {
 						continue
 					}
-					fetched, fErr := biliClient.GetVideoshot(ctx, part.BVID, part.CID)
-					if fErr != nil || fetched == nil || len(fetched.Images) == 0 {
-						continue
-					}
-					if raw, mErr := json.Marshal(fetched); mErr == nil {
-						db.Model(&model.VideoPart{}).Where("id = ?", part.ID).Update("videoshot_json", string(raw))
+					cached, err := rt.Shots.Warm(ctx, part)
+					if err != nil {
+						log.Printf("[daily-sync] pre-cache part %d failed: %v", part.ID, err)
+					} else if cached {
 						cachedParts++
 					}
 					select {

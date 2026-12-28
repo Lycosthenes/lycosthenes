@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -398,10 +399,17 @@ func (s *Server) buildSessionsSnapshot() (*sessionsSnapshot, error) {
 // handleListSessions 按“直播场次”聚合展示（支持：有官方+第三方、仅官方、无官方仅第三方、待打标/已打标）
 func (s *Server) handleListSessions(c *gin.Context) {
 	setPublicEdgeCache(c, 30)
+	started := time.Now()
 	cacheKey := "sessions:" + c.Request.URL.RawQuery
 	if s.respCache.ServeJSON(c, cacheKey) {
+		s.sessionHits.record(time.Since(started))
 		return
 	}
+	defer func() {
+		if c.Writer.Status() == http.StatusOK {
+			s.sessionMisses.record(time.Since(started))
+		}
+	}()
 
 	snap, err := s.getSessionsSnapshot()
 	if err != nil {
@@ -486,6 +494,15 @@ func (s *Server) handleListSessions(c *gin.Context) {
 	c.JSON(http.StatusOK, payload)
 }
 
+func loadSessionSummary(db *gorm.DB, sess *model.StreamSession) error {
+	var count int64
+	if err := db.Model(&model.Segment{}).Where("session_id = ? AND score > ? AND shadow_hidden = ?", sess.ID, service.HideScoreThreshold, false).Count(&count).Error; err != nil {
+		return err
+	}
+	enrichSessionSummary(sess, count)
+	return nil
+}
+
 func (s *Server) handleGetSession(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil {
@@ -494,16 +511,13 @@ func (s *Server) handleGetSession(c *gin.Context) {
 	}
 
 	var sess model.StreamSession
-	if err := s.db.Preload("Videos.Parts").First(&sess, id).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "直播场次不存在"})
+	if recordFailed(c, s.db.Preload("Videos.Parts").First(&sess, id).Error, "直播场次不存在") {
 		return
 	}
 
-	var segCnt int64
-	s.db.Model(&model.Segment{}).
-		Where("session_id = ? AND score > ? AND shadow_hidden = ?", sess.ID, service.HideScoreThreshold, false).
-		Count(&segCnt)
-	enrichSessionSummary(&sess, segCnt)
+	if queryFailed(c, loadSessionSummary(s.db.WithContext(c.Request.Context()), &sess)) {
+		return
+	}
 	policy := service.DefaultSyncPolicy(30)
 	if s.syncSvc != nil {
 		policy = s.syncSvc.GetPolicy()
@@ -548,8 +562,7 @@ func (s *Server) handleListVideos(c *gin.Context) {
 	}
 
 	var videos []model.Video
-	if err := tx.Limit(100).Find(&videos).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if queryFailed(c, tx.Limit(100).Find(&videos).Error) {
 		return
 	}
 
@@ -564,11 +577,13 @@ func (s *Server) handleListVideos(c *gin.Context) {
 			Cnt       int64
 		}
 		var counts []countRow
-		s.db.Model(&model.Segment{}).
+		if queryFailed(c, s.db.Model(&model.Segment{}).
 			Select("session_id, count(*) as cnt").
 			Where("session_id IN ? AND score > ? AND shadow_hidden = ?", sessIDs, service.HideScoreThreshold, false).
 			Group("session_id").
-			Scan(&counts)
+			Scan(&counts).Error) {
+			return
+		}
 
 		cntMap := make(map[uint]int64, len(counts))
 		for _, row := range counts {
@@ -590,20 +605,19 @@ func (s *Server) handleGetVideo(c *gin.Context) {
 	}
 
 	var video model.Video
-	if err := s.db.Preload("Parts").Where("bvid = ?", bvid).First(&video).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "视频未收录，请先导入 BV 号"})
+	if recordFailed(c, s.db.Preload("Parts").Where("bvid = ?", bvid).First(&video).Error, "视频未收录，请先导入 BV 号") {
 		return
 	}
 	enrichVideoPartsOffset(&video)
 
 	var sess model.StreamSession
 	if video.SessionID > 0 {
-		if err := s.db.Preload("Videos.Parts").First(&sess, video.SessionID).Error; err == nil {
-			var segCnt int64
-			s.db.Model(&model.Segment{}).
-				Where("session_id = ? AND score > ? AND shadow_hidden = ?", sess.ID, service.HideScoreThreshold, false).
-				Count(&segCnt)
-			enrichSessionSummary(&sess, segCnt)
+		if queryFailed(c, s.db.Preload("Videos.Parts").First(&sess, video.SessionID).Error) {
+			return
+		}
+
+		if queryFailed(c, loadSessionSummary(s.db.WithContext(c.Request.Context()), &sess)) {
+			return
 		}
 	}
 
@@ -666,69 +680,46 @@ func (s *Server) handleAlignVideo(c *gin.Context) {
 		return
 	}
 
-	var req struct {
-		OffsetSec       *float64 `json:"offset_sec"`
-		SourceType      string   `json:"source_type"`       // 可选切换 official | third_party
-		TargetSessionID uint     `json:"target_session_id"` // 可选：并入另一个已存在的直播场次进行对齐
-		SplitNewSession bool     `json:"split_new_session"` // 可选：从当前场次拆出为独立场次
-	}
+	var req service.VideoAlignment
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
 	var video model.Video
-	if err := s.db.Where("bvid = ?", bvid).First(&video).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "视频不存在"})
+	if recordFailed(c, s.db.Where("bvid = ?", bvid).First(&video).Error, "视频不存在") {
 		return
 	}
-	oldSessionID := video.SessionID
-
-	if req.OffsetSec != nil {
-		video.OffsetSec = *req.OffsetSec
-	}
-	if req.SourceType == model.SourceOfficial || req.SourceType == model.SourceThirdParty {
-		video.SourceType = req.SourceType
-	}
-
-	if req.SplitNewSession {
-		newSess := model.StreamSession{
-			StreamDate: video.StreamDate,
-			Title:      video.Title,
-		}
-		if err := s.db.Create(&newSess).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		video.SessionID = newSess.ID
-	} else if req.TargetSessionID > 0 && req.TargetSessionID != video.SessionID {
-		var targetSess model.StreamSession
-		if err := s.db.First(&targetSess, req.TargetSessionID).Error; err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "目标直播场次不存在"})
-			return
-		}
-		video.SessionID = targetSess.ID
-		video.StreamDate = targetSess.StreamDate
-	}
-
-	if err := s.db.Save(&video).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	s.consensus.InvalidateSession(oldSessionID)
-	s.consensus.InvalidateSession(video.SessionID)
-
 	var sess model.StreamSession
-	s.db.Preload("Videos.Parts").First(&sess, video.SessionID)
-	var segCnt int64
-	s.db.Model(&model.Segment{}).Where("session_id = ?", sess.ID).Count(&segCnt)
-	enrichSessionSummary(&sess, segCnt)
-
+	err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := service.ApplyVideoAlignment(tx, &video, req); err != nil {
+			return err
+		}
+		if err := tx.Preload("Videos.Parts").First(&sess, video.SessionID).Error; err != nil {
+			return err
+		}
+		return loadSessionSummary(tx, &sess)
+	})
+	if alignmentFailed(c, err) {
+		return
+	}
+	s.invalidateCommitted(c, cacheScopeSessions)
 	c.JSON(http.StatusOK, gin.H{
 		"video":   video,
 		"session": sess,
 	})
+}
+
+func alignmentFailed(c *gin.Context, err error) bool {
+	switch {
+	case errors.Is(err, service.ErrTargetSessionMissing):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	case errors.Is(err, service.ErrAlignmentChanged), errors.Is(err, service.ErrAISessionBusy):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	default:
+		return writeFailed(c, err)
+	}
+	return true
 }
 
 // handleAutoVisualAlign 自动拉取当前视频与基准源的雪碧图，通过下半区 256-bit dHash 感知哈希互相关一键精准对齐时间线
@@ -746,21 +737,21 @@ func (s *Server) handleAutoVisualAlign(c *gin.Context) {
 	_ = c.ShouldBindJSON(&req)
 
 	var targetVideo model.Video
-	if err := s.db.Preload("Parts").Where("bvid = ?", bvid).First(&targetVideo).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "待对齐视频不存在"})
+	if recordFailed(c, s.db.Preload("Parts").Where("bvid = ?", bvid).First(&targetVideo).Error, "待对齐视频不存在") {
 		return
 	}
 
 	var refVideo model.Video
 	if strings.TrimSpace(req.RefBVID) != "" {
-		if err := s.db.Preload("Parts").Where("bvid = ?", strings.TrimSpace(req.RefBVID)).First(&refVideo).Error; err != nil {
-			c.JSON(http.StatusNotFound, gin.H{"error": "指定的基准参考视频不存在"})
+		if recordFailed(c, s.db.Preload("Parts").Where("bvid = ?", strings.TrimSpace(req.RefBVID)).First(&refVideo).Error, "指定的基准参考视频不存在") {
 			return
 		}
 	} else {
 		// 自动在同一场次中选取另一个视频源作为基准（优先选带真实分P时钟的录播或官方源）
 		var siblings []model.Video
-		s.db.Preload("Parts").Where("session_id = ? AND bvid != ?", targetVideo.SessionID, targetVideo.BVID).Find(&siblings)
+		if queryFailed(c, s.db.Preload("Parts").Where("session_id = ? AND bvid != ?", targetVideo.SessionID, targetVideo.BVID).Find(&siblings).Error) {
+			return
+		}
 		if len(siblings) == 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "当前直播场次下只有一个视频源，请先粘贴导入同场的另一个视频源"})
 			return
@@ -780,7 +771,7 @@ func (s *Server) handleAutoVisualAlign(c *gin.Context) {
 		c.Request.Context(),
 		s.bili,
 		s.mediaCache,
-		s.loadOrFetchPartVideoshot,
+		s.shots.Load,
 		targetVideo,
 		refVideo,
 	)
@@ -791,12 +782,13 @@ func (s *Server) handleAutoVisualAlign(c *gin.Context) {
 
 	applied := false
 	if req.AutoApply {
-		targetVideo.OffsetSec = result.SuggestedOffsetSec
-		if err := s.db.Save(&targetVideo).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "保存视觉对齐偏移失败: " + err.Error()})
+		err = s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			return service.ApplyVideoAlignment(tx, &targetVideo, service.VideoAlignment{OffsetSec: &result.SuggestedOffsetSec})
+		})
+		if alignmentFailed(c, err) {
 			return
 		}
-		s.consensus.InvalidateSession(targetVideo.SessionID)
+		s.invalidateCommitted(c, cacheScopeSessions)
 		applied = true
 	}
 
@@ -849,29 +841,6 @@ func (s *Server) handleSyncUPVideos(c *gin.Context) {
 	})
 }
 
-// loadOrFetchPartVideoshot 获取单P雪碧图并做数据库持久化缓存
-func (s *Server) loadOrFetchPartVideoshot(ctx context.Context, part *model.VideoPart) (*bilibili.VideoshotData, error) {
-	var shot bilibili.VideoshotData
-	if part.VideoshotJSON != "" {
-		if err := json.Unmarshal([]byte(part.VideoshotJSON), &shot); err == nil && len(shot.Images) > 0 {
-			return &shot, nil
-		}
-	}
-
-	if s.cfg.PureDataMode {
-		return nil, fmt.Errorf("当前服务端处于纯数据模式（0 请求 B站），请安装油猴插件在本地浏览器直拉雪碧图")
-	}
-
-	fetched, err := s.bili.GetVideoshot(ctx, part.BVID, part.CID)
-	if err != nil {
-		return nil, err
-	}
-	if raw, mErr := json.Marshal(fetched); mErr == nil {
-		s.db.Model(&model.VideoPart{}).Where("id = ?", part.ID).Update("videoshot_json", string(raw))
-	}
-	return fetched, nil
-}
-
 type unifiedTimelineFrameDTO struct {
 	GlobalIndex int     `json:"global_index"`
 	Page        int     `json:"page"`
@@ -917,7 +886,7 @@ func (s *Server) handleGetVideoTimelineShots(c *gin.Context) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			shot, fetchErr := s.loadOrFetchPartVideoshot(c.Request.Context(), &video.Parts[idx])
+			shot, fetchErr := s.shots.Load(c.Request.Context(), &video.Parts[idx])
 			if fetchErr == nil {
 				shotsByIdx[idx] = shot
 			}
@@ -996,75 +965,6 @@ func (s *Server) handleGetVideoTimelineShots(c *gin.Context) {
 	})
 }
 
-type cachePartShotItem struct {
-	CID  int64                  `json:"cid"`
-	Data bilibili.VideoshotData `json:"data"`
-}
-
-// sanitizeVideoshotData 严格校验众包回传的 B站雪碧图元数据，只允许合法 hdslb.com CDN 图片 URL 与合理尺寸参数
-func sanitizeVideoshotData(in *bilibili.VideoshotData) (*bilibili.VideoshotData, bool) {
-	if in == nil || len(in.Images) == 0 || len(in.Images) > 80 {
-		return nil, false
-	}
-	xLen := in.ImgXLen
-	yLen := in.ImgYLen
-	xSize := in.ImgXSize
-	ySize := in.ImgYSize
-	if xLen <= 0 || xLen > 30 || yLen <= 0 || yLen > 30 {
-		return nil, false
-	}
-	if xSize < 16 || xSize > 1920 || ySize < 16 || ySize > 1080 {
-		return nil, false
-	}
-	if len(in.Index) > 20000 {
-		return nil, false
-	}
-
-	cleanImages := make([]string, 0, len(in.Images))
-	for _, rawImg := range in.Images {
-		uStr := strings.TrimSpace(rawImg)
-		if uStr == "" || len(uStr) > 512 {
-			return nil, false
-		}
-		if strings.HasPrefix(uStr, "//") {
-			uStr = "https:" + uStr
-		} else if strings.HasPrefix(uStr, "http://") {
-			uStr = "https://" + strings.TrimPrefix(uStr, "http://")
-		}
-		parsed, err := url.Parse(uStr)
-		if err != nil || parsed.Scheme != "https" || parsed.User != nil {
-			return nil, false
-		}
-		host := strings.ToLower(parsed.Hostname())
-		if host == "" || (!strings.HasSuffix(host, ".hdslb.com") && host != "hdslb.com") {
-			return nil, false
-		}
-		if parsed.RawQuery != "" || parsed.Fragment != "" {
-			// 雪碧图静态 CDN 路径不含鉴权参数，去掉多余 query/fragment
-			parsed.RawQuery = ""
-			parsed.Fragment = ""
-		}
-		cleanImages = append(cleanImages, parsed.String())
-	}
-
-	cleanIndex := make([]int, 0, len(in.Index))
-	for _, ts := range in.Index {
-		if ts < 0 || ts > 86400*3 {
-			return nil, false
-		}
-		cleanIndex = append(cleanIndex, ts)
-	}
-
-	return &bilibili.VideoshotData{
-		ImgXLen:  xLen,
-		ImgYLen:  yLen,
-		ImgXSize: xSize,
-		ImgYSize: ySize,
-		Images:   cleanImages,
-		Index:    cleanIndex,
-	}, true
-}
-
 // handleCacheVideoShots 接收油猴客户端本地直连 B站拉取到的雪碧图元数据并持久化写入 video_parts.videoshot_json（仅补充空缺、不覆盖已有缓存）。
 // 一旦某场次被任意油猴用户打开缓存过一次，后续所有访客（含无油猴/手机端）均可直接读库秒开，不再请求 B站 API。
 func (s *Server) handleCacheVideoShots(c *gin.Context) {
@@ -1075,7 +975,7 @@ func (s *Server) handleCacheVideoShots(c *gin.Context) {
 	}
 
 	var req struct {
-		Parts []cachePartShotItem `json:"parts"`
+		Parts []service.VideoshotUpload `json:"parts"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload"})
@@ -1085,57 +985,13 @@ func (s *Server) handleCacheVideoShots(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"cached_parts": 0, "skipped_parts": 0})
 		return
 	}
-	if len(req.Parts) > 120 {
-		req.Parts = req.Parts[:120]
-	}
-
-	var parts []model.VideoPart
-	if err := s.db.Where("bvid = ?", bvid).Find(&parts).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	if len(parts) == 0 {
+	cached, skipped, err := s.shots.StoreUploaded(c.Request.Context(), bvid, req.Parts)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "视频未收录"})
 		return
 	}
-
-	byCID := make(map[int64]*model.VideoPart, len(parts))
-	for i := range parts {
-		byCID[parts[i].CID] = &parts[i]
-	}
-
-	cached := 0
-	skipped := 0
-	for _, item := range req.Parts {
-		part, ok := byCID[item.CID]
-		if !ok {
-			skipped++
-			continue
-		}
-		// 已有有效缓存则不覆盖，避免恶意篡改
-		if strings.TrimSpace(part.VideoshotJSON) != "" {
-			var existing bilibili.VideoshotData
-			if json.Unmarshal([]byte(part.VideoshotJSON), &existing) == nil && len(existing.Images) > 0 {
-				skipped++
-				continue
-			}
-		}
-		clean, valid := sanitizeVideoshotData(&item.Data)
-		if !valid {
-			skipped++
-			continue
-		}
-		raw, mErr := json.Marshal(clean)
-		if mErr != nil {
-			skipped++
-			continue
-		}
-		if err := s.db.Model(&model.VideoPart{}).Where("id = ?", part.ID).Update("videoshot_json", string(raw)).Error; err != nil {
-			skipped++
-			continue
-		}
-		part.VideoshotJSON = string(raw)
-		cached++
+	if writeFailed(c, err) {
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -1168,12 +1024,11 @@ func (s *Server) handleGetVideoshot(c *gin.Context) {
 	}
 
 	var part model.VideoPart
-	if err := s.db.Where("bvid = ? AND cid = ?", bvid, cid).First(&part).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该分P，请先导入视频"})
+	if recordFailed(c, s.db.Where("bvid = ? AND cid = ?", bvid, cid).First(&part).Error, "未找到该分P，请先导入视频") {
 		return
 	}
 
-	shot, err := s.loadOrFetchPartVideoshot(c.Request.Context(), &part)
+	shot, err := s.shots.Load(c.Request.Context(), &part)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "获取 B站雪碧图失败: " + err.Error()})
 		return

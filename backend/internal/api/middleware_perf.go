@@ -253,12 +253,13 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 		"/api/v1/videos/sync-up",
 		"/api/v1/videos/import",
 		"/api/v1/admin/sync/trigger",
+		"/api/v1/admin/sessions/auto-merge",
 		"/api/v1/admin/system/cleanup-thumbs",
 		"/api/v1/admin/games/merge/preview",
 		"/api/v1/admin/games/enrich/preview":
 		return cacheScopeNone
 	}
-	if strings.HasPrefix(path, "/api/v1/videos/") && strings.HasSuffix(path, "/videoshot-cache") {
+	if strings.HasPrefix(path, "/api/v1/videos/") && (strings.HasSuffix(path, "/videoshot-cache") || strings.HasSuffix(path, "/auto-align")) {
 		return cacheScopeNone
 	}
 	if strings.HasPrefix(path, "/api/v1/admin/alerts/") {

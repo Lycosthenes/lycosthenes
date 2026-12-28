@@ -139,6 +139,9 @@ func (s *FeedbackService) ProposeFix(id uint, fix FeedbackFix) (FeedbackFixResul
 		if err != nil {
 			return err
 		}
+		if err := NewCollaborationService(tx).SyncManualCoveredDrafts(fb.SessionID); err != nil {
+			return err
+		}
 		result = FeedbackFixResult{SegmentUUID: seg.UUID, SessionID: fb.SessionID, Status: status}
 		return nil
 	})

@@ -327,7 +327,52 @@ export interface SyncTaskRunItem {
   duration_ms: number
 }
 
+interface RecentTaskMetrics {
+  done: number
+  failed: number
+  interrupted: number
+  canceled: number
+  failure_rate: number | null
+  mean_run_ms: number | null
+  mean_queue_ms: number | null
+}
+
+interface SessionLatency {
+  samples: number
+  p95_ms: number | null
+}
+
+export interface TaskDiagnostics {
+  tasks_24h: { as_of: string; ai: RecentTaskMetrics; sync: RecentTaskMetrics }
+  cache: {
+    hit_rate: number | null
+    hits: number
+    misses: number
+    evictions: number
+    entries: number
+    bytes: number
+    max_entries: number
+    max_bytes: number
+    session_builds: number
+    session_build_failures: number
+  }
+  sessions_hit: SessionLatency
+  sessions_miss: SessionLatency
+  db_driver: string
+  queries: {
+    enabled: boolean
+    slow_threshold_ms: number
+    slow_count: number
+    slow_total_ms: number
+    sqlite_busy_count: number
+    sqlite_locked_count: number
+    sqlite_contention_total_ms: number
+  }
+  pool: { in_use: number; idle: number; wait_count: number; wait_ms: number }
+}
+
 export interface AdminTasksOverview {
+  diagnostics?: TaskDiagnostics
   ai_status: {
     configured: boolean
     provider: string

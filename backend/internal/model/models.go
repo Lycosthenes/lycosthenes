@@ -288,7 +288,7 @@ type AIAnalysisJob struct {
 	Attempt        int              `gorm:"column:attempt;default:1" json:"attempt"`
 	IgnoreBudget   bool             `gorm:"column:ignore_budget;default:false" json:"ignore_budget,omitempty"`
 	StartedAt      *time.Time       `gorm:"column:started_at" json:"started_at,omitempty"`
-	FinishedAt     *time.Time       `gorm:"column:finished_at" json:"finished_at,omitempty"`
+	FinishedAt     *time.Time       `gorm:"column:finished_at;index" json:"finished_at,omitempty"`
 	CreatedAt      time.Time        `gorm:"index" json:"created_at"`
 	UpdatedAt      time.Time        `json:"updated_at"`
 	WorkerID       string           `gorm:"size:36" json:"-"`
@@ -308,7 +308,7 @@ type SyncTaskRun struct {
 	Scanned     int        `gorm:"column:scanned;default:0" json:"scanned"`
 	ErrorMsg    string     `gorm:"column:error_msg;type:text" json:"error_msg,omitempty"`
 	StartedAt   time.Time  `gorm:"column:started_at;index" json:"started_at"`
-	FinishedAt  *time.Time `gorm:"column:finished_at" json:"finished_at,omitempty"`
+	FinishedAt  *time.Time `gorm:"column:finished_at;index" json:"finished_at,omitempty"`
 	DurationMs  int64      `gorm:"column:duration_ms;default:0" json:"duration_ms"`
 	WorkerID    string     `gorm:"size:36" json:"-"`
 	HeartbeatAt *time.Time `json:"-"`

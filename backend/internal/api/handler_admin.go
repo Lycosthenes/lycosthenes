@@ -422,8 +422,7 @@ func (s *Server) handleAdminMergeSessions(c *gin.Context) {
 // POST /api/v1/admin/sessions/auto-merge — 幂等扫描并合并因断播重连、跨零点断流（00~05点场）导致的拆分场次，并自动重算多段官方 offset_sec
 func (s *Server) handleAdminAutoMergeSplitSessions(c *gin.Context) {
 	mergedCount, offsetUpdated, details, err := s.syncSvc.AutoRepairSplitSessions()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if writeFailed(c, err) {
 		return
 	}
 	s.writeAuditLog(c, "auto_merge_sessions", "session", "batch", fmt.Sprintf("merged=%d offsets=%d", mergedCount, offsetUpdated))

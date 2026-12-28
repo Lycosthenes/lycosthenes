@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,15 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
-
-const SettingKeySourcesConfig = bootstrap.SettingKeySourcesConfig
-
-// LoadPersistedSourcesConfig delegates to bootstrap.LoadPersistedSourcesConfig for backwards compatibility.
-func LoadPersistedSourcesConfig(db *gorm.DB, cfg *config.Config) {
-	bootstrap.LoadPersistedSourcesConfig(db, cfg)
-}
 
 // ==================== AI 引擎配置、连通性测试、三维度预算与熔断管理 ====================
 
@@ -101,8 +92,7 @@ func (s *Server) handleAdminResetAIBreaker(c *gin.Context) {
 		return
 	}
 	view, err := s.aiSvc.ResetCircuitBreaker()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if writeFailed(c, err) {
 		return
 	}
 	s.writeAuditLog(c, "reset_ai_breaker", "system", view.Provider, "manual circuit breaker reset")
@@ -122,8 +112,7 @@ func (s *Server) handleAdminListAlerts(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	unackedOnly := c.Query("unacked_only") == "true"
 	list, unacked, err := s.alertSvc.ListAlerts(limit, unackedOnly)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if queryFailed(c, err) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -142,8 +131,7 @@ func (s *Server) handleAdminAckAlert(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的告警 ID"})
 		return
 	}
-	if err := s.alertSvc.AckAlert(uint(id)); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if writeFailed(c, s.alertSvc.AckAlert(uint(id))) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "unacked_count": s.alertSvc.CountUnacked()})
@@ -155,8 +143,7 @@ func (s *Server) handleAdminAckAllAlerts(c *gin.Context) {
 		return
 	}
 	n, err := s.alertSvc.AckAllAlerts()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if writeFailed(c, err) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "acked": n, "unacked_count": 0})
@@ -181,8 +168,7 @@ func (s *Server) handleAdminPatchAlertChannels(c *gin.Context) {
 		return
 	}
 	saved, err := s.alertSvc.SaveChannels(req)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if writeFailed(c, err) {
 		return
 	}
 	s.writeAuditLog(c, "update_alert_channels", "system", "alerts", "channels="+strconv.Itoa(len(saved.Channels)))
@@ -259,21 +245,10 @@ func (s *Server) handleAdminPatchSourcesConfig(c *gin.Context) {
 	}
 	req.BackupSources = cleaned
 
-	raw, err := json.Marshal(req)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if writeFailed(c, bootstrap.SaveSourcesConfig(s.db.WithContext(c.Request.Context()), s.cfg, req)) {
 		return
 	}
-	if err := s.db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "key"}},
-		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
-	}).Create(&model.AppSetting{Key: SettingKeySourcesConfig, Value: string(raw)}).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	s.cfg.ApplySourcesConfig(req)
-	s.invalidateSiteSettingsCaches()
+	s.invalidateCommitted(c, cacheScopeSessions)
 	s.writeAuditLog(c, "update_sources_config", "system", strconv.FormatInt(req.TargetUPMID, 10), "up="+req.TargetUPName+", backups="+strconv.Itoa(len(req.BackupSources)))
 	c.JSON(http.StatusOK, s.cfg.SnapshotSourcesConfig())
 }
@@ -426,7 +401,7 @@ func (s *Server) handleAdminPreviewTitleRules(c *gin.Context) {
 			})
 		}
 		if err := q.Find(&videos).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "读取本地样本失败: " + err.Error()})
+			queryFailed(c, err)
 			return
 		}
 		for _, v := range videos {

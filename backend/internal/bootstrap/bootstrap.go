@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/database"
@@ -25,9 +26,10 @@ const (
 
 // Options controls shared runtime assembly for cmd/server, cmd/daily-sync, and cmd/history-sync.
 type Options struct {
-	DotEnvPaths     []string
-	ForceDirectBili bool   // Disable PureDataMode for local CLI sync tasks
-	LogPrefix       string // Optional prefix for cookie restoration log
+	DotEnvPaths      []string
+	ForceVideoRepair bool   // Explicitly recheck video source metadata and unbound recordings
+	ForceDirectBili  bool   // Disable PureDataMode for local CLI sync tasks
+	LogPrefix        string // Optional prefix for cookie restoration log
 }
 
 // Runtime bundles core initialized backend dependencies shared across server and CLI entrypoints.
@@ -38,6 +40,8 @@ type Runtime struct {
 	ConsensusSvc *service.ConsensusService
 	SyncSvc      *service.StreamSyncService
 	CookieFromDB bool
+	Changes      *service.ChangeFeed
+	Shots        *service.VideoshotLoader
 }
 
 // InitRuntime loads configuration, opens the database, restores persisted hot-configured
@@ -57,9 +61,12 @@ func InitRuntime(opts Options) (*Runtime, error) {
 		return nil, err
 	}
 
-	if err = LoadPersistedSourcesConfig(db, cfg); err == nil {
-		err = database.RepairVideoMetadata(db, cfg)
-	}
+	repaired, err := database.ApplyVideoMetadata(db, opts.ForceVideoRepair, func(tx *gorm.DB) (config.SourcesConfig, error) {
+		if err := LoadPersistedSourcesConfig(tx, cfg); err != nil {
+			return config.SourcesConfig{}, err
+		}
+		return cfg.SnapshotSourcesConfig(), nil
+	})
 	if err != nil {
 		if conn, connErr := db.DB(); connErr == nil {
 			_ = conn.Close()
@@ -76,7 +83,14 @@ func InitRuntime(opts Options) (*Runtime, error) {
 	consensusSvc := service.NewConsensusService(db)
 	syncSvc := service.NewStreamSyncService(cfg, db, biliClient, consensusSvc)
 
+	changes := service.NewChangeFeed(db, nil)
+	syncSvc.SetChangeFeed(changes)
+	if repaired {
+		changes.Publish(service.SessionsChanged)
+	}
 	return &Runtime{
+		Changes:      changes,
+		Shots:        service.NewVideoshotLoader(db, biliClient, cfg.PureDataMode),
 		Config:       cfg,
 		DB:           db,
 		BiliClient:   biliClient,
@@ -108,6 +122,26 @@ func LoadPersistedSourcesConfig(db *gorm.DB, cfg *config.Config) error {
 		return errors.New("持久化数据源配置为空")
 	}
 	cfg.ApplySourcesConfig(*sc)
+	return nil
+}
+
+// 串行化同一进程内提交和发布配置，避免较早的请求在较晚的请求之后才发布。
+var sourceSaveMu sync.Mutex
+
+// SaveSourcesConfig 在配置与录像修复一同提交后才更新内存，失败时保留原配置。
+func SaveSourcesConfig(db *gorm.DB, cfg *config.Config, sc config.SourcesConfig) error {
+	raw, err := json.Marshal(sc)
+	if err != nil {
+		return err
+	}
+	sourceSaveMu.Lock()
+	defer sourceSaveMu.Unlock()
+	if _, err := database.ApplyVideoMetadata(db, false, func(tx *gorm.DB) (config.SourcesConfig, error) {
+		return sc, database.SetSetting(tx, SettingKeySourcesConfig, string(raw))
+	}); err != nil {
+		return err
+	}
+	cfg.ApplySourcesConfig(sc)
 	return nil
 }
 

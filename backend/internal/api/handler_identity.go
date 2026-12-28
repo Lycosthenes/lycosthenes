@@ -21,11 +21,6 @@ import (
 	"gorm.io/gorm"
 )
 
-const (
-	SettingKeyAdminToken = "admin_token"
-	SettingKeyIPHashSalt = "ip_hash_salt"
-)
-
 // hashClientIP 对客户端 IP 做加盐 SHA-256（绝不落库明文 IP），用于同 IP 防无痕多开刷票
 func (s *Server) hashClientIP(c *gin.Context) string {
 	ip := strings.TrimSpace(c.ClientIP())

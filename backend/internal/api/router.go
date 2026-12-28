@@ -1,9 +1,7 @@
 package api
 
 import (
-	"crypto/rand"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -13,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"biliup-clip/backend/internal/bootstrap"
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
 	"biliup-clip/backend/internal/pkg/bilibili"
@@ -21,7 +20,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type Server struct {
@@ -30,6 +28,7 @@ type Server struct {
 	bili          *bilibili.Client
 	steam         *steam.Client
 	mediaCache    *service.MediaCacheService
+	shots         *service.VideoshotLoader
 	consensus     *service.ConsensusService
 	feedbackSvc   *service.FeedbackService
 	collabSvc     *service.CollaborationService
@@ -41,80 +40,42 @@ type Server struct {
 	respCache     *responseCache
 	randomPool    *randomClipPoolCache
 	sessionsCache *sessionsSnapshotCache
+	sessionHits   requestTimes
+	sessionMisses requestTimes
+	recentTasks   *snapshotCache[service.RecentTasks]
 	adminToken    string
 	ipHashSalt    string
 	startedAt     time.Time
 }
 
-func loadOrGenerateSetting(db *gorm.DB, key, envVal, prefix string) (string, bool) {
-	if v := strings.TrimSpace(envVal); v != "" {
-		return v, false
-	}
-	var s model.AppSetting
-	if err := db.Where("key = ?", key).First(&s).Error; err == nil && strings.TrimSpace(s.Value) != "" {
-		return strings.TrimSpace(s.Value), false
-	}
-	buf := make([]byte, 16)
-	_, _ = rand.Read(buf)
-	gen := prefix + hex.EncodeToString(buf)
-	_ = db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "key"}},
-		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
-	}).Create(&model.AppSetting{Key: key, Value: gen}).Error
-	return gen, true
-}
-
-func NewServer(
-	cfg *config.Config,
-	db *gorm.DB,
-	bili *bilibili.Client,
-	steamClient *steam.Client,
-	mediaCache *service.MediaCacheService,
-	consensus *service.ConsensusService,
-	syncSvc *service.StreamSyncService,
-	aiSvc *service.AIAutoTagService,
-) *Server {
-	adminToken, adminCreated := loadOrGenerateSetting(db, SettingKeyAdminToken, cfg.AdminToken, "bclip-admin-")
-	ipSalt, _ := loadOrGenerateSetting(db, SettingKeyIPHashSalt, cfg.IPHashSalt, "salt-")
-	if adminCreated {
-		log.Printf("🔑 [Admin] 已自动生成并持久化本地管理员密钥（可在 .env 中通过 ADMIN_TOKEN 覆盖）: %s", adminToken)
-	}
+// NewServer 只接收已初始化的服务，构造路由不访问数据库或启动任务。
+func NewServer(app *bootstrap.Application) *Server {
 	srv := &Server{
-		cfg:           cfg,
-		db:            db,
-		bili:          bili,
-		steam:         steamClient,
-		mediaCache:    mediaCache,
-		consensus:     consensus,
-		feedbackSvc:   service.NewFeedbackService(db, consensus),
-		collabSvc:     service.NewCollaborationService(db),
-		syncSvc:       syncSvc,
-		aiSvc:         aiSvc,
-		alertSvc:      service.NewAlertService(db),
+		cfg:           app.Config,
+		db:            app.DB,
+		bili:          app.BiliClient,
+		steam:         app.Steam,
+		mediaCache:    app.MediaCache,
+		shots:         app.Shots,
+		consensus:     app.ConsensusSvc,
+		feedbackSvc:   app.Feedback,
+		collabSvc:     app.Collaboration,
+		syncSvc:       app.SyncSvc,
+		aiSvc:         app.AI,
+		alertSvc:      app.Alerts,
+		changes:       app.Changes,
 		limiter:       newIPRateLimiter(60, time.Minute),
 		respCache:     newResponseCache(),
 		randomPool:    newRandomClipPoolCache(),
 		sessionsCache: newSessionsSnapshotCache(),
-		adminToken:    adminToken,
-		ipHashSalt:    ipSalt,
+		recentTasks:   &snapshotCache[service.RecentTasks]{fresh: func(tasks *service.RecentTasks) bool { return time.Since(tasks.AsOf) < 30*time.Second }},
+		adminToken:    app.AdminToken,
+		ipHashSalt:    app.IPHashSalt,
 		startedAt:     time.Now(),
 	}
-	srv.changes = service.NewChangeFeed(db, srv.onChange)
+	srv.changes.SetHandler(srv.onChange)
 	srv.respCache.OnInvalidate(srv.randomPool.Invalidate)
 	srv.respCache.OnInvalidate(srv.sessionsCache.Invalidate)
-	if aiSvc != nil {
-		aiSvc.SetChangeFeed(srv.changes)
-		aiSvc.SetLoadShotFunc(srv.loadOrFetchPartVideoshot)
-		aiSvc.SetAlertService(srv.alertSvc)
-	}
-	if syncSvc != nil {
-		syncSvc.SetChangeFeed(srv.changes)
-		syncSvc.SetAlertService(srv.alertSvc)
-		syncSvc.SetAIAutoTagService(aiSvc)
-	}
-	if n := srv.backfillManualCoveredDrafts(); n > 0 {
-		log.Printf("🧹 [Unconfirmed] 启动同步消解 %d 条已被人工切片覆盖的历史未知游戏草稿", n)
-	}
 	return srv
 }
 

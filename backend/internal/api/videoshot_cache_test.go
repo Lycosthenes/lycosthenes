@@ -10,6 +10,7 @@ import (
 
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
+	"biliup-clip/backend/internal/service"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -39,6 +40,7 @@ func TestHandleCacheVideoShotsValidationAndPersistence(t *testing.T) {
 	srv := &Server{
 		cfg:       &config.Config{PureDataMode: true},
 		db:        db,
+		shots:     service.NewVideoshotLoader(db, nil, true),
 		limiter:   newIPRateLimiter(60, time.Minute),
 		respCache: newResponseCache(),
 	}

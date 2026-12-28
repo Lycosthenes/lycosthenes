@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -506,7 +508,7 @@ func (s *Server) handleAdminResolveConflict(c *gin.Context) {
 		if req.KeepUUID != "" {
 			var kept model.Segment
 			if err := tx.Where("uuid = ?", req.KeepUUID).First(&kept).Error; err != nil {
-				return fmt.Errorf("保留的片段不存在")
+				return err
 			}
 			affectedSessions[kept.SessionID] = true
 			if req.LockKept && !kept.Locked {
@@ -517,7 +519,9 @@ func (s *Server) handleAdminResolveConflict(c *gin.Context) {
 		}
 		if len(cleanDel) > 0 {
 			var delSegs []model.Segment
-			tx.Where("uuid IN ?", cleanDel).Find(&delSegs)
+			if err := tx.Select("session_id").Where("uuid IN ?", cleanDel).Find(&delSegs).Error; err != nil {
+				return err
+			}
 			for _, sg := range delSegs {
 				affectedSessions[sg.SessionID] = true
 			}
@@ -527,15 +531,17 @@ func (s *Server) handleAdminResolveConflict(c *gin.Context) {
 			}
 			deletedCount = res.RowsAffected
 		}
-		return nil
+		return service.NewCollaborationService(tx).SyncManualCoveredDrafts(slices.Collect(maps.Keys(affectedSessions))...)
 	})
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "保留的片段不存在"})
+		return
+	}
+	if segmentWriteFailed(c, err) {
 		return
 	}
 	for sid := range affectedSessions {
 		s.consensus.InvalidateSession(sid)
-		s.syncManualCoveredDraftsForSession(sid)
 	}
 	s.invalidateCommitted(c, cacheScopeAll)
 	s.writeAuditLog(c, "resolve_conflict", "segment", req.KeepUUID, fmt.Sprintf("lock=%v soft_deleted=%d", req.LockKept, deletedCount))
@@ -617,16 +623,27 @@ func (s *Server) handleAdminListTrashSegments(c *gin.Context) {
 func (s *Server) handleAdminRestoreSegment(c *gin.Context) {
 	segUUID := strings.TrimSpace(c.Param("uuid"))
 	var seg model.Segment
-	if err := s.db.Unscoped().Where("uuid = ? AND deleted_at IS NOT NULL", segUUID).First(&seg).Error; err != nil {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().Where("uuid = ? AND deleted_at IS NOT NULL", segUUID).First(&seg).Error; err != nil {
+			return err
+		}
+		res := tx.Unscoped().Model(&model.Segment{}).Where("uuid = ? AND deleted_at IS NOT NULL", seg.UUID).Update("deleted_at", nil)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return service.NewCollaborationService(tx).SyncManualCoveredDrafts(seg.SessionID)
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "回收站中未找到该片段"})
 		return
 	}
-	if err := s.db.Unscoped().Model(&model.Segment{}).Where("uuid = ?", seg.UUID).Update("deleted_at", nil).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if segmentWriteFailed(c, err) {
 		return
 	}
 	s.consensus.InvalidateSession(seg.SessionID)
-	s.syncManualCoveredDraftsForSession(seg.SessionID)
 	s.invalidateCommitted(c, cacheScopeAll)
 	s.writeAuditLog(c, "restore_segment", "segment", seg.UUID, seg.BVID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "uuid": seg.UUID})
@@ -683,56 +700,50 @@ func (s *Server) handleAdminBatchSegments(c *gin.Context) {
 		}
 	}
 
-	var segs []model.Segment
-	s.db.Where("uuid IN ?", req.UUIDs).Find(&segs)
-	if len(segs) == 0 {
+	errUnsupported := errors.New("不支持的批量操作")
+	var affectedSessions []uint
+	var affected int64
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Segment{}).Where("uuid IN ?", req.UUIDs).
+			Distinct("session_id").Pluck("session_id", &affectedSessions).Error; err != nil {
+			return err
+		}
+		if len(affectedSessions) == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		q := tx.Model(&model.Segment{}).Where("uuid IN ?", req.UUIDs)
+		var res *gorm.DB
+		switch req.Action {
+		case "lock", "unlock":
+			res = q.Update("locked", req.Action == "lock")
+		case "shadow_hide", "shadow_show":
+			res = q.Update("shadow_hidden", req.Action == "shadow_hide")
+		case "delete":
+			res = q.Delete(&model.Segment{})
+		case "set_game":
+			res = q.Update("game_id", req.GameID)
+		default:
+			return errUnsupported
+		}
+		if res.Error != nil {
+			return res.Error
+		}
+		affected = res.RowsAffected
+		return service.NewCollaborationService(tx).SyncManualCoveredDrafts(affectedSessions...)
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到匹配的片段"})
 		return
 	}
-
-	affectedSessions := make(map[uint]bool)
-	for _, sg := range segs {
-		affectedSessions[sg.SessionID] = true
-	}
-
-	var affected int64
-	err := s.db.Transaction(func(tx *gorm.DB) error {
-		switch req.Action {
-		case "lock":
-			res := tx.Model(&model.Segment{}).Where("uuid IN ?", req.UUIDs).Update("locked", true)
-			affected = res.RowsAffected
-			return res.Error
-		case "unlock":
-			res := tx.Model(&model.Segment{}).Where("uuid IN ?", req.UUIDs).Update("locked", false)
-			affected = res.RowsAffected
-			return res.Error
-		case "shadow_hide":
-			res := tx.Model(&model.Segment{}).Where("uuid IN ?", req.UUIDs).Update("shadow_hidden", true)
-			affected = res.RowsAffected
-			return res.Error
-		case "shadow_show":
-			res := tx.Model(&model.Segment{}).Where("uuid IN ?", req.UUIDs).Update("shadow_hidden", false)
-			affected = res.RowsAffected
-			return res.Error
-		case "delete":
-			res := tx.Where("uuid IN ?", req.UUIDs).Delete(&model.Segment{})
-			affected = res.RowsAffected
-			return res.Error
-		case "set_game":
-			res := tx.Model(&model.Segment{}).Where("uuid IN ?", req.UUIDs).Update("game_id", req.GameID)
-			affected = res.RowsAffected
-			return res.Error
-		default:
-			return fmt.Errorf("不支持的批量操作: %s", req.Action)
-		}
-	})
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if errors.Is(err, errUnsupported) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error() + ": " + req.Action})
 		return
 	}
-	for sid := range affectedSessions {
+	if segmentWriteFailed(c, err) {
+		return
+	}
+	for _, sid := range affectedSessions {
 		s.consensus.InvalidateSession(sid)
-		s.syncManualCoveredDraftsForSession(sid)
 	}
 	s.invalidateCommitted(c, cacheScopeAll)
 	s.writeAuditLog(c, "batch_segments", "segment", req.Action, fmt.Sprintf("affected=%d game_id=%d", affected, req.GameID))

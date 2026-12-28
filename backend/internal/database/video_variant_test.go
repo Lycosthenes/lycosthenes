@@ -28,10 +28,14 @@ func TestStartupPreservesRecordingVariants(t *testing.T) {
 	if err := db.Create(&videos).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := fixVideoSourceOwnership(db, &config.Config{
+	policy, err := newVideoPolicy(config.SourcesConfig{
 		TargetUPMID:   1,
 		BackupSources: []config.BackupSourceConfig{{MID: 3, VariantMode: "default_clean"}},
-	}); err != nil {
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixVideoSourceOwnership(db, videoPolicy{}, policy, false); err != nil {
 		t.Fatal(err)
 	}
 	for i, want := range []string{model.VariantClean, model.VariantDanmaku, model.VariantClean, model.VariantClean, model.VariantDanmaku} {

@@ -61,7 +61,7 @@ func setupCollabTestServer(t *testing.T) (*Server, model.StreamSession, model.Ga
 		PureDataMode: true,
 	}
 	consensus := service.NewConsensusService(db)
-	srv := NewServer(cfg, db, nil, nil, nil, consensus, nil, nil)
+	srv := newTestServer(cfg, db, consensus, nil)
 	return srv, sess, g1, g2
 }
 

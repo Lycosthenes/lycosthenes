@@ -26,7 +26,7 @@ func setupTelemetryTestServer(t *testing.T) *Server {
 		t.Fatalf("migrate: %v", err)
 	}
 	cfg := &config.Config{AdminToken: "test-admin-token"}
-	return NewServer(cfg, db, nil, nil, nil, nil, nil, nil)
+	return newTestServer(cfg, db, nil, nil)
 }
 
 func TestUIPreferenceTelemetryDedupAndIsolation(t *testing.T) {

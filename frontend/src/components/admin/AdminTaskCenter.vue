@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AdminTaskDiagnostics from './AdminTaskDiagnostics.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Activity,
@@ -678,6 +679,8 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <AdminTaskDiagnostics v-if="overview?.diagnostics" :stats="overview.diagnostics" />
 
     <!-- 批量入队折叠表单 -->
     <div

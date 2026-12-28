@@ -51,7 +51,7 @@ func TestConfirmFeedbackAtomicAndIdempotent(t *testing.T) {
 
 func TestProposeFeedbackFixAtomic(t *testing.T) {
 	svc, db, session := newFeedbackServiceTest(t)
-	if err := db.AutoMigrate(&model.SegmentVote{}); err != nil {
+	if err := db.AutoMigrate(&model.SegmentVote{}, &model.UnconfirmedRequest{}); err != nil {
 		t.Fatal(err)
 	}
 	target := model.Segment{UUID: "target", SessionID: session.ID, StartTime: 10, EndTime: 200, GameID: 1, Score: 6, SubmitterID: "owner"}

@@ -70,6 +70,11 @@ type taskAIJobRow struct {
 
 // GET /api/v1/admin/tasks/overview — 任务中心总览：AI 队列状态、同步器实时状态、今日用量、近 24h 统计
 func (s *Server) handleAdminTasksOverview(c *gin.Context) {
+	setPrivateNoStore(c)
+	diagnostics, err := s.diagnostics(c.Request.Context())
+	if queryFailed(c, err) {
+		return
+	}
 	var queueState service.AIQueueState
 	var quotaSnap *service.AIQuotaSnapshot
 	var aiStatus service.AIStatusInfo
@@ -85,7 +90,10 @@ func (s *Server) handleAdminTasksOverview(c *gin.Context) {
 	if s.syncSvc != nil {
 		st := s.syncSvc.GetStatus()
 		syncStatus = &st
-		recentSyncRuns = s.syncSvc.ListSyncTaskRuns(30)
+		recentSyncRuns, err = s.syncSvc.ListSyncTaskRuns(30)
+		if queryFailed(c, err) {
+			return
+		}
 	}
 
 	var unackedAlerts int64
@@ -94,6 +102,7 @@ func (s *Server) handleAdminTasksOverview(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
+		"diagnostics":    diagnostics,
 		"ai_status":      aiStatus,
 		"ai_queue":       queueState,
 		"ai_quota":       quotaSnap,
@@ -116,7 +125,8 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 		limit = 80
 	}
 
-	tx := s.db.Model(&model.AIAnalysisJob{})
+	db := s.db.WithContext(c.Request.Context())
+	tx := db.Model(&model.AIAnalysisJob{})
 	if groupMode == "session" {
 		tx = tx.Scopes(service.LatestAIAttempts)
 	}
@@ -129,9 +139,11 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 
 	var jobs []model.AIAnalysisJob
 	// 优先把 running 与 queued 排在最前面，其余按最新 ID 倒序
-	tx.Order("CASE WHEN status = 'running' THEN 0 WHEN status = 'queued' THEN 1 ELSE 2 END ASC, id DESC").
-		Limit(limit * 2).
-		Find(&jobs)
+	if queryFailed(c, tx.Order("CASE WHEN status = 'running' THEN 0 WHEN status = 'queued' THEN 1 ELSE 2 END ASC, id DESC").
+		Limit(limit*2).
+		Find(&jobs).Error) {
+		return
+	}
 
 	sessIDs := make([]uint, 0, len(jobs))
 	seenSID := make(map[uint]bool, len(jobs))
@@ -144,7 +156,9 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 	sessMap := make(map[uint]model.StreamSession, len(sessIDs))
 	if len(sessIDs) > 0 {
 		var sessions []model.StreamSession
-		s.db.Where("id IN ?", sessIDs).Find(&sessions)
+		if queryFailed(c, db.Where("id IN ?", sessIDs).Find(&sessions).Error) {
+			return
+		}
 		for _, ss := range sessions {
 			sessMap[ss.ID] = ss
 		}
@@ -185,7 +199,9 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 	latestBySession := make(map[uint]*model.AIAnalysisJob, len(selectedSIDs))
 	if len(selectedSIDs) > 0 {
 		var allHist []model.AIAnalysisJob
-		s.db.Where("session_id IN ?", selectedSIDs).Order("id ASC").Find(&allHist)
+		if queryFailed(c, db.Where("session_id IN ?", selectedSIDs).Order("id ASC").Find(&allHist).Error) {
+			return
+		}
 		for i := range allHist {
 			hj := &allHist[i]
 			// 迁移时取消的重复记录保留在历史中，不取代实际任务，也不作为旧重试的前驱。
@@ -425,13 +441,14 @@ func (s *Server) handleAdminGetAIJobDrafts(c *gin.Context) {
 		return
 	}
 	var job model.AIAnalysisJob
-	if err := s.db.First(&job, uint(id)).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该 AI 任务"})
+	if recordFailed(c, s.db.WithContext(c.Request.Context()).First(&job, uint(id)).Error, "未找到该 AI 任务") {
 		return
 	}
 	var drafts []model.AIDraftSegment
 	if strings.TrimSpace(job.DraftsJSON) != "" {
-		_ = json.Unmarshal([]byte(job.DraftsJSON), &drafts)
+		if queryFailed(c, json.Unmarshal([]byte(job.DraftsJSON), &drafts)) {
+			return
+		}
 	}
 	if drafts == nil {
 		drafts = []model.AIDraftSegment{}
@@ -453,8 +470,12 @@ func (s *Server) handleAdminListSyncTaskRuns(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"items": []model.SyncTaskRun{}})
 		return
 	}
+	runs, err := s.syncSvc.ListSyncTaskRuns(limit)
+	if queryFailed(c, err) {
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"items":  s.syncSvc.ListSyncTaskRuns(limit),
+		"items":  runs,
 		"status": s.syncSvc.GetStatus(),
 	})
 }

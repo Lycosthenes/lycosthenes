@@ -14,7 +14,6 @@ import (
 
 	"biliup-clip/backend/internal/api"
 	"biliup-clip/backend/internal/bootstrap"
-	"biliup-clip/backend/internal/pkg/steam"
 	"biliup-clip/backend/internal/service"
 )
 
@@ -27,23 +26,17 @@ func main() {
 	}
 	cfg := rt.Config
 	db := rt.DB
-	biliClient := rt.BiliClient
-	consensusSvc := rt.ConsensusSvc
 	syncSvc := rt.SyncSvc
 	if rt.CookieFromDB {
 		log.Println("🔐 [BiliAuth] 已从本地数据库恢复已保存的 B站登录 Cookie")
 	}
 
-	steamClient := steam.NewClient()
-
-	mediaCache, err := service.NewMediaCacheService(cfg.CacheDir, biliClient)
+	app, err := bootstrap.NewApplication(rt)
 	if err != nil {
-		log.Fatalf("Failed to initialize media cache: %v", err)
+		log.Fatalf("Failed to initialize application: %v", err)
 	}
-
-	aiSvc := service.NewAIAutoTagService(cfg, db, steamClient, mediaCache, consensusSvc)
-
-	srv := api.NewServer(cfg, db, biliClient, steamClient, mediaCache, consensusSvc, syncSvc, aiSvc)
+	aiSvc := app.AI
+	srv := api.NewServer(app)
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()

@@ -32,6 +32,7 @@ func TestSegmentTrustBoundaryIgnoresClientVideoMeta(t *testing.T) {
 		&model.Segment{},
 		&model.SegmentVote{},
 		&model.AIAnalysisJob{},
+		&model.UnconfirmedRequest{},
 		&model.AuditLog{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -46,7 +47,7 @@ func TestSegmentTrustBoundaryIgnoresClientVideoMeta(t *testing.T) {
 	}
 	consensus := service.NewConsensusService(db)
 	syncSvc := service.NewStreamSyncService(cfg, db, nil, consensus)
-	srv := NewServer(cfg, db, nil, nil, nil, consensus, syncSvc, nil)
+	srv := newTestServer(cfg, db, consensus, syncSvc)
 	router := srv.RouterWithMode(false)
 
 	game := model.Game{Type: model.GameTypeSteam, Name: "Path of Exile 2", Color: "#ef4444"}

@@ -115,7 +115,7 @@ func TestAnnualReportAndContributorLeaderboard(t *testing.T) {
 	})
 
 	cfg := &config.Config{SQLitePath: ":memory:"}
-	srv := NewServer(cfg, db, nil, nil, nil, service.NewConsensusService(db), nil, nil)
+	srv := newTestServer(cfg, db, service.NewConsensusService(db), nil)
 	r := srv.RouterWithMode(false) // public port :8080 mode
 
 	// 1. Test /api/v1/annual-report

@@ -12,7 +12,6 @@ import (
 	"biliup-clip/backend/internal/pkg/bilibili"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // ReconcileOpts 控制 L2（近 N 天中窗口对账）与 L3（全量列表与分P对账）行为
@@ -369,16 +368,6 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 	res.DurationSec = int(time.Since(startedAt).Seconds())
 	now := time.Now()
 
-	s.stateMu.Lock()
-	s.lastReconcileResult = res
-	if scope == "full" && !res.AbortedByRisk && len(res.Errors) == 0 {
-		s.lastFullReconcileAt = &now
-	}
-	if len(res.Errors) > 0 {
-		s.lastError = strings.Join(res.Errors, "; ")
-	}
-	s.stateMu.Unlock()
-
 	recSummary := fmt.Sprintf("扫描 %d 页/%d 条 · 新收录 +%d · 补分P %d · 异常自愈 %d",
 		res.PagesFetched, res.ScannedItems, res.ImportedVideos, res.UpdatedParts, res.AnomalyFixed)
 	recStatus := "done"
@@ -389,17 +378,14 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 			recErr = "触发 B站风控提前退避 (-352/412)"
 		}
 	}
-	s.finishSyncTaskRun(taskRun, recStatus, recSummary, res.ImportedVideos, res.UpdatedParts+res.AnomalyFixed, res.ScannedItems, recErr)
-
-	if scope == "full" && !res.AbortedByRisk && len(res.Errors) == 0 {
-		_ = s.db.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "key"}},
-			DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
-		}).Create(&model.AppSetting{
-			Key:   settingLastFullReconcileAt,
-			Value: now.UTC().Format(time.RFC3339),
-		}).Error
+	finishErr := s.finishSyncTaskRun(taskRun, recStatus, recSummary, res.ImportedVideos, res.UpdatedParts+res.AnomalyFixed, res.ScannedItems, recErr)
+	if finishErr != nil {
+		res.Errors = append(res.Errors, finishErr.Error())
 	}
+	s.stateMu.Lock()
+	s.lastReconcileResult = res
+	s.lastError = strings.Join(res.Errors, "; ")
+	s.stateMu.Unlock()
 
 	if res.AbortedByRisk && s.alerts != nil {
 		s.alerts.EmitAlert(context.Background(), AlertInput{
@@ -412,7 +398,7 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 		})
 	}
 
-	return res, nil
+	return res, finishErr
 }
 
 // fixDurationMismatchAnomalies 定向自愈同场官方与第三方时长差超阈值的可疑未锁定视频（如历史直播中途截断快照）
@@ -430,10 +416,11 @@ func (s *StreamSyncService) fixDurationMismatchAnomalies(
 	}
 	cutoff := time.Now().In(cstLocation).AddDate(0, 0, -lookbackDays).Format("2006-01-02")
 	var sessions []model.StreamSession
-	if err := s.db.Preload("Videos").
+	if err := s.db.WithContext(ctx).Preload("Videos").
 		Where("stream_date >= ?", cutoff).
 		Order("stream_date DESC, id DESC").
 		Find(&sessions).Error; err != nil {
+		res.Errors = append(res.Errors, fmt.Sprintf("查询异常时长场次: %v", err))
 		return
 	}
 
@@ -481,26 +468,19 @@ func (s *StreamSyncService) fixDurationMismatchAnomalies(
 			}
 		}
 		res.AnomalyChecked++
-		var prevParts int64
-		s.db.Model(&model.VideoPart{}).Where("video_id = ?", v.ID).Count(&prevParts)
-		prevDur := v.Duration
-
-		up, err := s.UpsertVideoByBVID(ctx, v.BVID, UpsertVideoOpts{
-			SourceType:      v.SourceType,
-			SessionID:       v.SessionID,
-			PreserveSession: true,
-		})
+		up, prevParts, err := s.refreshExistingVideo(ctx, v)
 		if err != nil {
 			if isBiliRiskControlErr(err) {
 				res.AbortedByRisk = true
 				res.Errors = append(res.Errors, fmt.Sprintf("异常自愈触发风控中止 (%s): %v", v.BVID, err))
 				break
 			}
+			res.Errors = append(res.Errors, fmt.Sprintf("异常自愈失败 (%s): %v", v.BVID, err))
 			continue
 		}
-		if len(up.Parts) > int(prevParts) || up.Duration > prevDur+30 {
+		if len(up.Parts) > prevParts || up.Duration > v.Duration+30 {
 			res.AnomalyFixed++
-			appendDetail(fmt.Sprintf("🩺自愈 %s (s%d): %dP→%dP, %ds→%ds", v.BVID, v.SessionID, prevParts, len(up.Parts), prevDur, up.Duration))
+			appendDetail(fmt.Sprintf("🩺自愈 %s (s%d): %dP→%dP, %ds→%ds", v.BVID, v.SessionID, prevParts, len(up.Parts), v.Duration, up.Duration))
 		}
 	}
 }

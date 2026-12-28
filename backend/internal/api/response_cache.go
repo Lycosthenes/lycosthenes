@@ -49,17 +49,18 @@ func newResponseCache() *responseCache {
 }
 
 type CacheStats struct {
-	Hits                    uint64 `json:"hits"`
-	Misses                  uint64 `json:"misses"`
-	Evictions               uint64 `json:"evictions"`
-	Entries                 int    `json:"entries"`
-	Bytes                   int    `json:"bytes"`
-	MaxEntries              int    `json:"max_entries"`
-	MaxBytes                int    `json:"max_bytes"`
-	SessionBuilds           uint64 `json:"session_builds"`
-	SessionBuildFailures    uint64 `json:"session_build_failures"`
-	RandomPoolBuilds        uint64 `json:"random_pool_builds"`
-	RandomPoolBuildFailures uint64 `json:"random_pool_build_failures"`
+	HitRate                 *float64 `json:"hit_rate"`
+	Hits                    uint64   `json:"hits"`
+	Misses                  uint64   `json:"misses"`
+	Evictions               uint64   `json:"evictions"`
+	Entries                 int      `json:"entries"`
+	Bytes                   int      `json:"bytes"`
+	MaxEntries              int      `json:"max_entries"`
+	MaxBytes                int      `json:"max_bytes"`
+	SessionBuilds           uint64   `json:"session_builds"`
+	SessionBuildFailures    uint64   `json:"session_build_failures"`
+	RandomPoolBuilds        uint64   `json:"random_pool_builds"`
+	RandomPoolBuildFailures uint64   `json:"random_pool_build_failures"`
 }
 
 func (s *Server) CacheStats() CacheStats {
@@ -67,6 +68,10 @@ func (s *Server) CacheStats() CacheStats {
 	if rc := s.respCache; rc != nil {
 		rc.mu.Lock()
 		stats.Hits, stats.Misses, stats.Evictions = rc.hits, rc.misses, rc.evictions
+		if total := stats.Hits + stats.Misses; total > 0 {
+			rate := float64(stats.Hits) / float64(total)
+			stats.HitRate = &rate
+		}
 		stats.Entries, stats.Bytes = len(rc.entries), rc.bytes
 		stats.MaxEntries, stats.MaxBytes = rc.maxEntries, rc.maxBytes
 		rc.mu.Unlock()
