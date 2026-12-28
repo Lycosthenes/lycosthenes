@@ -105,11 +105,7 @@ func restoreClaimedAIDraft(tx *gorm.DB, claim model.UnconfirmedClaimLog) error {
 		d.Status = "pending"
 		d.AdoptedSegmentUUID = ""
 		d.Evidence = "管理员已撤回错误众包认领，等待重新识别"
-		raw, err := json.Marshal(drafts)
-		if err != nil {
-			return err
-		}
-		return tx.Model(&job).Update("drafts_json", string(raw)).Error
+		return NewCollaborationService(tx).UpdateDrafts(job, drafts)
 	}
 	return nil
 }

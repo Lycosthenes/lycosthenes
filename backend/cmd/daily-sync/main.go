@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"flag"
 	"log"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"biliup-clip/backend/internal/bootstrap"
@@ -36,7 +38,9 @@ func main() {
 	if *fullReconcile {
 		timeout = 30 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	root, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(root, timeout)
 	defer cancel()
 
 	// Step 1 (L1): 增量同步最新官方 + 第三方录播（附带免费 medialist 分P Diff）
@@ -54,6 +58,9 @@ func main() {
 			res.NewSessions, res.ImportedOfficial, res.ImportedBackup, res.UpdatedParts, res.SkippedShort)
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	// Step 2 (L2 / L3): 中窗口或全量列表与分P Diff 对账 + 异常时长自愈
 	if *fullReconcile {
 		log.Printf("[daily-sync] Step 2 (L3): running FULL medialist & video_parts reconciliation...")
@@ -84,6 +91,9 @@ func main() {
 		}
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	// Step 3: 为最新同步场次预热 video_parts.videoshot_json 元数据（不下载图片），供公网工作台与离线 vision-tagger 使用
 	if *cacheShots && *count > 0 {
 		var recentSessions []model.StreamSession
@@ -104,7 +114,11 @@ func main() {
 						db.Model(&model.VideoPart{}).Where("id = ?", part.ID).Update("videoshot_json", string(raw))
 						cachedParts++
 					}
-					time.Sleep(200 * time.Millisecond)
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(200 * time.Millisecond):
+					}
 				}
 			}
 		}

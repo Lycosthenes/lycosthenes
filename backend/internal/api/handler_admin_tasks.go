@@ -118,8 +118,7 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 
 	tx := s.db.Model(&model.AIAnalysisJob{})
 	if groupMode == "session" {
-		// 默认按场次收敛：每个场次仅以最新一条任务作为主卡片，历史重试折叠在卡片内部
-		tx = tx.Where("id IN (SELECT MAX(id) FROM ai_analysis_jobs GROUP BY session_id)")
+		tx = tx.Scopes(service.LatestAIAttempts)
 	}
 	switch status {
 	case "active":
@@ -181,22 +180,24 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 	}
 
 	// 一次性加载入选场次的完整尝试序列，计算历史折叠列表、准确尝试序号以及平铺视图下的被取代关系
-	sessJobsAsc := make(map[uint][]model.AIAnalysisJob, len(selectedSIDs))
-	attemptByJobID := make(map[uint]int)
+	sessJobsAsc := make(map[uint][]*model.AIAnalysisJob, len(selectedSIDs))
+	attempts := make(map[uint]*model.AIAnalysisJob)
+	latestBySession := make(map[uint]*model.AIAnalysisJob, len(selectedSIDs))
 	if len(selectedSIDs) > 0 {
 		var allHist []model.AIAnalysisJob
 		s.db.Where("session_id IN ?", selectedSIDs).Order("id ASC").Find(&allHist)
-		for _, hj := range allHist {
-			sessJobsAsc[hj.SessionID] = append(sessJobsAsc[hj.SessionID], hj)
-		}
-		for _, list := range sessJobsAsc {
-			for idx, hj := range list {
-				att := hj.Attempt
-				if att < idx+1 {
-					att = idx + 1
+		for i := range allHist {
+			hj := &allHist[i]
+			// 迁移时取消的重复记录保留在历史中，不取代实际任务，也不作为旧重试的前驱。
+			if hj.ErrorKind != service.AIErrorDuplicate {
+				if prev := latestBySession[hj.SessionID]; prev != nil && hj.Trigger == "retry" && hj.RetryOfJobID == 0 {
+					hj.RetryOfJobID = prev.ID
 				}
-				attemptByJobID[hj.ID] = att
+				latestBySession[hj.SessionID] = hj
 			}
+			sessJobsAsc[hj.SessionID] = append(sessJobsAsc[hj.SessionID], hj)
+			hj.Attempt = max(hj.Attempt, len(sessJobsAsc[hj.SessionID]))
+			attempts[hj.ID] = hj
 		}
 	}
 
@@ -204,11 +205,9 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 	for _, j := range selectedJobs {
 		ss := sessMap[j.SessionID]
 		draftsCount := strings.Count(j.DraftsJSON, `"start_time"`)
-		effAttempt := attemptByJobID[j.ID]
-		if effAttempt <= 0 {
-			effAttempt = 1
+		if attempt := attempts[j.ID]; attempt != nil {
+			j.Attempt, j.RetryOfJobID = attempt.Attempt, attempt.RetryOfJobID
 		}
-		retryOf := j.RetryOfJobID
 
 		row := taskAIJobRow{
 			ID:             j.ID,
@@ -222,8 +221,8 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 			Stage:          j.Stage,
 			Progress:       j.Progress,
 			Trigger:        j.Trigger,
-			RetryOfJobID:   retryOf,
-			Attempt:        effAttempt,
+			RetryOfJobID:   j.RetryOfJobID,
+			Attempt:        max(1, j.Attempt),
 			Summary:        j.Summary,
 			DraftsCount:    draftsCount,
 			FramesAnalyzed: j.FramesAnalyzed,
@@ -247,13 +246,9 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 					if hj.ID == j.ID {
 						continue
 					}
-					hAtt := attemptByJobID[hj.ID]
-					if hAtt <= 0 {
-						hAtt = 1
-					}
 					hist = append(hist, taskAIJobAttempt{
 						ID:            hj.ID,
-						Attempt:       hAtt,
+						Attempt:       hj.Attempt,
 						RetryOfJobID:  hj.RetryOfJobID,
 						BVID:          hj.BVID,
 						Provider:      hj.Provider,
@@ -275,27 +270,10 @@ func (s *Server) handleAdminListTaskAIJobs(c *gin.Context) {
 					})
 				}
 				row.History = hist
-				// 兼容历史旧数据：若此前 retry 时尚未记录 retry_of_job_id，自动补齐上一条 ID
-				if row.RetryOfJobID == 0 && row.Trigger == "retry" && len(hist) > 0 {
-					row.RetryOfJobID = hist[0].ID
-				}
 			}
-		} else if len(allList) > 1 {
-			// 平铺模式下，标记旧记录是否已被同场次更新的任务取代
-			latest := allList[len(allList)-1]
-			if latest.ID > j.ID {
-				row.SupersededBy = latest.ID
-				row.SupersededStatus = latest.Status
-			}
-			// 同样为旧数据兜底补齐前驱 retry_of_job_id
-			if row.RetryOfJobID == 0 && row.Trigger == "retry" {
-				for i := len(allList) - 1; i >= 0; i-- {
-					if allList[i].ID < j.ID {
-						row.RetryOfJobID = allList[i].ID
-						break
-					}
-				}
-			}
+		} else if latest := latestBySession[j.SessionID]; latest != nil && latest.ID != j.ID {
+			row.SupersededBy = latest.ID
+			row.SupersededStatus = latest.Status
 		}
 
 		rows = append(rows, row)
@@ -351,7 +329,11 @@ func (s *Server) handleAdminSetAIQueuePause(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	state := s.aiSvc.SetQueuePaused(req.Paused)
+	state, err := s.aiSvc.SetQueuePaused(req.Paused)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	s.writeAuditLog(c, "set_ai_queue_pause", "ai_queue", strconv.FormatBool(req.Paused), fmt.Sprintf("paused=%v", req.Paused))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "queue": state})
 }

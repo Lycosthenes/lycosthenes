@@ -1678,7 +1678,9 @@ function copyCurrentVideoCommentTimeline() {
           >
             <Loader2 v-if="isAIRunning" class="w-3.5 h-3.5 animate-spin" />
             <Bot v-else class="w-3.5 h-3.5" />
-            <span v-if="isAIRunning">分析中 {{ aiJob?.progress || 10 }}%</span>
+            <span v-if="startingAI">提交中</span>
+            <span v-else-if="aiJob?.status === 'queued'">AI 排队中</span>
+            <span v-else-if="aiJob?.status === 'running'">分析中 {{ aiJob.progress }}%</span>
             <span v-else>AI 分析</span>
           </button>
 

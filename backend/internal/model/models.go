@@ -266,10 +266,10 @@ type AIDraftSegment struct {
 // AIAnalysisJob 记录每场直播的 AI 视觉分析任务、阶段进度与草稿建议
 type AIAnalysisJob struct {
 	ID             uint             `gorm:"column:id;primaryKey" json:"id"`
-	SessionID      uint             `gorm:"column:session_id;index;not null" json:"session_id"`
+	SessionID      uint             `gorm:"column:session_id;index;not null;uniqueIndex:idx_ai_active_session,where:status = 'queued' OR status = 'running'" json:"session_id"`
 	BVID           string           `gorm:"column:bvid;size:32" json:"bvid"`
 	Provider       string           `gorm:"column:provider;index;size:32" json:"provider,omitempty"` // openai | anthropic | external
-	Status         string           `gorm:"column:status;index;size:24;not null" json:"status"`      // running | done | failed
+	Status         string           `gorm:"column:status;index;size:24;not null" json:"status"`      // queued | running | done | failed | canceled
 	Stage          string           `gorm:"column:stage;size:128" json:"stage"`
 	Progress       int              `gorm:"column:progress;default:0" json:"progress"`
 	Model          string           `gorm:"column:model;size:128" json:"model"`
@@ -281,7 +281,7 @@ type AIAnalysisJob struct {
 	InputTokens    int64            `gorm:"column:input_tokens;default:0" json:"input_tokens"`
 	OutputTokens   int64            `gorm:"column:output_tokens;default:0" json:"output_tokens"`
 	EstimatedCost  float64          `gorm:"column:estimated_cost;default:0" json:"estimated_cost"`
-	ErrorKind      string           `gorm:"column:error_kind;index;size:32" json:"error_kind,omitempty"` // quota_exhausted | auth_error | rate_limit | provider_down | budget_blocked | canceled
+	ErrorKind      string           `gorm:"column:error_kind;index;size:32" json:"error_kind,omitempty"` // quota_exhausted | auth_error | rate_limit | provider_down | budget_blocked | canceled | interrupted | duplicate
 	ErrorMsg       string           `gorm:"column:error_msg;type:text" json:"error_msg,omitempty"`
 	Trigger        string           `gorm:"column:trigger;index;size:24;default:'manual'" json:"trigger,omitempty"` // manual | auto | batch | retry
 	RetryOfJobID   uint             `gorm:"column:retry_of_job_id;index;default:0" json:"retry_of_job_id,omitempty"`
@@ -291,22 +291,28 @@ type AIAnalysisJob struct {
 	FinishedAt     *time.Time       `gorm:"column:finished_at" json:"finished_at,omitempty"`
 	CreatedAt      time.Time        `gorm:"index" json:"created_at"`
 	UpdatedAt      time.Time        `json:"updated_at"`
+	WorkerID       string           `gorm:"size:36" json:"-"`
+	HeartbeatAt    *time.Time       `json:"-"`
+	LeaseUntil     *time.Time       `json:"-"`
 }
 
 // SyncTaskRun 记录每一次 B站直播同步、连载分P刷新与对账任务的持久化运行历史，供后台任务中心回溯
 type SyncTaskRun struct {
-	ID         uint       `gorm:"column:id;primaryKey" json:"id"`
-	Kind       string     `gorm:"column:kind;index;size:32;not null" json:"kind"`               // latest | older | catchup_backup | refresh_updating | reconcile_recent | reconcile_full
-	Trigger    string     `gorm:"column:trigger;index;size:32;not null" json:"trigger"`         // startup | periodic | admin_manual | manual
-	Status     string     `gorm:"column:status;index;size:24;not null" json:"status"`           // running | done | failed
-	Summary    string     `gorm:"column:summary;type:text" json:"summary"`
-	Imported   int        `gorm:"column:imported;default:0" json:"imported"`
-	Updated    int        `gorm:"column:updated;default:0" json:"updated"`
-	Scanned    int        `gorm:"column:scanned;default:0" json:"scanned"`
-	ErrorMsg   string     `gorm:"column:error_msg;type:text" json:"error_msg,omitempty"`
-	StartedAt  time.Time  `gorm:"column:started_at;index" json:"started_at"`
-	FinishedAt *time.Time `gorm:"column:finished_at" json:"finished_at,omitempty"`
-	DurationMs int64      `gorm:"column:duration_ms;default:0" json:"duration_ms"`
+	ID          uint       `gorm:"column:id;primaryKey" json:"id"`
+	Kind        string     `gorm:"column:kind;index;size:32;not null" json:"kind"`       // latest | older | catchup_backup | refresh_updating | reconcile_recent | reconcile_full
+	Trigger     string     `gorm:"column:trigger;index;size:32;not null" json:"trigger"` // startup | periodic | admin_manual | manual
+	Status      string     `gorm:"column:status;index;size:24;not null" json:"status"`   // running | done | failed
+	Summary     string     `gorm:"column:summary;type:text" json:"summary"`
+	Imported    int        `gorm:"column:imported;default:0" json:"imported"`
+	Updated     int        `gorm:"column:updated;default:0" json:"updated"`
+	Scanned     int        `gorm:"column:scanned;default:0" json:"scanned"`
+	ErrorMsg    string     `gorm:"column:error_msg;type:text" json:"error_msg,omitempty"`
+	StartedAt   time.Time  `gorm:"column:started_at;index" json:"started_at"`
+	FinishedAt  *time.Time `gorm:"column:finished_at" json:"finished_at,omitempty"`
+	DurationMs  int64      `gorm:"column:duration_ms;default:0" json:"duration_ms"`
+	WorkerID    string     `gorm:"size:36" json:"-"`
+	HeartbeatAt *time.Time `json:"-"`
+	LeaseUntil  *time.Time `json:"-"`
 }
 
 // SystemAlert 系统级运营与额度告警记录（涵盖 AI 预算软预警/熔断、上游欠费/鉴权失效、B站风控等）

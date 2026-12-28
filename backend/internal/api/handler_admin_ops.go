@@ -975,7 +975,11 @@ func (s *Server) handleAdminDismissUnconfirmedDraft(c *gin.Context) {
 	found := false
 	for i := range drafts {
 		if drafts[i].ID == draftID {
-			drafts[i].Status = "dismissed"
+			if drafts[i].Status == service.AIDraftStatusAdopted || drafts[i].AdoptedSegmentUUID != "" {
+				c.JSON(http.StatusConflict, gin.H{"error": service.ErrDraftChanged.Error()})
+				return
+			}
+			drafts[i].Status = service.AIDraftStatusDismissed
 			drafts[i].Evidence = "管理员在后台标记为非游戏/跳过"
 			found = true
 			break
@@ -985,8 +989,11 @@ func (s *Server) handleAdminDismissUnconfirmedDraft(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到指定草稿"})
 		return
 	}
-	raw, _ := json.Marshal(drafts)
-	if err := s.db.Model(&job).Update("drafts_json", string(raw)).Error; err != nil {
+	if err := s.collabSvc.UpdateDrafts(job, drafts); err != nil {
+		if errors.Is(err, service.ErrDraftChanged) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -1004,16 +1011,28 @@ func (s *Server) handleAdminDeleteSessionAIJobs(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的 sessionId"})
 		return
 	}
-	res := s.db.Where("session_id = ?", uint(sid64)).Delete(&model.AIAnalysisJob{})
-	if res.Error != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": res.Error.Error()})
+	var deleted int64
+	err = s.db.Transaction(func(tx *gorm.DB) error {
+		if err := service.RequireIdleAISessions(tx, uint(sid64)); err != nil {
+			return err
+		}
+		res := tx.Where("session_id = ?", uint(sid64)).Delete(&model.AIAnalysisJob{})
+		deleted = res.RowsAffected
+		return res.Error
+	})
+	if errors.Is(err, service.ErrAISessionBusy) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	if s.respCache != nil {
 		s.respCache.InvalidateAll()
 	}
-	s.writeAuditLog(c, "delete_ai_jobs", "session", strconv.FormatUint(sid64, 10), fmt.Sprintf("deleted_jobs=%d", res.RowsAffected))
-	c.JSON(http.StatusOK, gin.H{"ok": true, "deleted": res.RowsAffected})
+	s.writeAuditLog(c, "delete_ai_jobs", "session", strconv.FormatUint(sid64, 10), fmt.Sprintf("deleted_jobs=%d", deleted))
+	c.JSON(http.StatusOK, gin.H{"ok": true, "deleted": deleted})
 }
 
 // ======================= P1-⑤: 重复游戏自动检测 =======================

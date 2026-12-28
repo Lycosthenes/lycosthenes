@@ -30,13 +30,23 @@ func (a *AIAutoTagService) startAnalysisLocked(jobID uint, sess model.StreamSess
 	if timeout < 60*time.Second {
 		timeout = 6 * time.Minute
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(a.workerCtx, timeout)
 
 	a.runningSess[sess.ID] = jobID
 	a.cancelFuncs[jobID] = cancel
+	a.workers.Add(1)
 	go func() {
+		defer a.workers.Done()
 		defer cancel()
-		a.runAnalysisJob(ctx, jobID, sess, targetVideo, aiCfg, opts)
+		leased, stop := withTaskHeartbeat(ctx, a.db, &model.AIAnalysisJob{}, jobID, a.workerID)
+		a.runAnalysisJob(leased, jobID, sess, targetVideo, aiCfg, opts)
+		stop()
+		// 仅释放本执行者的取消占位，保留取消时刻及原因。
+		if err := a.db.Model(&model.AIAnalysisJob{}).
+			Where("id = ? AND worker_id = ? AND status = ?", jobID, a.workerID, AIJobStatusCanceled).
+			UpdateColumn("lease_until", nil).Error; err != nil {
+			log.Printf("[AI] 释放已取消任务 #%d 的租约失败: %v", jobID, err)
+		}
 		a.mu.Lock()
 		delete(a.cancelFuncs, jobID)
 		delete(a.runningSess, sess.ID)
@@ -81,12 +91,23 @@ func (a *AIAutoTagService) runAnalysisJob(ctx context.Context, jobID uint, sess 
 	} else {
 		result, err = a.recognizeLLM(ctx, &sess, analysisVideos, aiCfg, opts, "", report)
 	}
+	if err != nil && ctx.Err() != nil {
+		// 管理员取消已由 CancelJob 完成状态转换。停机和超时不能计作上游故障。
+		reason := "执行超时，请核对上游计费情况后手动重试"
+		if errors.Is(context.Cause(ctx), ErrServiceStopping) {
+			reason = "服务停止，任务中断，请核对上游计费情况后手动重试"
+		}
+		a.updateRunningJob(jobID, map[string]any{
+			"status": AIJobStatusFailed, "stage": "任务中断", "error_kind": "interrupted", "error_msg": reason, "finished_at": time.Now(),
+		})
+		return
+	}
 	a.finishAnalysisJob(jobID, &sess, result, err, jobStart)
 }
 
 // 取消和正常结束竞争同一次状态转换，只有完成转换的一方才能产生后续副作用。
 func (a *AIAutoTagService) updateRunningJob(jobID uint, updates map[string]any) bool {
-	tx := a.db.Model(&model.AIAnalysisJob{}).Where("id = ? AND status = ?", jobID, AIJobStatusRunning).Updates(updates)
+	tx := ownedTask(a.db, &model.AIAnalysisJob{}, jobID, a.workerID).Updates(updates)
 	if tx.Error != nil {
 		log.Printf("[AI] 更新任务 #%d 失败: %v", jobID, tx.Error)
 		return false

@@ -1002,11 +1002,8 @@ func (s *Server) handleAdminMergeGames(c *gin.Context) {
 				}
 			}
 			if dirty {
-				raw, err := json.Marshal(drafts)
-				if err != nil {
-					return err
-				}
-				if err := tx.Model(&model.AIAnalysisJob{}).Where("id = ?", job.ID).Update("drafts_json", string(raw)).Error; err != nil {
+				job.Drafts = drafts
+				if err := service.SaveJobDrafts(tx, &job); err != nil {
 					return err
 				}
 				updatedJobs++

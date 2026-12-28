@@ -95,8 +95,10 @@ function confidenceBadgeClass(conf: number): string {
       </div>
     </div>
 
-    <!-- 运行中进度条 -->
-    <div v-if="props.aiJob.status === 'running'" class="space-y-1.5 py-1">
+    <div v-if="props.aiJob.status === 'queued' || props.aiJob.status === 'canceled'" class="py-1 text-xs text-slate-200">
+      {{ props.aiJob.stage || (props.aiJob.status === 'queued' ? 'AI 分析排队中' : 'AI 分析已取消') }}
+    </div>
+    <div v-else-if="props.aiJob.status === 'running'" class="space-y-1.5 py-1">
       <div class="flex items-center justify-between text-xs text-violet-200">
         <span class="inline-flex items-center gap-2">
           <Loader2 class="w-3.5 h-3.5 animate-spin text-violet-400" />

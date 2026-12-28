@@ -3,6 +3,8 @@ package bootstrap
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strings"
@@ -55,7 +57,15 @@ func InitRuntime(opts Options) (*Runtime, error) {
 		return nil, err
 	}
 
-	LoadPersistedSourcesConfig(db, cfg)
+	if err = LoadPersistedSourcesConfig(db, cfg); err == nil {
+		err = database.RepairVideoMetadata(db, cfg)
+	}
+	if err != nil {
+		if conn, connErr := db.DB(); connErr == nil {
+			_ = conn.Close()
+		}
+		return nil, fmt.Errorf("初始化录像来源: %w", err)
+	}
 
 	cookie, fromDB := ResolveBiliCookie(db, cfg)
 	if fromDB && opts.LogPrefix != "" {
@@ -77,21 +87,28 @@ func InitRuntime(opts Options) (*Runtime, error) {
 }
 
 // LoadPersistedSourcesConfig restores admin-configured target UP and backup sources from app_settings.
-func LoadPersistedSourcesConfig(db *gorm.DB, cfg *config.Config) {
+func LoadPersistedSourcesConfig(db *gorm.DB, cfg *config.Config) error {
 	if db == nil || cfg == nil {
-		return
+		return nil
 	}
 	var row model.AppSetting
-	if err := db.Where("key = ?", SettingKeySourcesConfig).First(&row).Error; err != nil || strings.TrimSpace(row.Value) == "" {
-		return
+	err := db.Where("key = ?", SettingKeySourcesConfig).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
 	}
-	var sc config.SourcesConfig
+	if err != nil {
+		return err
+	}
+	// 读取失败时禁止用环境变量覆盖录像归属。后台显式清空数据源同样有效。
+	var sc *config.SourcesConfig
 	if err := json.Unmarshal([]byte(row.Value), &sc); err != nil {
-		return
+		return fmt.Errorf("解析持久化数据源配置: %w", err)
 	}
-	if sc.TargetUPMID > 0 || sc.TargetUPName != "" || len(sc.BackupSources) > 0 {
-		cfg.ApplySourcesConfig(sc)
+	if sc == nil {
+		return errors.New("持久化数据源配置为空")
 	}
+	cfg.ApplySourcesConfig(*sc)
+	return nil
 }
 
 // ResolveBiliCookie prefers the persisted DB cookie over the environment fallback.

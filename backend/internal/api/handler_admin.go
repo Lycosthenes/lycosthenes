@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -394,6 +395,9 @@ func (s *Server) handleAdminMergeSessions(c *gin.Context) {
 	}
 
 	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := service.RequireIdleAISessions(tx, src.ID, dst.ID); err != nil {
+			return err
+		}
 		if err := tx.Model(&model.Video{}).Where("session_id = ?", src.ID).Update("session_id", dst.ID).Error; err != nil {
 			return err
 		}
@@ -405,6 +409,10 @@ func (s *Server) handleAdminMergeSessions(c *gin.Context) {
 		}
 		return tx.Delete(&src).Error
 	})
+	if errors.Is(err, service.ErrAISessionBusy) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

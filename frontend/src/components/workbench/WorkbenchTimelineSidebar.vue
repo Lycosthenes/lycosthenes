@@ -128,9 +128,14 @@ function mapStart(streamTs: number): MappedVideoPosition {
       </button>
     </div>
 
-    <!-- AI / 视觉分析运行中或失败的紧凑内联状态条 -->
     <div
-      v-if="aiJob && aiJob.status === 'running'"
+      v-if="aiJob?.status === 'queued' || aiJob?.status === 'canceled'"
+      class="p-2.5 rounded-xl bg-slate-900/60 border border-slate-700 text-xs text-slate-200"
+    >
+      {{ aiJob.stage || (aiJob.status === 'queued' ? 'AI 分析排队中' : 'AI 分析已取消') }}
+    </div>
+    <div
+      v-else-if="aiJob?.status === 'running'"
       class="p-2.5 rounded-xl bg-violet-950/40 border border-violet-500/35 space-y-1.5"
     >
       <div class="flex items-center justify-between text-xs text-violet-200">

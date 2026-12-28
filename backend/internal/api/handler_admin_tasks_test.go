@@ -196,6 +196,67 @@ func TestAdminTaskQueueLifecycle(t *testing.T) {
 	}
 }
 
+func TestAdminTaskListRetainsMigrationDuplicatesOnlyAsHistory(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := db.AutoMigrate(&model.StreamSession{}, &model.AIAnalysisJob{}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := []model.AIAnalysisJob{
+		{SessionID: 1, Status: "failed"},
+		{SessionID: 1, Status: "canceled", ErrorKind: "duplicate"},
+		{SessionID: 1, Status: "queued", Trigger: "retry"},
+		{SessionID: 1, Status: "canceled", ErrorKind: "duplicate"},
+	}
+	if err := db.Create(&jobs).Error; err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{db: db}
+	router := gin.New()
+	router.GET("/tasks", srv.handleAdminListTaskAIJobs)
+	list := func(query string) []taskAIJobRow {
+		t.Helper()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/tasks?"+query, nil))
+		var result struct{ Items []taskAIJobRow }
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("list %s: %d %v", query, w.Code, err)
+		}
+		return result.Items
+	}
+	active := list("status=active")
+	if len(active) != 1 || active[0].ID != jobs[2].ID || active[0].RetryOfJobID != jobs[0].ID ||
+		len(active[0].History) != 3 || active[0].History[0].ID != jobs[3].ID {
+		t.Fatalf("active attempt hidden by migration: %+v", active)
+	}
+	flat := list("group=flat")
+	if len(flat) != len(jobs) {
+		t.Fatalf("missing history: %+v", flat)
+	}
+	for _, row := range flat {
+		if row.ID == jobs[2].ID {
+			if row.SupersededBy != 0 || row.RetryOfJobID != jobs[0].ID {
+				t.Errorf("incorrect retry lineage: %+v", row)
+			}
+		} else if row.SupersededBy != jobs[2].ID || row.SupersededStatus != "queued" {
+			t.Errorf("incorrect current attempt: %+v", row)
+		}
+	}
+	if err := db.Model(&jobs[2]).Updates(map[string]any{"status": "canceled", "error_kind": "canceled"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if canceled := list("status=canceled"); len(canceled) != 1 || canceled[0].ID != jobs[2].ID {
+		t.Fatalf("manual cancellation hidden by migration: %+v", canceled)
+	}
+}
+
 func strconvUint(v uint) string {
 	return string(bytes.TrimSpace([]byte(jsonUint(v))))
 }

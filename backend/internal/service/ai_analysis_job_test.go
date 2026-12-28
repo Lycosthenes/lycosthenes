@@ -17,7 +17,7 @@ func newRunningAnalysis(t *testing.T) (*AIAutoTagService, model.StreamSession, u
 	db := openTestDBForAI(t)
 	svc := NewAIAutoTagService(&config.Config{}, db, nil, nil, nil)
 	sess := model.StreamSession{ID: 42, Videos: []model.Video{{BVID: "BV1TEST00001", Duration: 100}}}
-	job := model.AIAnalysisJob{SessionID: sess.ID, Status: AIJobStatusRunning}
+	job := model.AIAnalysisJob{SessionID: sess.ID, Status: AIJobStatusRunning, WorkerID: svc.workerID}
 	if err := db.Create(&job).Error; err != nil {
 		t.Fatal(err)
 	}

@@ -1,6 +1,8 @@
 package database
 
 import (
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -46,6 +48,17 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 		return nil, err
 	}
 
+	initialized := false
+	defer func() {
+		if !initialized {
+			if conn, err := db.DB(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+	if err := prepareActiveJobIndex(db); err != nil {
+		return nil, err
+	}
 	if err := db.AutoMigrate(
 		&model.AppSetting{},
 		&model.StreamSession{},
@@ -73,64 +86,119 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	seedDefaultCategories(db)
 	seedNonSteamPopularGames(db)
 	backfillGamePlatforms(db)
-	backfillOrphanVideos(db)
-	fixVideoSourceOwnership(db, cfg)
+	initialized = true
 	return db, nil
 }
 
-// fixVideoSourceOwnership 自动根据预设 TARGET_UP_MID (13046) 修正历史导入视频的官方/第三方标记与纯净/弹幕变体
-func fixVideoSourceOwnership(db *gorm.DB, cfg *config.Config) {
-	if cfg.TargetUPMID <= 0 {
-		return
+// 旧版允许同场同时存在多条排队任务。保留运行中的任务，否则保留最早入队的任务。
+// 不猜测并行中的任务是否已经向上游计费。
+func prepareActiveJobIndex(db *gorm.DB) error {
+	const index = "idx_ai_active_session"
+	jobs := &model.AIAnalysisJob{}
+	if !db.Migrator().HasTable(jobs) || db.Migrator().HasIndex(jobs, index) {
+		return nil
 	}
-	var videos []model.Video
-	db.Find(&videos)
-	for _, v := range videos {
-		if v.SyncStatus == model.VideoSyncLocked {
-			continue
+	return db.Transaction(func(tx *gorm.DB) error {
+		var rows []model.AIAnalysisJob
+		if err := tx.Select("id", "session_id", "status").Where("status IN ?", []string{"running", "queued"}).
+			Order("session_id, CASE WHEN status = 'running' THEN 0 ELSE 1 END, id").Find(&rows).Error; err != nil {
+			return err
 		}
-		expectedSource := model.SourceThirdParty
-		if v.OwnerMID == cfg.TargetUPMID {
-			expectedSource = model.SourceOfficial
+		var cancel []uint
+		for i, row := range rows {
+			if i == 0 || row.SessionID != rows[i-1].SessionID {
+				continue
+			}
+			if row.Status == "running" {
+				return fmt.Errorf("场次 #%d 存在多个运行中的 AI 任务，请核对任务状态后重试迁移", row.SessionID)
+			}
+			cancel = append(cancel, row.ID)
 		}
-		// 启动时没有完整的分 P 和后台正则配置，不能用主标题覆盖已有的第三方版本。
-		if expectedSource == model.SourceThirdParty && v.SourceType == expectedSource &&
-			(v.Variant == model.VariantClean || v.Variant == model.VariantDanmaku) {
-			continue
+		if len(cancel) > 0 {
+			if err := tx.Model(jobs).Where("id IN ? AND status = ?", cancel, "queued").Updates(map[string]any{
+				"status": "canceled", "error_kind": service.AIErrorDuplicate, "stage": "升级时合并同场重复排队任务", "finished_at": time.Now(),
+			}).Error; err != nil {
+				return err
+			}
 		}
-		variantMode := ""
-		if src := cfg.FindBackupSourceByMID(v.OwnerMID); src != nil {
-			variantMode = src.VariantMode
-		}
-		expectedVariant := service.DetectVideoVariantForVideo(expectedSource, v.Title, v.OwnerMID, variantMode)
-		if v.SourceType != expectedSource || v.Variant != expectedVariant {
-			db.Model(&model.Video{}).Where("id = ?", v.ID).Updates(map[string]any{
-				"source_type": expectedSource,
-				"variant":     expectedVariant,
-			})
-		}
-	}
+		return tx.Migrator().CreateIndex(jobs, index)
+	})
 }
 
-// backfillOrphanVideos 自动为历史未绑定场次的视频创建或归入同一天直播场次
-func backfillOrphanVideos(db *gorm.DB) {
+// RepairVideoMetadata 在后台配置恢复之后修正历史数据，避免按环境变量误改来源。
+func RepairVideoMetadata(db *gorm.DB, cfg *config.Config) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := backfillOrphanVideos(tx); err != nil {
+			return err
+		}
+		return fixVideoSourceOwnership(tx, cfg)
+	})
+}
+
+func fixVideoSourceOwnership(db *gorm.DB, cfg *config.Config) error {
+	mid := cfg.SnapshotRuntimeSources().TargetUPMID
+	if mid <= 0 {
+		return nil
+	}
+	// 仅修正来源或版本不一致的记录。已有效的第三方版本可能经过人工校正。
+	var videos []model.Video
+	if err := db.Where("sync_status IS NULL OR sync_status <> ?", model.VideoSyncLocked).
+		Where(`(owner_mid = ? AND (source_type <> ? OR variant IS NULL OR variant <> ?))
+			OR (owner_mid <> ? AND (source_type <> ? OR variant IS NULL OR variant NOT IN ?))`,
+			mid, model.SourceOfficial, model.VariantOfficial, mid, model.SourceThirdParty, []string{model.VariantClean, model.VariantDanmaku}).
+		Preload("Parts", func(q *gorm.DB) *gorm.DB { return q.Select("video_id", "part_title") }).
+		Find(&videos).Error; err != nil {
+		return err
+	}
+	for _, v := range videos {
+		source, variant := model.SourceOfficial, model.VariantOfficial
+		if v.OwnerMID != mid {
+			source = model.SourceThirdParty
+			var mode, extracted string
+			if src := cfg.FindBackupSourceByMID(v.OwnerMID); src != nil {
+				mode, extracted = src.VariantMode, src.TitleRules.ExtractVariant(v.Title)
+			}
+			titles := make([]string, len(v.Parts))
+			for i, p := range v.Parts {
+				titles[i] = p.PartTitle
+			}
+			variant = service.ResolveVideoVariant(source, v.Title, mode, extracted, titles)
+		}
+		if err := db.Model(&model.Video{}).Where("id = ? AND (sync_status IS NULL OR sync_status <> ?)", v.ID, model.VideoSyncLocked).
+			Updates(map[string]any{"source_type": source, "variant": variant}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// backfillOrphanVideos 自动为历史未绑定场次的视频创建或归入同一天直播场次。
+func backfillOrphanVideos(db *gorm.DB) error {
 	var orphans []model.Video
-	db.Where("session_id = 0 OR session_id IS NULL").Find(&orphans)
+	if err := db.Where("session_id = 0 OR session_id IS NULL").
+		Where("sync_status IS NULL OR sync_status <> ?", model.VideoSyncLocked).Find(&orphans).Error; err != nil {
+		return err
+	}
 	for _, v := range orphans {
 		dateStr := v.StreamDate
 		if dateStr == "" {
 			dateStr = v.PubDate.Format("2006-01-02")
 		}
 		var sess model.StreamSession
-		if err := db.Where("stream_date = ?", dateStr).First(&sess).Error; err != nil {
-			sess = model.StreamSession{
-				StreamDate: dateStr,
-				Title:      dateStr + " 直播场次",
+		err := db.Where("stream_date = ?", dateStr).First(&sess).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			sess = model.StreamSession{StreamDate: dateStr, Title: dateStr + " 直播场次"}
+			if err := db.Create(&sess).Error; err != nil {
+				return err
 			}
-			db.Create(&sess)
+		} else if err != nil {
+			return err
 		}
-		db.Model(&model.Video{}).Where("id = ?", v.ID).Update("session_id", sess.ID)
+		if err := db.Model(&model.Video{}).Where("id = ?", v.ID).Update("session_id", sess.ID).Error; err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // seedDefaultCategories 初始化非 Steam 常用直播环节，开箱即用

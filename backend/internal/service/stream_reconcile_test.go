@@ -119,11 +119,10 @@ func TestDiffAndSyncExistingVideoPreservesSessionAndVideoshot(t *testing.T) {
 		{CID: 1003, Page: 3, Part: "261218_183613_458_P3", Duration: 1804},
 	})
 
-	updated, reason := svc.diffAndSyncExistingVideoFromItem(context.Background(), &vid, item, model.SourceThirdParty, "")
-	if !updated || reason == "" {
-		t.Fatalf("expected diff update when parts changed, got updated=%v reason=%q", updated, reason)
+	change, err := svc.syncListedVideo(context.Background(), item, model.SourceThirdParty, "")
+	if err != nil || !change.updated || change.reason == "" {
+		t.Fatalf("expected diff update when parts changed: %+v, %v", change, err)
 	}
-
 	var refreshed model.Video
 	db.Preload("Parts").First(&refreshed, vid.ID)
 	if refreshed.SessionID != 88 {
@@ -148,9 +147,9 @@ func TestDiffAndSyncExistingVideoPreservesSessionAndVideoshot(t *testing.T) {
 	// 2. 再次以完全相同数据运行 Diff（将其置为 settled）：应当零写库返回 updated=false
 	db.Model(&model.Video{}).Where("id = ?", vid.ID).Update("sync_status", model.VideoSyncSettled)
 	db.First(&refreshed, vid.ID)
-	updated2, _ := svc.diffAndSyncExistingVideoFromItem(context.Background(), &refreshed, item, model.SourceThirdParty, "")
-	if updated2 {
-		t.Fatalf("expected no-op on identical settled video")
+	change, err = svc.syncListedVideo(context.Background(), item, model.SourceThirdParty, "")
+	if err != nil || change.updated || change.imported {
+		t.Fatalf("expected no-op on identical settled video: %+v, %v", change, err)
 	}
 
 	// 3. 人工 locked 视频即使外部返回新分P也必须严格跳过
@@ -167,8 +166,8 @@ func TestDiffAndSyncExistingVideoPreservesSessionAndVideoshot(t *testing.T) {
 		{CID: 1003, Page: 3, Part: "P3", Duration: 1804},
 		{CID: 1004, Page: 4, Part: "P4", Duration: 1804},
 	})
-	updatedLocked, whyLocked := svc.diffAndSyncExistingVideoFromItem(context.Background(), &refreshed, itemMore, model.SourceThirdParty, "")
-	if updatedLocked || whyLocked != "locked" {
-		t.Fatalf("expected locked video to be skipped, got updated=%v reason=%q", updatedLocked, whyLocked)
+	change, err = svc.syncListedVideo(context.Background(), itemMore, model.SourceThirdParty, "")
+	if err != nil || change.updated || !change.locked {
+		t.Fatalf("expected locked video to be skipped: %+v, %v", change, err)
 	}
 }

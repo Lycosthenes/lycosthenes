@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"biliup-clip/backend/internal/model"
 	"biliup-clip/backend/internal/pkg/bilibili"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -55,20 +57,7 @@ func isBiliRiskControlErr(err error) bool {
 }
 
 // videoNeedsSyncFromItem 判断 medialist 返回的单条视频元数据与数据库当前记录是否存在分P/CID/时长/标题差异
-func (s *StreamSyncService) videoNeedsSyncFromItem(existing *model.Video, item *bilibili.VideoViewData) (need bool, reason string) {
-	if existing == nil || item == nil {
-		return false, ""
-	}
-	if existing.SyncStatus == model.VideoSyncLocked {
-		return false, "locked"
-	}
-
-	var existingParts []model.VideoPart
-	s.db.Select("cid", "page", "duration", "part_title").
-		Where("video_id = ?", existing.ID).
-		Order("page ASC").
-		Find(&existingParts)
-
+func videoNeedsSyncFromItem(existing *model.Video, existingParts []model.VideoPart, item *bilibili.VideoViewData) (need bool, reason string) {
 	if len(item.Pages) > 0 {
 		if len(item.Pages) != len(existingParts) {
 			return true, fmt.Sprintf("分P数 %d→%d", len(existingParts), len(item.Pages))
@@ -116,37 +105,49 @@ func (s *StreamSyncService) videoNeedsSyncFromItem(existing *model.Video, item *
 	return false, ""
 }
 
-// diffAndSyncExistingVideoFromItem 利用 medialist 已经免费带回的 pages/duration/title 执行轻量 Diff；
-// 无差异时零写库、零额外 HTTP 请求；有差异且未 locked 时原地补全分P并严格保留 SessionID/OffsetSec/videoshot_json。
-func (s *StreamSyncService) diffAndSyncExistingVideoFromItem(
-	ctx context.Context,
-	existing *model.Video,
-	item *bilibili.VideoViewData,
-	sourceType string,
-	variantMode string,
-) (updated bool, reason string) {
-	need, why := s.videoNeedsSyncFromItem(existing, item)
-	if !need {
-		return false, why
-	}
-	prevDur := existing.Duration
-	var prevParts int64
-	s.db.Model(&model.VideoPart{}).Where("video_id = ?", existing.ID).Count(&prevParts)
+type listSyncResult struct {
+	imported, updated, locked bool
+	reason                    string
+}
 
-	up, err := s.UpsertVideoFromView(ctx, item, UpsertVideoOpts{
-		SourceType:      sourceType,
-		SessionID:       existing.SessionID,
-		PreserveSession: true,
-		VariantMode:     variantMode,
-	})
+// syncListedVideo 供增量巡检和全量对账共用。区分无变化和同步失败，避免失败被记为成功。
+func (s *StreamSyncService) syncListedVideo(ctx context.Context, item *bilibili.VideoViewData, sourceType, variantMode string) (listSyncResult, error) {
+	var existing model.Video
+	opts := UpsertVideoOpts{SourceType: sourceType, VariantMode: variantMode}
+	db := s.db.WithContext(ctx)
+	err := db.Where("bvid = ?", item.BVID).First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		_, err = s.UpsertVideoFromView(ctx, item, opts)
+		return listSyncResult{imported: err == nil}, err
+	}
 	if err != nil {
-		return false, ""
+		return listSyncResult{}, err
 	}
-	// 如果只是 updating -> settled 状态巡检且分P/时长未变动，不计入 UpdatedParts 误报
-	if why == "连载状态巡检" && len(up.Parts) == int(prevParts) && up.Duration == prevDur {
-		return false, ""
+	if existing.SyncStatus == model.VideoSyncLocked {
+		return listSyncResult{locked: true}, nil
 	}
-	return true, why
+
+	var parts []model.VideoPart
+	if err := db.Select("cid", "page", "duration", "part_title").Where("video_id = ?", existing.ID).
+		Order("page ASC").Find(&parts).Error; err != nil {
+		return listSyncResult{}, err
+	}
+	need, why := videoNeedsSyncFromItem(&existing, parts, item)
+	if !need {
+		return listSyncResult{}, nil
+	}
+
+	opts.SessionID = existing.SessionID
+	opts.PreserveSession = true
+	up, err := s.UpsertVideoFromView(ctx, item, opts)
+	if err != nil {
+		return listSyncResult{}, err
+	}
+	// 仅推进连载封口状态时，不计入分 P 变动数。
+	if why == "连载状态巡检" && len(up.Parts) == len(parts) && up.Duration == existing.Duration {
+		return listSyncResult{}, nil
+	}
+	return listSyncResult{updated: true, reason: why}, nil
 }
 
 // ReconcileStreams 执行 L2（近 N 天中窗口）或 L3（全量）视频列表与分P低风控 Diff 对账。
@@ -186,7 +187,12 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 	if scope == "full" {
 		runKind = "reconcile_full"
 	}
-	taskRun := s.startSyncTaskRun(runKind, trigger)
+	taskRun, err := s.startSyncTaskRun(ctx, runKind, trigger)
+	if err != nil {
+		return nil, err
+	}
+	ctx, stopHeartbeat := withTaskHeartbeat(ctx, s.db, &model.SyncTaskRun{}, taskRun.ID, s.workerID)
+	defer stopHeartbeat()
 	s.stateMu.Lock()
 	s.lastError = ""
 	s.stateMu.Unlock()
@@ -289,20 +295,18 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 					continue
 				}
 
-				var existing model.Video
-				if err := s.db.Where("bvid = ?", item.BVID).First(&existing).Error; err != nil {
-					if _, uErr := s.UpsertVideoFromView(ctx, item, UpsertVideoOpts{
-						SourceType:  sourceType,
-						VariantMode: variantMode,
-					}); uErr == nil {
-						res.ImportedVideos++
-						appendDetail(fmt.Sprintf("+新增 %s (%s, %dP, %s)", item.BVID, label, len(item.Pages), refDate))
-					}
-				} else if existing.SyncStatus == model.VideoSyncLocked {
+				change, syncErr := s.syncListedVideo(ctx, item, sourceType, variantMode)
+				switch {
+				case syncErr != nil:
+					res.Errors = append(res.Errors, fmt.Sprintf("%s %s: %v", label, item.BVID, syncErr))
+				case change.imported:
+					res.ImportedVideos++
+					appendDetail(fmt.Sprintf("+新增 %s (%s, %dP, %s)", item.BVID, label, len(item.Pages), refDate))
+				case change.locked:
 					res.SkippedLocked++
-				} else if updated, why := s.diffAndSyncExistingVideoFromItem(ctx, &existing, item, sourceType, variantMode); updated {
+				case change.updated:
 					res.UpdatedParts++
-					appendDetail(fmt.Sprintf("↻补全 %s (%s: %s)", item.BVID, label, why))
+					appendDetail(fmt.Sprintf("↻补全 %s (%s: %s)", item.BVID, label, change.reason))
 				}
 			}
 
@@ -358,6 +362,10 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 		s.fixDurationMismatchAnomalies(ctx, lookbackDays, policy.DurationMismatchMinutes, maxAnom, pageDelay, res, appendDetail)
 	}
 
+	if err := ctx.Err(); err != nil {
+		s.finishSyncTaskRun(taskRun, "failed", "对账中断", res.ImportedVideos, res.UpdatedParts+res.AnomalyFixed, res.ScannedItems, err.Error())
+		return res, err
+	}
 	res.DurationSec = int(time.Since(startedAt).Seconds())
 	now := time.Now()
 
@@ -375,7 +383,7 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 		res.PagesFetched, res.ScannedItems, res.ImportedVideos, res.UpdatedParts, res.AnomalyFixed)
 	recStatus := "done"
 	recErr := strings.Join(res.Errors, "; ")
-	if res.AbortedByRisk {
+	if res.AbortedByRisk || len(res.Errors) > 0 {
 		recStatus = "failed"
 		if recErr == "" {
 			recErr = "触发 B站风控提前退避 (-352/412)"
@@ -466,7 +474,11 @@ func (s *StreamSyncService) fixDurationMismatchAnomalies(
 			break
 		}
 		if i > 0 && delay > 0 {
-			time.Sleep(delay)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
 		}
 		res.AnomalyChecked++
 		var prevParts int64

@@ -37,19 +37,29 @@ func IsUnconfirmedAIDraft(d model.AIDraftSegment) bool {
 // UpdateDrafts compares the entire original snapshot because all drafts from
 // the job share one column. A stale copy must never undo another claim.
 func (s *CollaborationService) UpdateDrafts(job model.AIAnalysisJob, drafts []model.AIDraftSegment) error {
-	raw, err := json.Marshal(drafts)
+	if job.Status != AIJobStatusDone {
+		return ErrDraftChanged
+	}
+	job.Drafts = drafts
+	return SaveJobDrafts(s.db, &job)
+}
+
+// SaveJobDrafts 只替换读到的草稿快照。成功后保留新原文，供批量采纳中的下一次条件更新使用。
+func SaveJobDrafts(db *gorm.DB, job *model.AIAnalysisJob) error {
+	raw, err := json.Marshal(job.Drafts)
 	if err != nil {
 		return err
 	}
-	res := s.db.Model(&model.AIAnalysisJob{}).
-		Where("id = ? AND status = ? AND drafts_json = ?", job.ID, "done", job.DraftsJSON).
+	res := db.Model(&model.AIAnalysisJob{}).
+		Where("id = ? AND status = ? AND drafts_json = ?", job.ID, job.Status, job.DraftsJSON).
 		Update("drafts_json", string(raw))
 	if res.Error != nil {
 		return res.Error
 	}
-	if res.RowsAffected == 0 {
+	if res.RowsAffected != 1 {
 		return ErrDraftChanged
 	}
+	job.DraftsJSON = string(raw)
 	return nil
 }
 

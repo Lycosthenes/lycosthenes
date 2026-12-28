@@ -65,7 +65,7 @@ type AIConfig struct {
 	AssistOnLowRes      bool   `json:"assist_on_low_res"`               // 检测到 160x90 低清雪碧图时直接路由给辅助 LLM
 
 	// 自动触发策略
-	AutoTagEnabled   bool `json:"auto_tag_enabled"`    // 后台同步新场次后是否自动发起 AI 分析
+	AutoTagEnabled   bool `json:"auto_tag_enabled"`     // 后台同步新场次后是否自动发起 AI 分析
 	AutoTagMaxPerDay int  `json:"auto_tag_max_per_day"` // 自动触发每日独立场次上限（0 表示跟随 daily_max_jobs）
 
 	// 三维度日/月额度与单价（0 表示不限）
@@ -75,9 +75,9 @@ type AIConfig struct {
 	MonthlyMaxTokens   int64   `json:"monthly_max_tokens"`
 	DailyBudget        float64 `json:"daily_budget"`
 	MonthlyBudget      float64 `json:"monthly_budget"`
-	Currency           string  `json:"currency"`             // "$" | "¥"
-	InputPricePer1M    float64 `json:"input_price_per_1m"`   // 每 100 万 Input Tokens 估算单价
-	OutputPricePer1M   float64 `json:"output_price_per_1m"`  // 每 100 万 Output Tokens 估算单价
+	Currency           string  `json:"currency"`               // "$" | "¥"
+	InputPricePer1M    float64 `json:"input_price_per_1m"`     // 每 100 万 Input Tokens 估算单价
+	OutputPricePer1M   float64 `json:"output_price_per_1m"`    // 每 100 万 Output Tokens 估算单价
 	WarnThresholdPct   int     `json:"warn_threshold_percent"` // 软预警比例（默认 80）
 	ConsecutiveFailMax int     `json:"consecutive_fail_max"`   // 连续失败多少次触发故障告警与熔断（默认 3）
 
@@ -339,23 +339,32 @@ func (c AIConfig) EstimateCost(inTok, outTok int64) float64 {
 }
 
 func (a *AIAutoTagService) LoadAIConfig() AIConfig {
+	cfg, _ := a.readAIConfig()
+	return cfg
+}
+
+// 展示配置可回退到环境默认值，调度时必须确认已读取持久化预算和熔断状态。
+func (a *AIAutoTagService) readAIConfig() (AIConfig, error) {
 	base := defaultAIConfigFromEnv(a.cfg)
 	if a.db == nil {
-		return base
+		return base, nil
 	}
 	var row model.AppSetting
-	if err := a.db.Where("key = ?", SettingKeyAIConfig).First(&row).Error; err != nil || strings.TrimSpace(row.Value) == "" {
-		return base
+	if err := a.db.Where("key = ?", SettingKeyAIConfig).Find(&row).Error; err != nil {
+		return base, fmt.Errorf("读取 AI 配置失败: %w", err)
+	}
+	if strings.TrimSpace(row.Value) == "" {
+		return base, nil
 	}
 	var stored AIConfig
 	if err := json.Unmarshal([]byte(row.Value), &stored); err != nil {
-		return base
+		return base, fmt.Errorf("解析 AI 配置失败: %w", err)
 	}
 	// 如果 DB 中留空 key 且 env 提供了同 provider 的 key，允许回退 env
 	if stored.APIKey == "" && stored.Provider == base.Provider && base.APIKey != "" {
 		stored.APIKey = base.APIKey
 	}
-	return normalizeAIConfig(stored)
+	return normalizeAIConfig(stored), nil
 }
 
 func (a *AIAutoTagService) LoadAIConfigView() AIConfigView {
@@ -512,7 +521,15 @@ func (a *AIAutoTagService) recordJobFailure(errorKind, detail string) {
 
 // GetQuotaSnapshot 汇总今日与本月的 AI 用量、比例及状态（供管理后台仪表盘及事前校验共用）
 func (a *AIAutoTagService) GetQuotaSnapshot() AIQuotaSnapshot {
-	cfg := a.LoadAIConfig()
+	cfg, err := a.readAIConfig()
+	if err != nil {
+		return AIQuotaSnapshot{Status: "blocked", StatusReason: "无法读取识别配置"}
+	}
+	snap, _ := a.quotaSnapshot(cfg)
+	return snap
+}
+
+func (a *AIAutoTagService) quotaSnapshot(cfg AIConfig) (AIQuotaSnapshot, error) {
 	now := time.Now().In(cstLocation)
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, cstLocation)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, cstLocation)
@@ -541,10 +558,22 @@ func (a *AIAutoTagService) GetQuotaSnapshot() AIQuotaSnapshot {
 
 	if a.db != nil {
 		var monthJobs []model.AIAnalysisJob
-		a.db.Where("created_at >= ? AND status IN ?", monthStart, []string{AIJobStatusDone, AIJobStatusRunning}).
-			Find(&monthJobs)
+		// 旧记录可能含本地时区，SQLite 按文本比较时间。先留出时区偏移，再按北京时间精确筛选。
+		if err := a.db.Select("started_at", "created_at", "trigger", "provider", "model", "input_tokens", "output_tokens", "estimated_cost").
+			Where("COALESCE(started_at,created_at) >= ? AND status IN ?", monthStart.Add(-24*time.Hour), []string{AIJobStatusDone, AIJobStatusRunning}).
+			Find(&monthJobs).Error; err != nil {
+			snap.Status, snap.StatusReason = "blocked", "无法核实识别用量"
+			return snap, fmt.Errorf("无法核实识别用量: %w", err)
+		}
 
 		for _, j := range monthJobs {
+			executed := j.CreatedAt
+			if j.StartedAt != nil {
+				executed = *j.StartedAt
+			}
+			if executed.Before(monthStart) {
+				continue
+			}
 			// 外部离线导入草稿（非 API 消耗）仅当有 provider 或 tokens 才计入统计；手工 import 且 tokens=0 不占额度
 			if j.Provider == "" && j.InputTokens == 0 && j.OutputTokens == 0 && strings.Contains(j.Model, "import") {
 				continue
@@ -557,13 +586,19 @@ func (a *AIAutoTagService) GetQuotaSnapshot() AIQuotaSnapshot {
 			}
 
 			snap.Month.Jobs++
+			if j.Trigger == "auto" {
+				snap.Month.AutoJobs++
+			}
 			snap.Month.InputTokens += inTok
 			snap.Month.OutputTokens += outTok
 			snap.Month.TotalTokens += inTok + outTok
 			snap.Month.Cost += cost
 
-			if !j.CreatedAt.In(cstLocation).Before(dayStart) {
+			if !executed.Before(dayStart) {
 				snap.Today.Jobs++
+				if j.Trigger == "auto" {
+					snap.Today.AutoJobs++
+				}
 				snap.Today.InputTokens += inTok
 				snap.Today.OutputTokens += outTok
 				snap.Today.TotalTokens += inTok + outTok
@@ -604,23 +639,23 @@ func (a *AIAutoTagService) GetQuotaSnapshot() AIQuotaSnapshot {
 	if cfg.Provider == AIProviderDisabled {
 		snap.Status = "disabled"
 		snap.StatusReason = "识别引擎当前已禁用"
-		return snap
+		return snap, nil
 	}
 	if cfg.CircuitBroken {
 		snap.Status = "blocked"
 		snap.StatusReason = cfg.CircuitReason
-		return snap
+		return snap, nil
 	}
 	if reason := firstExceededLimitReason(cfg, snap); reason != "" {
 		snap.Status = "blocked"
 		snap.StatusReason = reason
-		return snap
+		return snap, nil
 	}
 	if maxP >= float64(cfg.WarnThresholdPct) {
 		snap.Status = "warning"
 		snap.StatusReason = fmt.Sprintf("AI 用量已达到设定预算的 %.1f%%", maxP)
 	}
-	return snap
+	return snap, nil
 }
 
 func firstExceededLimitReason(cfg AIConfig, snap AIQuotaSnapshot) string {
@@ -650,7 +685,14 @@ func firstExceededLimitReason(cfg AIConfig, snap AIQuotaSnapshot) string {
 
 // CheckQuotaBeforeRun 在任务发起前进行三维度限额与熔断器校验
 func (a *AIAutoTagService) CheckQuotaBeforeRun(isAuto bool, ignoreBudget bool) error {
-	cfg := a.LoadAIConfig()
+	cfg, err := a.readAIConfig()
+	if err != nil {
+		return err
+	}
+	return a.checkQuota(cfg, isAuto, ignoreBudget)
+}
+
+func (a *AIAutoTagService) checkQuota(cfg AIConfig, isAuto, ignoreBudget bool) error {
 	if cfg.Provider == AIProviderDisabled {
 		return errors.New("AI 自动识别当前未启用，请先在管理后台「AI 与告警」中配置识别引擎")
 	}
@@ -666,10 +708,13 @@ func (a *AIAutoTagService) CheckQuotaBeforeRun(isAuto bool, ignoreBudget bool) e
 	if ignoreBudget {
 		return nil
 	}
-	snap := a.GetQuotaSnapshot()
-	if isAuto && cfg.AutoTagMaxPerDay > 0 && snap.Today.Jobs >= cfg.AutoTagMaxPerDay {
+	snap, err := a.quotaSnapshot(cfg)
+	if err != nil {
+		return err
+	}
+	if isAuto && cfg.AutoTagMaxPerDay > 0 && snap.Today.AutoJobs >= cfg.AutoTagMaxPerDay {
 		return &QuotaBlockedError{
-			Reason: fmt.Sprintf("已达每日自动分析上限 (%d/%d 场)", snap.Today.Jobs, cfg.AutoTagMaxPerDay),
+			Reason: fmt.Sprintf("已达每日自动分析上限 (%d/%d 场)", snap.Today.AutoJobs, cfg.AutoTagMaxPerDay),
 		}
 	}
 	if reason := firstExceededLimitReason(cfg, snap); reason != "" {

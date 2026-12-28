@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os/signal"
 	"strings"
@@ -43,20 +44,17 @@ func main() {
 	aiSvc := service.NewAIAutoTagService(cfg, db, steamClient, mediaCache, consensusSvc)
 
 	srv := api.NewServer(cfg, db, biliClient, steamClient, mediaCache, consensusSvc, syncSvc, aiSvc)
-	aiSvc.ResumePendingQueue()
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
-	if !cfg.PureDataMode {
-		syncSvc.StartBackgroundLoop(rootCtx)
-	} else {
-		log.Println("🛡️  [PureDataMode] 已开启纯数据中心模式：服务端 0 主动请求 B站，全部场次/雪碧图由油猴客户端直连拉取")
-	}
-
+	// 停止调度与取消在途工作分开，避免收到信号时直接中断已计费的请求。
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	defer cancelWork()
 	type namedHTTPServer struct {
-		name string
-		srv  *http.Server
+		name     string
+		srv      *http.Server
+		listener net.Listener
 	}
 
 	var servers []namedHTTPServer
@@ -101,11 +99,28 @@ func main() {
 		})
 	}
 
+	// 全部端口绑定成功后再恢复队列，启动失败的实例不能领走任务。
+	for i := range servers {
+		listener, err := net.Listen("tcp", servers[i].srv.Addr)
+		if err != nil {
+			log.Fatalf("绑定 %s 服务端口失败: %v", servers[i].name, err)
+		}
+		servers[i].listener = listener
+	}
+	schedulerDone := aiSvc.StartScheduler(rootCtx)
+	var syncDone <-chan struct{}
+	if !cfg.PureDataMode {
+		syncDone = syncSvc.StartBackgroundLoop(workCtx)
+	} else {
+		log.Println("🛡️  [PureDataMode] 已开启纯数据中心模式：服务端 0 主动请求 B站，全部场次/雪碧图由油猴客户端直连拉取")
+	}
+
 	errCh := make(chan error, len(servers))
 	for _, entry := range servers {
 		entry := entry
+		entry.srv.BaseContext = func(net.Listener) context.Context { return workCtx }
 		go func() {
-			if err := entry.srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := entry.srv.Serve(entry.listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- errors.New(entry.name + " server exited: " + err.Error())
 			}
 		}()
@@ -119,9 +134,9 @@ func main() {
 		log.Printf("❌ [Shutdown] 服务异常退出，触发清理流程: %v", fatalErr)
 	}
 
-	// 停止信号监听并暂停 AI 队列新任务出队
 	stopSignals()
-	aiSvc.SetQueuePaused(true)
+	syncSvc.StopBackgroundLoop()
+	workersDone := aiSvc.StopDispatch()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -137,7 +152,30 @@ func main() {
 			}
 		}()
 	}
-	wg.Wait()
+	httpDone := make(chan struct{})
+	go func() { wg.Wait(); close(httpDone) }()
+	// 最后一秒只用于清理超时任务的持久化状态。
+	drainCtx, stopDrain := context.WithTimeout(shutdownCtx, 14*time.Second)
+	defer stopDrain()
+	drained := waitForShutdown(drainCtx, 10*time.Second, func() {
+		log.Println("[Shutdown] 等待超时，取消仍在执行的识别和同步任务")
+		cancelWork()
+		aiSvc.CancelWorkers()
+	}, httpDone, schedulerDone, syncDone, workersDone)
+	if !drained {
+		log.Println("[Shutdown] 仍有任务未退出，记录本进程的中断任务")
+		for _, entry := range servers {
+			_ = entry.srv.Close()
+		}
+		if err := service.InterruptUnfinishedTasks(shutdownCtx, aiSvc, syncSvc); err != nil {
+			log.Printf("[Shutdown] 写入中断状态失败，将在租约到期后恢复: %v", err)
+		}
+		// 避免在仍有执行者写入时主动关闭底层连接池。
+		if fatalErr != nil {
+			log.Fatal(fatalErr)
+		}
+		return
+	}
 
 	if sqlDB, err := db.DB(); err == nil {
 		if err := sqlDB.Close(); err != nil {
@@ -149,4 +187,26 @@ func main() {
 		log.Fatal(fatalErr)
 	}
 	log.Println("👋 [Shutdown] 服务已安全退出")
+}
+
+// 等待 HTTP、后台巡检和识别执行者，宽限期结束后给取消和写回留出时间。
+func waitForShutdown(ctx context.Context, grace time.Duration, interrupt func(), tasks ...<-chan struct{}) bool {
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	for _, task := range tasks {
+		if task == nil {
+			continue
+		}
+		for task != nil {
+			select {
+			case <-task:
+				task = nil
+			case <-timer.C:
+				interrupt()
+			case <-ctx.Done():
+				return false
+			}
+		}
+	}
+	return ctx.Err() == nil
 }

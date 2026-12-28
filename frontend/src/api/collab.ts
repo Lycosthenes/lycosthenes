@@ -46,7 +46,7 @@ export interface AIAnalysisJob {
   id: number
   session_id: number
   bvid: string
-  status: 'running' | 'done' | 'failed'
+  status: 'queued' | 'running' | 'done' | 'failed' | 'canceled'
   stage: string
   progress: number
   model: string
@@ -410,7 +410,7 @@ export const collabApi = {
     sessionId: number,
     payload?: { draft_ids?: string[]; min_confidence?: number; nickname?: string }
   ) =>
-    request<{ adopted_count: number; segments: SegmentItem[]; job: AIAnalysisJob }>(
+    request<{ adopted_count: number; failed_draft_ids?: string[]; segments: SegmentItem[]; job: AIAnalysisJob }>(
       `/api/v1/sessions/${sessionId}/ai-drafts/adopt`,
       {
         method: 'POST',

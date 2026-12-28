@@ -10,6 +10,10 @@ interface Options {
   onDismiss: (draftId: string) => void
 }
 
+function isActive(status?: AIAnalysisJob['status']) {
+  return status === 'queued' || status === 'running'
+}
+
 export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, reloadSegments, onDismiss }: Options) {
   const aiJob = ref<AIAnalysisJob | null>(null)
   const startingAI = ref(false)
@@ -22,7 +26,7 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
   const highConfPendingDrafts = computed(() =>
     pendingAIDrafts.value.filter((d) => d.confidence >= 75)
   )
-  const isAIRunning = computed(() => startingAI.value || aiJob.value?.status === 'running')
+  const isAIRunning = computed(() => startingAI.value || isActive(aiJob.value?.status))
 
   let generation = 0
   let poll = 0
@@ -58,14 +62,14 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
       if (request !== poll) return
       const previous = aiJob.value?.status
       aiJob.value = job
-      if (job?.status === 'running') {
+      if (isActive(job?.status)) {
         schedulePoll(2000)
-      } else if (previous === 'running' && job?.status === 'done') {
+      } else if (isActive(previous) && job?.status === 'done') {
         showToast('自动分段完成：已将 ' + job.drafts.length + ' 个分段同步至右侧本场共享时间轴', 'success')
         void refreshAllSessions()
       }
     } catch {
-      if (request === poll && aiJob.value?.status === 'running') schedulePoll(3000)
+      if (request === poll && isActive(aiJob.value?.status)) schedulePoll(3000)
     }
   }
 
@@ -78,8 +82,15 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
       if (current !== generation) return
       stopPolling()
       aiJob.value = res.job
-      showToast('已启动 AI 视觉分段分析，进度显示在右侧时间轴顶部...', 'info')
-      schedulePoll(1800)
+      if (isActive(res.job.status)) {
+        showToast(res.job.status === 'queued' ? 'AI 分析已排队，开始后会自动显示进度' : 'AI 分析已启动，进度显示在右侧时间轴顶部', 'info')
+        schedulePoll(1800)
+      } else if (res.job.status === 'done') {
+        showToast('AI 分析已完成', 'success')
+        void refreshAllSessions()
+      } else {
+        showToast(res.job.error_msg || res.job.stage || 'AI 分析未完成', 'warn')
+      }
     } catch (e: any) {
       if (current !== generation) return
       const msg = e?.message || '启动 AI 分析失败'
@@ -113,7 +124,9 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
       if (current !== generation) return
       refreshAllSessions()
       window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
-      if (res.adopted_count > 0) {
+      if (res.failed_draft_ids?.length) {
+        showToast(`已采纳 ${res.adopted_count} 个片段，另有 ${res.failed_draft_ids.length} 条未提交，请核对后重试`, 'warn')
+      } else if (res.adopted_count > 0) {
         showToast(`✓ 已正式采纳并入库 ${res.adopted_count} 个片段（已同步至本场时间轴与首页陈列馆）`, 'success')
       } else {
         showToast('没有符合条件的待审核草稿可采纳', 'info')

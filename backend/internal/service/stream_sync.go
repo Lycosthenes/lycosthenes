@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -16,7 +17,9 @@ import (
 	"biliup-clip/backend/internal/model"
 	"biliup-clip/backend/internal/pkg/bilibili"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -215,7 +218,10 @@ type StreamSyncService struct {
 	alerts    *AlertService
 	aiAuto    *AIAutoTagService
 
-	runMu sync.Mutex // 保证同一时刻只有一个同步任务在执行
+	workerID string
+	stopLoop chan struct{}
+	stopOnce sync.Once
+	runMu    sync.Mutex // 保证同一时刻只有一个同步任务在执行
 
 	stateMu             sync.RWMutex
 	running             bool
@@ -242,6 +248,8 @@ func NewStreamSyncService(
 	consensus *ConsensusService,
 ) *StreamSyncService {
 	svc := &StreamSyncService{
+		workerID:         uuid.NewString(),
+		stopLoop:         make(chan struct{}),
 		cfg:              cfg,
 		db:               db,
 		bili:             bili,
@@ -254,18 +262,20 @@ func NewStreamSyncService(
 	for _, src := range svc.effectiveBackupSources() {
 		svc.backupHasMoreMap[src.MID] = true
 	}
-	// 服务重启时将上次遗留的 running 同步记录标为失败，避免前端误判永久卡死
-	now := time.Now()
-	db.Model(&model.SyncTaskRun{}).Where("status = ?", "running").Updates(map[string]any{
-		"status":      "failed",
-		"error_msg":   "服务重启中断",
-		"finished_at": &now,
-	})
 	svc.loadPersistedCursors()
 	return svc
 }
 
-func (s *StreamSyncService) startSyncTaskRun(kind, trigger string) *model.SyncTaskRun {
+func (s *StreamSyncService) startSyncTaskRun(ctx context.Context, kind, trigger string) (*model.SyncTaskRun, error) {
+	select {
+	case <-s.stopLoop:
+		return nil, ErrServiceStopping
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+	now := time.Now().UTC()
+	expires := now.Add(taskLease)
 	if trigger == "" {
 		trigger = "manual"
 	}
@@ -274,15 +284,17 @@ func (s *StreamSyncService) startSyncTaskRun(kind, trigger string) *model.SyncTa
 		Trigger:   trigger,
 		Status:    "running",
 		Summary:   "正在执行...",
-		StartedAt: time.Now(),
+		StartedAt: now, WorkerID: s.workerID, HeartbeatAt: &now, LeaseUntil: &expires,
 	}
-	_ = s.db.Create(run).Error
+	if err := s.db.WithContext(ctx).Create(run).Error; err != nil {
+		return nil, err
+	}
 	s.stateMu.Lock()
 	s.running = true
 	s.currentTaskKind = kind
 	s.currentTaskTrigger = trigger
 	s.stateMu.Unlock()
-	return run
+	return run, nil
 }
 
 func (s *StreamSyncService) finishSyncTaskRun(run *model.SyncTaskRun, status, summary string, imported, updated, scanned int, errMsg string) {
@@ -296,7 +308,7 @@ func (s *StreamSyncService) finishSyncTaskRun(run *model.SyncTaskRun, status, su
 		return
 	}
 	durMs := now.Sub(run.StartedAt).Milliseconds()
-	_ = s.db.Model(&model.SyncTaskRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+	result := ownedTask(s.db, &model.SyncTaskRun{}, run.ID, s.workerID).Updates(map[string]any{
 		"status":      status,
 		"summary":     summary,
 		"imported":    imported,
@@ -305,7 +317,10 @@ func (s *StreamSyncService) finishSyncTaskRun(run *model.SyncTaskRun, status, su
 		"error_msg":   errMsg,
 		"finished_at": &now,
 		"duration_ms": durMs,
-	}).Error
+	})
+	if result.Error != nil {
+		log.Printf("[Sync] 更新任务 #%d 失败: %v", run.ID, result.Error)
+	}
 }
 
 // ListSyncTaskRuns 返回最近的同步与对账任务执行历史
@@ -468,8 +483,10 @@ func (s *StreamSyncService) IsTrustedOwnerMID(mid int64) bool {
 // 1) 按 scan_interval_minutes 自动拉取官方/第三方最新场次；
 // 2) 按 updating_refresh_minutes 自动复查连载中（sync_status = updating）视频的分P增量（不预热雪碧图）；
 // 3) 管理员在后台调整 SyncPolicy 后 1 分钟内自动热生效，无需重启进程。
-func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) {
+func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		policy := s.GetPolicy()
 		var lastScanAt time.Time
 		var lastUpdatingAt time.Time
@@ -523,6 +540,8 @@ func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-s.stopLoop:
+				return
 			case <-ticker.C:
 				p := s.GetPolicy()
 				if !p.AutoSyncEnabled {
@@ -562,14 +581,14 @@ func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) {
 					}
 				}
 
-					// 可选：同步后自动分析最新已封口且未打标的场次（默认关闭，需在管理后台主动启用，并严格受预算与熔断器约束）
-					if s.aiAuto != nil {
-						if started := s.aiAuto.RunAutoTagPendingSessions(ctx); started > 0 {
-							log.Printf("🤖 [AutoSync] 已自动触发 %d 场新直播的 AI 视觉分段分析", started)
-						}
+				// 可选：同步后自动分析最新已封口且未打标的场次（默认关闭，需在管理后台主动启用，并严格受预算与熔断器约束）
+				if s.aiAuto != nil {
+					if started := s.aiAuto.RunAutoTagPendingSessions(ctx); started > 0 {
+						log.Printf("🤖 [AutoSync] 已自动触发 %d 场新直播的 AI 视觉分段分析", started)
 					}
+				}
 
-					// L3: 低频全量列表与分P自动对账（默认每 7 天一次，仅在到期后执行，避免每次重启空刷）
+				// L3: 低频全量列表与分P自动对账（默认每 7 天一次，仅在到期后执行，避免每次重启空刷）
 				if p.FullReconcileEnabled {
 					s.stateMu.RLock()
 					lastFull := s.lastFullReconcileAt
@@ -604,6 +623,12 @@ func (s *StreamSyncService) StartBackgroundLoop(ctx context.Context) {
 			}
 		}
 	}()
+	return done
+}
+
+// StopBackgroundLoop 停止新的巡检，已开始的同步继续使用其执行上下文。
+func (s *StreamSyncService) StopBackgroundLoop() {
+	s.stopOnce.Do(func() { close(s.stopLoop) })
 }
 
 // RefreshUpdatingVideos 扫描所有处于 updating 状态（以及近 48h 内未锁定）的视频，复查分P与时长变化，并在过静默期后自动封口
@@ -611,7 +636,12 @@ func (s *StreamSyncService) RefreshUpdatingVideos(ctx context.Context) (*Refresh
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 
-	taskRun := s.startSyncTaskRun("refresh_updating", "auto_or_manual")
+	taskRun, err := s.startSyncTaskRun(ctx, "refresh_updating", "auto_or_manual")
+	if err != nil {
+		return nil, err
+	}
+	ctx, stopHeartbeat := withTaskHeartbeat(ctx, s.db, &model.SyncTaskRun{}, taskRun.ID, s.workerID)
+	defer stopHeartbeat()
 	cutoffDate := time.Now().In(cstLocation).AddDate(0, 0, -2).Format("2006-01-02")
 	var targets []model.Video
 	if err := s.db.Where("(sync_status = ? OR (sync_status != ? AND stream_date >= ?))",
@@ -624,6 +654,7 @@ func (s *StreamSyncService) RefreshUpdatingVideos(ctx context.Context) (*Refresh
 	}
 
 	res := &RefreshResult{}
+	var failures []string
 	for _, v := range targets {
 		if ctx.Err() != nil {
 			break
@@ -644,7 +675,9 @@ func (s *StreamSyncService) RefreshUpdatingVideos(ctx context.Context) (*Refresh
 		})
 		if err != nil {
 			res.Failed++
-			res.Details = append(res.Details, fmt.Sprintf("%s 失败: %v", v.BVID, err))
+			detail := fmt.Sprintf("%s 失败: %v", v.BVID, err)
+			failures = append(failures, detail)
+			res.Details = append(res.Details, detail)
 			continue
 		}
 		newParts := len(updatedVideo.Parts)
@@ -663,10 +696,13 @@ func (s *StreamSyncService) RefreshUpdatingVideos(ctx context.Context) (*Refresh
 	s.stateMu.Unlock()
 	sumText := fmt.Sprintf("检查 %d 条连载源，分P增长 %d 条，自动封口 %d 条", res.Checked, res.Updated, res.Settled)
 	st := "done"
-	errStr := ""
+	errStr := strings.Join(failures, "; ")
 	if res.Failed > 0 && res.Checked == res.Failed {
 		st = "failed"
-		errStr = fmt.Sprintf("全部 %d 条刷新失败", res.Failed)
+	}
+	if err := ctx.Err(); err != nil {
+		s.finishSyncTaskRun(taskRun, "failed", "刷新中断", 0, res.Updated, res.Checked, err.Error())
+		return res, err
 	}
 	s.finishSyncTaskRun(taskRun, st, sumText, 0, res.Updated, res.Checked, errStr)
 	return res, nil
@@ -825,7 +861,12 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 		req.SyncBackup = true
 	}
 
-	taskRun := s.startSyncTaskRun(mode, trigger)
+	taskRun, err := s.startSyncTaskRun(ctx, mode, trigger)
+	if err != nil {
+		return nil, err
+	}
+	ctx, stopHeartbeat := withTaskHeartbeat(ctx, s.db, &model.SyncTaskRun{}, taskRun.ID, s.workerID)
+	defer stopHeartbeat()
 	s.stateMu.Lock()
 	s.lastError = ""
 	offCursor := int64(0)
@@ -888,22 +929,13 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 					res.SkippedShort++
 					continue
 				}
-				var existing model.Video
-				if err := s.db.Where("bvid = ?", item.BVID).First(&existing).Error; err == nil {
-					// L1: 免费利用 medialist 已带回的 pages/duration/title 做轻量 Diff，有变化即原地补全分P
-					if updated, _ := s.diffAndSyncExistingVideoFromItem(ctx, &existing, item, model.SourceOfficial, ""); updated {
-						res.UpdatedParts++
-					}
-					if mode == "latest" && res.ScannedOfficial >= req.Count {
-						stopPage = true
-						break
-					}
-					continue
-				}
-				if _, uErr := s.UpsertVideoFromView(ctx, item, UpsertVideoOpts{
-					SourceType: model.SourceOfficial,
-				}); uErr == nil {
+				change, syncErr := s.syncListedVideo(ctx, item, model.SourceOfficial, "")
+				if syncErr != nil {
+					errs = append(errs, fmt.Sprintf("%s: %v", item.BVID, syncErr))
+				} else if change.imported {
 					res.ImportedOfficial++
+				} else if change.updated {
+					res.UpdatedParts++
 				}
 				if res.ImportedOfficial >= req.Count {
 					stopPage = true
@@ -1026,20 +1058,14 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 					matchedCandidates++
 					itemDate := inferViewItemDate(item)
 
-					var existing model.Video
-					if err := s.db.Where("bvid = ?", item.BVID).First(&existing).Error; err != nil {
-						if _, uErr := s.UpsertVideoFromView(ctx, item, UpsertVideoOpts{
-							SourceType:  model.SourceThirdParty,
-							VariantMode: src.VariantMode,
-						}); uErr == nil {
-							res.ImportedBackup++
-							importedForSrc++
-						}
-					} else {
-						// L1: 免费利用 medialist 已带回的 pages/duration/title 做轻量 Diff，有变化即原地补全分P
-						if updated, _ := s.diffAndSyncExistingVideoFromItem(ctx, &existing, item, model.SourceThirdParty, src.VariantMode); updated {
-							res.UpdatedParts++
-						}
+					change, syncErr := s.syncListedVideo(ctx, item, model.SourceThirdParty, src.VariantMode)
+					if syncErr != nil {
+						errs = append(errs, fmt.Sprintf("%s: %v", item.BVID, syncErr))
+					} else if change.imported {
+						res.ImportedBackup++
+						importedForSrc++
+					} else if change.updated {
+						res.UpdatedParts++
 					}
 
 					// 日期已覆盖到目标最早官方直播日期之前（含 1 天缓冲），安全停止
@@ -1092,7 +1118,9 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 						if _, uErr := s.UpsertVideoByBVID(ctx, sv.BVID, UpsertVideoOpts{
 							SourceType:  model.SourceThirdParty,
 							VariantMode: src.VariantMode,
-						}); uErr == nil {
+						}); uErr != nil {
+							errs = append(errs, fmt.Sprintf("%s: %v", sv.BVID, uErr))
+						} else {
 							res.ImportedBackup++
 						}
 					}
@@ -1120,6 +1148,10 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 		s.stateMu.Unlock()
 	}
 
+	if err := ctx.Err(); err != nil {
+		s.finishSyncTaskRun(taskRun, "failed", "同步中断", res.ImportedOfficial+res.ImportedBackup, res.UpdatedParts, res.ScannedOfficial+res.ScannedBackup, err.Error())
+		return res, err
+	}
 	var afterSessions int64
 	s.db.Model(&model.StreamSession{}).Count(&afterSessions)
 	if afterSessions > beforeSessions {
@@ -1165,13 +1197,22 @@ func (s *StreamSyncService) UpsertVideoFromView(
 	}
 	// 若列表接口未携带分P详情，自动回退拉取单视频详情补全 Pages
 	if len(view.Pages) == 0 {
+		if s.bili == nil {
+			return nil, fmt.Errorf("%s 缺少分 P 详情", view.BVID)
+		}
 		fullView, err := s.bili.GetVideoView(ctx, view.BVID)
 		if err != nil {
 			return nil, err
 		}
+		if fullView.BVID != view.BVID {
+			return nil, fmt.Errorf("分 P 详情与请求的 BV 号不一致")
+		}
 		view = fullView
 	}
 
+	if err := validateVideoParts(view); err != nil {
+		return nil, err
+	}
 	if view.Duration > 0 && view.Duration < 60 {
 		return nil, fmt.Errorf("跳过时长仅 %d 秒的断流无效短回放 (%s)", view.Duration, view.BVID)
 	}
@@ -1231,166 +1272,209 @@ func (s *StreamSyncService) UpsertVideoFromView(
 	}
 	variant := ResolveVideoVariant(sourceType, view.Title, variantMode, titleRules.ExtractVariant(view.Title), partTitles)
 
-	var existingVideo model.Video
-	alreadyExists := s.db.Where("bvid = ?", view.BVID).First(&existingVideo).Error == nil
-	if alreadyExists && existingVideo.SyncStatus == model.VideoSyncLocked {
-		s.db.Preload("Parts", func(db *gorm.DB) *gorm.DB {
-			return db.Order("page ASC")
-		}).First(&existingVideo, existingVideo.ID)
-		EnrichVideoTimeline(&existingVideo)
-		return &existingVideo, nil
-	}
-	var prevPartsCount int64
-	if alreadyExists {
-		s.db.Model(&model.VideoPart{}).Where("video_id = ?", existingVideo.ID).Count(&prevPartsCount)
-	}
-
-	var sess *model.StreamSession
-	if alreadyExists && opts.PreserveSession && existingVideo.SessionID > 0 {
-		var existingSess model.StreamSession
-		if err := s.db.First(&existingSess, existingVideo.SessionID).Error; err == nil {
-			sess = &existingSess
-		}
-	}
-	if sess == nil {
-		var err error
-		sess, err = s.resolveTargetSession(view, sourceType, streamDate, firstPartClock, firstRoomTitle, hasPartClock, existingVideo, alreadyExists, opts)
-		if err != nil {
-			return nil, err
-		}
-		if cleaned := titleRules.CleanTitle(view.Title); cleaned != "" && sess.Title == view.Title {
-			sess.Title = cleaned
-			_ = s.db.Model(sess).Update("title", cleaned).Error
-		}
-	}
-	streamDate = sess.StreamDate
-
-	now := time.Now()
+	// 策略读取和外部请求放在事务外，事务内只使用 tx。
 	policy := s.GetPolicy()
-	var existPtr *model.Video
-	if alreadyExists {
-		existPtr = &existingVideo
-	}
-	newSyncStatus, partsChanged := EvaluateVideoSyncStatus(
-		existPtr,
-		int(prevPartsCount),
-		len(view.Pages),
-		view.Duration,
-		streamDate,
-		pubTime,
-		now,
-		policy,
-	)
-
-	video := existingVideo
-	video.SessionID = sess.ID
-	video.BVID = view.BVID
-	video.AID = view.AID
-	video.Title = view.Title
-	video.Cover = view.Pic
-	video.Duration = view.Duration
-	video.PubDate = pubTime
-	video.StreamDate = streamDate
-	video.OwnerMID = view.Owner.MID
-	video.OwnerName = view.Owner.Name
-	video.SourceType = sourceType
-	video.Variant = variant
-	video.SyncStatus = newSyncStatus
-	video.LastSyncedAt = &now
-	if partsChanged || video.LastPartsChangedAt == nil {
-		video.LastPartsChangedAt = &now
-	}
-	if opts.OffsetSec != 0 || !alreadyExists {
-		video.OffsetSec = opts.OffsetSec
-	}
-
-	if !alreadyExists {
-		if createErr := s.db.Create(&video).Error; createErr != nil {
-			return nil, createErr
+	var video model.Video
+	var oldSessionID uint
+	var changed bool
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("bvid = ?", view.BVID).First(&video).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
 		}
-	} else {
-		if saveErr := s.db.Save(&video).Error; saveErr != nil {
-			return nil, saveErr
+		exists := err == nil
+		oldSessionID = video.SessionID
+		if exists && video.SyncStatus == model.VideoSyncLocked {
+			return loadVideoParts(tx, &video)
 		}
-	}
+		var prevPartsCount int64
+		if exists {
+			if err := tx.Model(&model.VideoPart{}).Where("video_id = ?", video.ID).Count(&prevPartsCount).Error; err != nil {
+				return err
+			}
+		}
 
-	activeCIDs := make([]int64, 0, len(view.Pages))
-	for _, p := range view.Pages {
-		if p.CID <= 0 {
-			continue
+		sess, err := resolveTargetSession(tx, view, sourceType, streamDate, firstRoomTitle, video, opts)
+		if err != nil {
+			return err
 		}
-		activeCIDs = append(activeCIDs, p.CID)
-		var part model.VideoPart
-		pErr := s.db.Where("cid = ?", p.CID).First(&part).Error
-		part.VideoID = video.ID
-		part.BVID = video.BVID
-		part.CID = p.CID
-		part.Page = p.Page
-		part.PartTitle = p.Part
-		part.Duration = p.Duration
-		if pErr != nil {
-			_ = s.db.Create(&part).Error
+		if cleaned := titleRules.CleanTitle(view.Title); cleaned != "" && sess.Title == view.Title && !(opts.PreserveSession && oldSessionID > 0) {
+			if err := tx.Model(sess).Update("title", cleaned).Error; err != nil {
+				return err
+			}
+		}
+
+		now := time.Now()
+		var previous *model.Video
+		if exists {
+			previous = &video
+		}
+		status, partsChanged := EvaluateVideoSyncStatus(previous, int(prevPartsCount), len(view.Pages),
+			view.Duration, sess.StreamDate, pubTime, now, policy)
+		video.SessionID = sess.ID
+		video.BVID = view.BVID
+		video.AID = view.AID
+		video.Title = view.Title
+		video.Cover = view.Pic
+		video.Duration = view.Duration
+		video.PubDate = pubTime
+		video.StreamDate = sess.StreamDate
+		video.OwnerMID = view.Owner.MID
+		video.OwnerName = view.Owner.Name
+		video.SourceType = sourceType
+		video.Variant = variant
+		video.SyncStatus = status
+		video.LastSyncedAt = &now
+		if partsChanged || video.LastPartsChangedAt == nil {
+			video.LastPartsChangedAt = &now
+		}
+		if opts.OffsetSec != 0 || !exists {
+			video.OffsetSec = opts.OffsetSec
+		}
+		var write *gorm.DB
+		if exists {
+			write = tx.Select("*").Omit("Parts").Updates(&video)
 		} else {
-			_ = s.db.Save(&part).Error
+			write = tx.Create(&video)
 		}
+		if write.Error != nil {
+			return write.Error
+		}
+		if write.RowsAffected != 1 {
+			return errors.New("录像元数据未写入")
+		}
+		if err := syncVideoParts(tx, video.ID, view); err != nil {
+			return err
+		}
+		if oldSessionID != 0 && oldSessionID != video.SessionID {
+			if _, err := recomputeSessionOfficialOffsets(tx, oldSessionID); err != nil {
+				return err
+			}
+		}
+		if _, err := recomputeSessionOfficialOffsets(tx, video.SessionID); err != nil {
+			return err
+		}
+		// 读取重算后的偏移和保留的雪碧图，确认旧 CID 已清理。
+		if err := loadVideoParts(tx, &video); err != nil {
+			return err
+		}
+		if len(video.Parts) != len(view.Pages) {
+			return errors.New("写入后分 P 数量不匹配")
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("同步 %s 失败: %w", view.BVID, err)
 	}
-	// 当 B站返回了完整非空分P列表时，清理已被 UP 主删除/替换的孤立旧分P（保留所有仍存在的 CID 及其 videoshot_json）
-	if len(activeCIDs) > 0 {
-		_ = s.db.Where("video_id = ? AND cid NOT IN ?", video.ID, activeCIDs).Delete(&model.VideoPart{}).Error
+	if changed && s.consensus != nil {
+		if oldSessionID != 0 && oldSessionID != video.SessionID {
+			s.consensus.InvalidateSession(oldSessionID)
+		}
+		s.consensus.InvalidateSession(video.SessionID)
 	}
-
-	s.db.Preload("Parts", func(db *gorm.DB) *gorm.DB {
-		return db.Order("page ASC")
-	}).First(&video, video.ID)
 	EnrichVideoTimeline(&video)
-
-	// 若该场次存在多个官方分段 BV（如网络断流重连或跨零点续播），自动按物理断流空档推算每段官方 BV 的精确 offset_sec
-	s.recomputeSessionOfficialOffsets(sess.ID)
-	if s.consensus != nil {
-		s.consensus.InvalidateSession(sess.ID)
-	}
 	return &video, nil
 }
 
-// recomputeSessionOfficialOffsets 重算多段官方回放场次（或无官方单日多稿第三方场次）下每个视频的 offset_sec
-func (s *StreamSyncService) recomputeSessionOfficialOffsets(sessionID uint) int {
-	var vids []model.Video
-	s.db.Preload("Parts", func(db *gorm.DB) *gorm.DB {
-		return db.Order("page ASC")
-	}).Where("session_id = ?", sessionID).Find(&vids)
+func loadVideoParts(tx *gorm.DB, video *model.Video) error {
+	return tx.Preload("Parts", func(q *gorm.DB) *gorm.DB {
+		return q.Order("page ASC")
+	}).First(video, video.ID).Error
+}
 
+// 只有完整且顺序明确的分 P 列表才能用于删除旧 CID。
+func validateVideoParts(view *bilibili.VideoViewData) error {
+	n := len(view.Pages)
+	if n == 0 || (view.Videos > 0 && view.Videos != n) {
+		return fmt.Errorf("%s 分 P 不完整，声明 %d 条，收到 %d 条", view.BVID, view.Videos, n)
+	}
+	seen := make(map[int64]bool, n)
+	total := 0
+	for i, p := range view.Pages {
+		if p.Page != i+1 || p.CID <= 0 || seen[p.CID] || p.Duration <= 0 {
+			return fmt.Errorf("%s 第 %d 个分 P 数据无效或重复", view.BVID, i+1)
+		}
+		seen[p.CID] = true
+		total += p.Duration
+	}
+	// 列表接口的数量可能由 pages 长度推算。每 P 容许一秒取整误差。
+	if total+n < view.Duration {
+		return fmt.Errorf("%s 分 P 总时长 %d 秒，未覆盖视频时长 %d 秒", view.BVID, total, view.Duration)
+	}
+	return nil
+}
+
+func syncVideoParts(tx *gorm.DB, videoID uint, view *bilibili.VideoViewData) error {
+	parts := make([]model.VideoPart, len(view.Pages))
+	cids := make([]int64, len(view.Pages))
+	for i, p := range view.Pages {
+		parts[i] = model.VideoPart{VideoID: videoID, BVID: view.BVID, CID: p.CID, Page: p.Page, PartTitle: p.Part, Duration: p.Duration}
+		cids[i] = p.CID
+	}
+	// 只更新上游字段，避免覆盖并发缓存的 videoshot_json 或挪用别的录像的 CID。
+	res := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "cid"}},
+		DoUpdates: clause.AssignmentColumns([]string{"bvid", "page", "part_title", "duration", "updated_at"}),
+		Where: clause.Where{Exprs: []clause.Expression{
+			clause.Eq{Column: clause.Column{Table: "video_parts", Name: "video_id"}, Value: videoID},
+		}},
+	}).CreateInBatches(&parts, 100)
+	if res.Error != nil {
+		return fmt.Errorf("写入分 P: %w", res.Error)
+	}
+	if res.RowsAffected != int64(len(parts)) {
+		return fmt.Errorf("分 P 写入不完整，部分 CID 可能属于其他录像")
+	}
+	if err := tx.Where("video_id = ? AND cid NOT IN ?", videoID, cids).Delete(&model.VideoPart{}).Error; err != nil {
+		return fmt.Errorf("清理旧分 P: %w", err)
+	}
+	return nil
+}
+
+// recomputeSessionOfficialOffsets 重算多段官方回放场次（或无官方单日多稿第三方场次）下每个视频的 offset_sec。
+func recomputeSessionOfficialOffsets(tx *gorm.DB, sessionID uint) (int, error) {
+	var vids []model.Video
+	if err := tx.Preload("Parts", func(q *gorm.DB) *gorm.DB {
+		return q.Omit("videoshot_json").Order("page ASC")
+	}).Where("session_id = ?", sessionID).Find(&vids).Error; err != nil {
+		return 0, err
+	}
 	updates := RecomputeMultiOfficialOffsets(vids)
 	if len(updates) == 0 {
 		updates = RecomputeMultiThirdPartyOffsets(vids)
 	}
 	updated := 0
 	for vidID, offset := range updates {
-		if err := s.db.Model(&model.Video{}).Where("id = ?", vidID).Update("offset_sec", offset).Error; err == nil {
-			updated++
+		res := tx.Model(&model.Video{}).Where("id = ? AND sync_status <> ?", vidID, model.VideoSyncLocked).Update("offset_sec", offset)
+		if res.Error != nil {
+			return updated, fmt.Errorf("重算视频 %d 偏移: %w", vidID, res.Error)
 		}
+		updated += int(res.RowsAffected)
 	}
-	return updated
+	return updated, nil
 }
 
 // resolveTargetSession 智能匹配或创建直播场次（按「直播日」归并，支持同一场次多段官方 BV 共存）：
-// 1. 凌晨 00:00~05:59 断播续播（如 12月16日01点场）已通过 NormalizeBroadcastDate 归一化到前一日直播日；
-// 2. 同一直播日内的多段官方回放（网络断流几分钟重连、跨零点续播或上下午分播）与第三方全天录播自动归入同一场次，
-//    并保持最长主回放的标题作为场次主标题，避免 5 分钟断流碎片抢占标题与封面。
-func (s *StreamSyncService) resolveTargetSession(
+//  1. 凌晨 00:00~05:59 断播续播（如 12月16日01点场）已通过 NormalizeBroadcastDate 归一化到前一日直播日；
+//  2. 同一直播日内的多段官方回放（网络断流几分钟重连、跨零点续播或上下午分播）与第三方全天录播自动归入同一场次，
+//     并保持最长主回放的标题作为场次主标题，避免 5 分钟断流碎片抢占标题与封面。
+func resolveTargetSession(
+	tx *gorm.DB,
 	view *bilibili.VideoViewData,
 	sourceType string,
 	streamDate string,
-	firstPartClock time.Time,
 	firstRoomTitle string,
-	hasPartClock bool,
 	existingVideo model.Video,
-	alreadyExists bool,
 	opts UpsertVideoOpts,
 ) (*model.StreamSession, error) {
+	if opts.PreserveSession && existingVideo.SessionID > 0 {
+		opts.SessionID = existingVideo.SessionID
+	}
 	if opts.SessionID > 0 {
 		var sess model.StreamSession
-		if err := s.db.First(&sess, opts.SessionID).Error; err != nil {
-			return nil, fmt.Errorf("指定的直播场次 #%d 不存在", opts.SessionID)
+		if err := tx.First(&sess, opts.SessionID).Error; err != nil {
+			return nil, fmt.Errorf("读取指定直播场次 #%d: %w", opts.SessionID, err)
 		}
 		return &sess, nil
 	}
@@ -1400,22 +1484,26 @@ func (s *StreamSyncService) resolveTargetSession(
 			StreamDate: streamDate,
 			Title:      buildFriendlySessionTitle(view.Title, firstRoomTitle),
 		}
-		if err := s.db.Create(&sess).Error; err != nil {
+		if err := tx.Create(&sess).Error; err != nil {
 			return nil, err
 		}
 		return &sess, nil
 	}
 
 	// 若该视频已在库中且未指定强制迁移场次，保持其现有场次归属
-	if alreadyExists && existingVideo.SessionID > 0 {
+	if existingVideo.SessionID > 0 {
 		var sess model.StreamSession
-		if err := s.db.First(&sess, existingVideo.SessionID).Error; err == nil {
+		if err := tx.First(&sess, existingVideo.SessionID).Error; err == nil {
 			return &sess, nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
 		}
 	}
 
 	var candidates []model.StreamSession
-	s.db.Preload("Videos.Parts").Where("stream_date = ?", streamDate).Order("id ASC").Find(&candidates)
+	if err := tx.Preload("Videos").Where("stream_date = ?", streamDate).Order("id ASC").Find(&candidates).Error; err != nil {
+		return nil, err
+	}
 
 	var chosen *model.StreamSession
 	if len(candidates) > 0 {
@@ -1448,7 +1536,7 @@ func (s *StreamSyncService) resolveTargetSession(
 			StreamDate: streamDate,
 			Title:      friendlyTitle,
 		}
-		if err := s.db.Create(&sess).Error; err != nil {
+		if err := tx.Create(&sess).Error; err != nil {
 			return nil, err
 		}
 		return &sess, nil
@@ -1469,7 +1557,9 @@ func (s *StreamSyncService) resolveTargetSession(
 	}
 	if shouldUpgradeTitle && chosen.Title != friendlyTitle {
 		chosen.Title = friendlyTitle
-		_ = s.db.Model(chosen).Update("title", friendlyTitle).Error
+		if err := tx.Model(chosen).Update("title", friendlyTitle).Error; err != nil {
+			return nil, err
+		}
 	}
 	return chosen, nil
 }
@@ -1558,7 +1648,11 @@ func (s *StreamSyncService) AutoRepairSplitSessions() (mergedCount int, offsetUp
 				_ = s.db.Model(only).Update("stream_date", bDate).Error
 				_ = s.db.Model(&model.Video{}).Where("session_id = ?", only.ID).Update("stream_date", bDate).Error
 			}
-			offsetUpdated += s.recomputeSessionOfficialOffsets(only.ID)
+			n, updateErr := recomputeSessionOfficialOffsets(s.db, only.ID)
+			offsetUpdated += n
+			if updateErr != nil {
+				return mergedCount, offsetUpdated, details, updateErr
+			}
 			continue
 		}
 
@@ -1598,13 +1692,18 @@ func (s *StreamSyncService) AutoRepairSplitSessions() (mergedCount int, offsetUp
 		dst := list[0]
 		mergedIDs := make([]uint, 0, len(list)-1)
 		allVideos := append([]model.Video(nil), dst.Videos...)
+		groupIDs := []uint{dst.ID}
 		for _, src := range list[1:] {
+			groupIDs = append(groupIDs, src.ID)
 			allVideos = append(allVideos, src.Videos...)
 		}
 		// 预先算好合并后每个官方视频的 offset_sec，方便如果 src 上有人工切片时做时间平移
 		plannedOffsets := RecomputeMultiOfficialOffsets(allVideos)
 
 		txErr := s.db.Transaction(func(tx *gorm.DB) error {
+			if err := RequireIdleAISessions(tx, groupIDs...); err != nil {
+				return err
+			}
 			for _, src := range list[1:] {
 				// 计算 src 相对 dst 的时间偏移（如果 src 本身只包含后半段官方视频，且其上有人工切片，平移切片时间）
 				shiftSec := 0.0
@@ -1692,6 +1791,10 @@ func (s *StreamSyncService) AutoRepairSplitSessions() (mergedCount int, offsetUp
 			}
 			return nil
 		})
+		if errors.Is(txErr, ErrAISessionBusy) {
+			details = append(details, fmt.Sprintf("%s: 场次 %v 存在活跃 AI 任务，跳过合并", bDate, groupIDs))
+			continue
+		}
 		if txErr != nil {
 			return mergedCount, offsetUpdated, details, txErr
 		}

@@ -107,6 +107,14 @@ func (s *Server) handleImportSessionAIDrafts(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"job": job})
 }
 
+func draftWriteError(c *gin.Context, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, service.ErrDraftChanged) {
+		status = http.StatusConflict
+	}
+	c.JSON(status, gin.H{"error": err.Error()})
+}
+
 func (s *Server) handleAdoptSessionAIDrafts(c *gin.Context) {
 	pubUserID := s.extractPublicUserID(c)
 	if pubUserID == "" {
@@ -125,7 +133,10 @@ func (s *Server) handleAdoptSessionAIDrafts(c *gin.Context) {
 		MinConfidence int      `json:"min_confidence"` // 可选：仅采纳置信度 >= 此值的草稿
 		Nickname      string   `json:"nickname"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "采纳参数无效"})
+		return
+	}
 
 	res, err := s.aiSvc.AdoptDrafts(
 		c.Request.Context(),
@@ -137,7 +148,7 @@ func (s *Server) handleAdoptSessionAIDrafts(c *gin.Context) {
 		s.isAdmin(c),
 	)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		draftWriteError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, res)
@@ -156,7 +167,7 @@ func (s *Server) handleDismissSessionAIDraft(c *gin.Context) {
 	}
 	job, err := s.aiSvc.DismissDraft(uint(sid), draftID)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		draftWriteError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"job": job})
@@ -186,7 +197,7 @@ func (s *Server) handleUpdateSessionAIDraft(c *gin.Context) {
 	}
 	job, err := s.aiSvc.UpdateDraft(uint(sid), draftID, req.StartTime, req.EndTime, req.GameID, req.SubTag, req.Note)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		draftWriteError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"job": job})

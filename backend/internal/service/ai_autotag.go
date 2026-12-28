@@ -8,13 +8,14 @@ import (
 	"log"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 
 	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
 	"biliup-clip/backend/internal/pkg/bilibili"
 	"biliup-clip/backend/internal/pkg/steam"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -43,8 +44,12 @@ type AIAutoTagService struct {
 	mu             sync.Mutex
 	runningSess    map[uint]uint               // sessionID -> jobID
 	cancelFuncs    map[uint]context.CancelFunc // jobID -> cancelFunc
-	queuePaused    bool
 	maxConcurrency int
+	workerID       string
+	stopping       atomic.Bool
+	workers        sync.WaitGroup
+	workerCtx      context.Context
+	cancelWorkers  context.CancelCauseFunc
 }
 
 func NewAIAutoTagService(
@@ -54,17 +59,7 @@ func NewAIAutoTagService(
 	mediaCache *MediaCacheService,
 	consensus *ConsensusService,
 ) *AIAutoTagService {
-	// 启动时把上次异常退出遗留的 running 任务标记为失败，避免前端死等
-	now := time.Now()
-	db.Model(&model.AIAnalysisJob{}).
-		Where("status = ?", AIJobStatusRunning).
-		Updates(map[string]any{
-			"status":      AIJobStatusFailed,
-			"stage":       "服务重启中断，请重新发起分析",
-			"error_msg":   "后端服务重启导致分析中断",
-			"finished_at": &now,
-		})
-
+	ctx, cancel := context.WithCancelCause(context.Background())
 	return &AIAutoTagService{
 		cfg:            cfg,
 		db:             db,
@@ -74,6 +69,9 @@ func NewAIAutoTagService(
 		runningSess:    make(map[uint]uint),
 		cancelFuncs:    make(map[uint]context.CancelFunc),
 		maxConcurrency: 1,
+		workerID:       uuid.NewString(),
+		workerCtx:      ctx,
+		cancelWorkers:  cancel,
 	}
 }
 
@@ -117,9 +115,7 @@ func isUnconfirmedPlaceholderName(name string) bool {
 }
 
 func (a *AIAutoTagService) GetStatus() AIStatusInfo {
-	a.mu.Lock()
-	running := len(a.runningSess)
-	a.mu.Unlock()
+	running := a.runningCount()
 
 	aiCfg := a.LoadAIConfig()
 	snap := a.GetQuotaSnapshot()
@@ -155,7 +151,7 @@ func (a *AIAutoTagService) activeModel() string {
 // GetLatestJob 获取某场直播最新的 AI 分析任务及丰富后的草稿列表
 func (a *AIAutoTagService) GetLatestJob(sessionID uint) (*model.AIAnalysisJob, error) {
 	var job model.AIAnalysisJob
-	if err := a.db.Where("session_id = ?", sessionID).Order("id DESC").First(&job).Error; err != nil {
+	if err := a.db.Where("session_id = ? AND "+attemptFilter, sessionID).Order("id DESC").First(&job).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -203,69 +199,53 @@ func (a *AIAutoTagService) hydrateJobDrafts(job *model.AIAnalysisJob) {
 	job.Drafts = drafts
 }
 
-// StartAnalysis 启动一场直播的异步 AI 视觉分析（若已在运行则直接返回运行中的任务）
+// StartAnalysis 手动提交单场任务，重复请求返回现有排队或运行中的任务。
 func (a *AIAutoTagService) StartAnalysis(sessionID uint, preferredBVID string) (*model.AIAnalysisJob, error) {
 	return a.StartAnalysisWithOptions(sessionID, preferredBVID, AnalysisOptions{})
 }
 
-// StartAnalysisWithOptions 支持按自动/手动触发模式执行三维度预算与熔断器校验
 func (a *AIAutoTagService) StartAnalysisWithOptions(sessionID uint, preferredBVID string, opts AnalysisOptions) (*model.AIAnalysisJob, error) {
-	if a.loadShot == nil {
-		return nil, errors.New("雪碧图加载器未初始化")
-	}
-	if err := a.CheckQuotaBeforeRun(opts.IsAuto, opts.IgnoreBudget); err != nil {
-		return nil, err
-	}
-
-	var sess model.StreamSession
-	if err := a.db.Preload("Videos.Parts").First(&sess, sessionID).Error; err != nil {
-		return nil, fmt.Errorf("直播场次 #%d 不存在", sessionID)
-	}
-	if len(sess.Videos) == 0 {
-		return nil, errors.New("该直播场次下没有任何视频源")
-	}
-
-	aiCfg := a.LoadAIConfig()
-
-	a.mu.Lock()
-	if existingJobID, ok := a.runningSess[sessionID]; ok {
-		a.mu.Unlock()
-		var existing model.AIAnalysisJob
-		if err := a.db.First(&existing, existingJobID).Error; err != nil {
-			return nil, err
-		}
-		a.hydrateJobDrafts(&existing)
-		return &existing, nil
-	}
-
-	chosenVideo := pickBestAnalysisVideo(sess.Videos, preferredBVID)
-	now := time.Now()
 	trigger := "manual"
 	if opts.IsAuto {
 		trigger = "auto"
 	}
-	job := model.AIAnalysisJob{
-		SessionID:    sessionID,
-		BVID:         chosenVideo.BVID,
-		Provider:     aiCfg.Provider,
-		Status:       AIJobStatusRunning,
-		Stage:        "正在拉取全分P雪碧图与标题先验线索...",
-		Progress:     8,
-		Model:        aiCfg.Model,
-		Trigger:      trigger,
-		Attempt:      a.nextSessionAttempt(sessionID),
-		IgnoreBudget: opts.IgnoreBudget,
-		StartedAt:    &now,
-	}
-	if err := a.db.Create(&job).Error; err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	a.startAnalysisLocked(job.ID, sess, chosenVideo, aiCfg, opts)
-	a.mu.Unlock()
+	job, _, err := a.submitAnalysis(sessionID, preferredBVID, trigger, opts.IgnoreBudget, 0)
+	return job, err
+}
 
-	job.Drafts = []model.AIDraftSegment{}
-	return &job, nil
+func (a *AIAutoTagService) submitAnalysis(sessionID uint, preferredBVID, trigger string, ignoreBudget bool, retryOf uint) (*model.AIAnalysisJob, bool, error) {
+	if a.loadShot == nil {
+		return nil, false, errors.New("雪碧图加载器未初始化")
+	}
+	if job, err := a.activeJob(sessionID); err != nil || job != nil {
+		return job, false, err
+	}
+	// 保留单场请求的即时预算反馈；实际执行前，调度器仍按当时的用量复核。
+	cfg, err := a.readAIConfig()
+	if err != nil {
+		return nil, false, err
+	}
+	// 重试允许先排队，仍要求有可用引擎。
+	if err := a.checkQuota(cfg, trigger == "auto", ignoreBudget || trigger == "retry"); err != nil {
+		return nil, false, err
+	}
+	var sess model.StreamSession
+	if err := a.db.Preload("Videos.Parts").First(&sess, sessionID).Error; err != nil {
+		return nil, false, fmt.Errorf("加载直播场次 #%d: %w", sessionID, err)
+	}
+	if len(sess.Videos) == 0 {
+		return nil, false, errors.New("该直播场次下没有任何视频源")
+	}
+	job, created, err := a.enqueueAnalysis(sess, preferredBVID, trigger, ignoreBudget, retryOf, cfg)
+	if err != nil || !created {
+		return job, created, err
+	}
+	a.dispatchQueue()
+	if err := a.db.First(job, job.ID).Error; err != nil {
+		return nil, true, err
+	}
+	a.hydrateJobDrafts(job)
+	return job, true, nil
 }
 
 // RunAutoTagPendingSessions 供后台定时循环调用：在开启 auto_tag_enabled 且未达预算/熔断时自动分析最新未打标场次
@@ -273,29 +253,36 @@ func (a *AIAutoTagService) RunAutoTagPendingSessions(ctx context.Context) int {
 	if a == nil || a.db == nil || a.loadShot == nil {
 		return 0
 	}
-	aiCfg := a.LoadAIConfig()
-	if !aiCfg.AutoTagEnabled || aiCfg.Provider == AIProviderDisabled || !aiCfg.IsConfigured() || aiCfg.CircuitBroken {
+	aiCfg, err := a.readAIConfig()
+	if err != nil || !aiCfg.AutoTagEnabled || aiCfg.Provider == AIProviderDisabled || !aiCfg.IsConfigured() || aiCfg.CircuitBroken {
 		return 0
 	}
-	if err := a.CheckQuotaBeforeRun(true, false); err != nil {
+	if err := a.checkQuota(aiCfg, true, false); err != nil {
 		return 0
 	}
 
 	// 挑选近期已封口（非 updating）且既无人工分段也无完成 AI 草稿的场次
 	var recent []model.StreamSession
-	a.db.Preload("Videos.Parts").Order("stream_date DESC, id DESC").Limit(12).Find(&recent)
-	if len(recent) == 0 {
+	db := a.db.WithContext(ctx)
+	if err := db.Preload("Videos.Parts").Order("stream_date DESC, id DESC").Limit(12).Find(&recent).Error; err != nil || len(recent) == 0 {
 		return 0
 	}
 
 	var segSIDs []uint
-	a.db.Model(&model.Segment{}).Where("score > ? AND shadow_hidden = ?", HideScoreThreshold, false).Distinct("session_id").Pluck("session_id", &segSIDs)
+	if err := db.Model(&model.Segment{}).Where("score > ? AND shadow_hidden = ?", HideScoreThreshold, false).Distinct("session_id").Pluck("session_id", &segSIDs).Error; err != nil {
+		return 0
+	}
 	tagged := make(map[uint]bool, len(segSIDs))
 	for _, id := range segSIDs {
 		tagged[id] = true
 	}
 	var jobSIDs []uint
-	a.db.Model(&model.AIAnalysisJob{}).Where("status IN ?", []string{AIJobStatusDone, AIJobStatusRunning}).Distinct("session_id").Pluck("session_id", &jobSIDs)
+	if err := db.Model(&model.AIAnalysisJob{}).
+		Where("status IN ? OR (id IN ("+latestAttemptIDs+") AND (error_kind = ? OR status = ?))",
+			[]string{AIJobStatusDone, AIJobStatusQueued, AIJobStatusRunning}, "interrupted", AIJobStatusCanceled).
+		Distinct("session_id").Pluck("session_id", &jobSIDs).Error; err != nil {
+		return 0
+	}
 	for _, id := range jobSIDs {
 		tagged[id] = true
 	}
@@ -319,13 +306,15 @@ func (a *AIAutoTagService) RunAutoTagPendingSessions(ctx context.Context) int {
 		if stillUpdating {
 			continue
 		}
-		if err := a.CheckQuotaBeforeRun(true, false); err != nil {
-			break
-		}
-		if _, err := a.StartAnalysisWithOptions(sess.ID, "", AnalysisOptions{IsAuto: true}); err != nil {
+		_, created, err := a.enqueueAnalysis(sess, "", "auto", false, 0, aiCfg)
+		if err != nil {
 			log.Printf("⚠️ [AIAutoTag:auto] skip session #%d: %v", sess.ID, err)
 			break
 		}
+		if !created {
+			continue
+		}
+		a.dispatchQueue()
 		started++
 		// 每次同步周期最多排队启动 1 场，避免并发打爆上游速率与内存
 		break
