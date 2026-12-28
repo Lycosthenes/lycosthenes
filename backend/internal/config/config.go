@@ -18,9 +18,10 @@ type BackupSourceConfig struct {
 	ShortName        string   `json:"short_name"`                   // UI 胶囊短名
 	ListType         int      `json:"list_type"`                    // 1=Space全投稿, 5=Series系列
 	BizID            int64    `json:"biz_id"`                       // 默认与 MID 相同
-	TitleInclude     string   `json:"title_include"`                // 标题必须包含的关键词（为空表示专号不过滤）
-	TitleExclude     []string `json:"title_exclude,omitempty"`      // 标题排除关键词（如 合集/切片/其他主播）
-	ExcludeSeriesIDs []int64  `json:"exclude_series_ids,omitempty"` // 离线同步时自动跳过的非录播系列 ID
+	TitleInclude     string           `json:"title_include"`                // 标题必须包含的关键词（为空表示专号不过滤）
+	TitleExclude     []string         `json:"title_exclude,omitempty"`      // 标题排除关键词（如 合集/切片/其他主播）
+	TitleRules       TitleRulesConfig `json:"title_rules,omitempty"`        // 标题正则筛选与结构化信息提取规则
+	ExcludeSeriesIDs []int64          `json:"exclude_series_ids,omitempty"` // 离线同步时自动跳过的非录播系列 ID
 	VariantMode      string   `json:"variant_mode"`                 // "default_danmaku" | "default_clean"
 	ParserProfile    string   `json:"parser_profile"`               // "recorder_ymd_hms" | "cn_md_hm"
 	Priority         int      `json:"priority"`                     // 同场排序优先级（越小越靠前）
@@ -58,7 +59,7 @@ func (s BackupSourceConfig) EffectiveMinDuration() int {
 	return 60
 }
 
-// MatchesTitle 判断视频标题是否符合该录播源的收录过滤规则
+// MatchesTitle 判断视频标题是否符合该录播源的收录过滤规则（关键词 + 正则按 AND 生效）
 func (s BackupSourceConfig) MatchesTitle(title string) bool {
 	if kw := strings.TrimSpace(s.TitleInclude); kw != "" {
 		if !strings.Contains(title, kw) {
@@ -70,7 +71,7 @@ func (s BackupSourceConfig) MatchesTitle(title string) bool {
 			return false
 		}
 	}
-	return true
+	return s.TitleRules.Matches(title)
 }
 
 // BackupSourcePriorityByMID 返回第三方录播 UP 主的同场展示/对齐默认优先级（越小越靠前，优先以 SourcesConfig.Priority 为准）
@@ -88,21 +89,28 @@ func (c *Config) SourcePriority(mid int64) int {
 
 // SourcesConfig 描述可从管理后台热修改的主播官方源与第三方录播源配置
 type SourcesConfig struct {
-	TargetUPMID      int64                `json:"target_up_mid"`
-	TargetUPName     string               `json:"target_up_name"`
-	OfficialSeriesID int64                `json:"official_series_id"`
-	BackupSources    []BackupSourceConfig `json:"backup_sources"`
+	TargetUPMID        int64                `json:"target_up_mid"`
+	TargetUPName       string               `json:"target_up_name"`
+	OfficialSeriesID   int64                `json:"official_series_id"`
+	OfficialTitleRules TitleRulesConfig     `json:"official_title_rules,omitempty"`
+	BackupSources      []BackupSourceConfig `json:"backup_sources"`
 }
 
 // SourcesRuntimeSnapshot 是数据源配置在某一时刻的一致性只读副本，含兼容旧字段的派生值
 type SourcesRuntimeSnapshot struct {
-	TargetUPMID       int64
-	TargetUPName      string
-	OfficialSeriesID  int64
-	BackupUPMID       int64
-	BackupUPName      string
-	BackupTitleFilter string
-	BackupSources     []BackupSourceConfig
+	TargetUPMID        int64
+	TargetUPName       string
+	OfficialSeriesID   int64
+	OfficialTitleRules TitleRulesConfig
+	BackupUPMID        int64
+	BackupUPName       string
+	BackupTitleFilter  string
+	BackupSources      []BackupSourceConfig
+}
+
+// MatchesOfficialTitle 判断官方源视频标题是否符合官方标题正则过滤规则。
+func (s SourcesRuntimeSnapshot) MatchesOfficialTitle(title string) bool {
+	return s.OfficialTitleRules.Matches(title)
 }
 
 func cloneBackupSource(src BackupSourceConfig) BackupSourceConfig {
@@ -138,10 +146,11 @@ type Config struct {
 	DataDir           string
 	SQLitePath        string
 	CacheDir          string
-	TargetUPMID       int64
-	TargetUPName      string
-	OfficialSeriesID  int64
-	BackupUPMID       int64
+	TargetUPMID        int64
+	TargetUPName       string
+	OfficialSeriesID   int64
+	OfficialTitleRules TitleRulesConfig
+	BackupUPMID        int64
 	BackupUPName      string
 	BackupTitleFilter string
 	BackupSources     []BackupSourceConfig
@@ -185,6 +194,7 @@ func (c *Config) ApplySourcesConfig(sc SourcesConfig) {
 	c.TargetUPMID = sc.TargetUPMID
 	c.TargetUPName = strings.TrimSpace(sc.TargetUPName)
 	c.OfficialSeriesID = sc.OfficialSeriesID
+	c.OfficialTitleRules = sc.OfficialTitleRules.Normalize()
 	c.BackupSources = cloned
 	if len(cloned) > 0 {
 		c.BackupUPMID = cloned[0].MID
@@ -206,10 +216,11 @@ func (c *Config) SnapshotSourcesConfig() SourcesConfig {
 	defer c.sourcesMu.RUnlock()
 
 	return SourcesConfig{
-		TargetUPMID:      c.TargetUPMID,
-		TargetUPName:     c.TargetUPName,
-		OfficialSeriesID: c.OfficialSeriesID,
-		BackupSources:    cloneBackupSources(c.BackupSources),
+		TargetUPMID:        c.TargetUPMID,
+		TargetUPName:       c.TargetUPName,
+		OfficialSeriesID:   c.OfficialSeriesID,
+		OfficialTitleRules: c.OfficialTitleRules,
+		BackupSources:      cloneBackupSources(c.BackupSources),
 	}
 }
 
@@ -231,14 +242,35 @@ func (c *Config) SnapshotRuntimeSources() SourcesRuntimeSnapshot {
 		backupFilter = cloned[0].TitleInclude
 	}
 	return SourcesRuntimeSnapshot{
-		TargetUPMID:       c.TargetUPMID,
-		TargetUPName:      c.TargetUPName,
-		OfficialSeriesID:  c.OfficialSeriesID,
-		BackupUPMID:       backupMID,
-		BackupUPName:      backupName,
-		BackupTitleFilter: backupFilter,
-		BackupSources:     cloned,
+		TargetUPMID:        c.TargetUPMID,
+		TargetUPName:       c.TargetUPName,
+		OfficialSeriesID:   c.OfficialSeriesID,
+		OfficialTitleRules: c.OfficialTitleRules,
+		BackupUPMID:        backupMID,
+		BackupUPName:       backupName,
+		BackupTitleFilter:  backupFilter,
+		BackupSources:      cloned,
 	}
+}
+
+// TitleRulesForVideo 返回指定视频来源（official 或 third_party + ownerMID）对应的标题正则规则。
+func (c *Config) TitleRulesForVideo(sourceType string, ownerMID int64) TitleRulesConfig {
+	if c == nil {
+		return TitleRulesConfig{}
+	}
+	c.sourcesMu.RLock()
+	defer c.sourcesMu.RUnlock()
+	if sourceType == "official" {
+		return c.OfficialTitleRules
+	}
+	if ownerMID > 0 {
+		for i := range c.BackupSources {
+			if c.BackupSources[i].MID == ownerMID {
+				return c.BackupSources[i].TitleRules
+			}
+		}
+	}
+	return TitleRulesConfig{}
 }
 
 // EffectiveBackupSources 返回当前生效的第三方录播源列表副本（若仅配置了旧版 BackupUPMID 则自动合成一条，并发安全）

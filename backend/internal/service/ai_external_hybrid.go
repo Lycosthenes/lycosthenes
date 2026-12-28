@@ -475,7 +475,7 @@ func (a *AIAutoTagService) patchExternalSegmentsWithAssistLLM(
 	seenHint := map[string]bool{}
 	for _, v := range sess.Videos {
 		siblingTitles = append(siblingTitles, fmt.Sprintf("[%s/%s] %s", v.SourceType, v.OwnerName, v.Title))
-		for _, h := range ExtractTitleGameHints(v.Title) {
+		for _, h := range ExtractTitleGameHintsWithRules(v.Title, a.cfg.TitleRulesForVideo(v.SourceType, v.OwnerMID)) {
 			if !seenHint[h] {
 				seenHint[h] = true
 				titleHints = append(titleHints, h)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"biliup-clip/backend/internal/config"
 	"biliup-clip/backend/internal/model"
 )
 
@@ -32,6 +33,11 @@ var (
 	// 匹配 7026006 标题开头方括号中的日期后游戏提示：如 `【2025.03.04 怪猎 孤星猎人】边看边刷有品位`
 	reBracketDateHints = regexp.MustCompile(`【\s*20[12]\d[-./年]\d{1,2}[-./月]\d{1,2}日?\s+([^】]+)】`)
 
+	// 录播姬使用「-弹幕版」「（带弹幕版）」等后缀，早期归档使用「弹幕版P1：」前缀。
+	// 房间标题正文中的「没看弹幕」等不表示视频版本。
+	reDanmakuPartLabel  = regexp.MustCompile(`^带?弹幕版(?:[Pp]\d+|$)|(?:[-_]\s*带?弹幕版|[（(【\[]\s*带?弹幕版\s*[）)】\]])$`)
+	reDanmakuTitleLabel = regexp.MustCompile(`弹幕版|带弹幕|弹幕(?:SC)?内压|弹幕测试`)
+
 	chinaTZ = time.FixedZone("CST", 8*3600)
 )
 
@@ -40,43 +46,41 @@ func DetectVideoVariant(sourceType, title string) string {
 	return DetectVideoVariantForVideo(sourceType, title, 0, "")
 }
 
-// DetectVideoVariantForVideo 按录播源规则识别版本形态：
-// - default_clean：带「弹幕」为弹幕版，无后缀为纯净流；
-// - default_danmaku（默认）：带「纯净/无弹幕」为纯净流，其余为弹幕版。
-func DetectVideoVariantForVideo(sourceType, title string, _ int64, variantMode string) string {
+// DetectVideoVariantForVideo 在只有主标题时应用内置版本规则。
+func DetectVideoVariantForVideo(sourceType, title string, ownerMID int64, variantMode string) string {
+	return DetectVideoVariantWithParts(sourceType, title, ownerMID, variantMode, nil)
+}
+
+// DetectVideoVariantWithParts 在没有自定义正则时应用内置版本规则。
+func DetectVideoVariantWithParts(sourceType, title string, _ int64, variantMode string, partTitles []string) string {
+	return ResolveVideoVariant(sourceType, title, variantMode, "", partTitles)
+}
+
+// ResolveVideoVariant 供同步与预览共用。第三方源的正则判定和主标题标记优先于分 P 推断。
+func ResolveVideoVariant(sourceType, title, variantMode, extractedVariant string, partTitles []string) string {
 	if sourceType == model.SourceOfficial {
 		return model.VariantOfficial
 	}
-	mode := strings.TrimSpace(variantMode)
-	if mode == "default_clean" {
-		if strings.Contains(title, "弹幕") {
-			return model.VariantDanmaku
-		}
-		return model.VariantClean
+	if extractedVariant == model.VariantClean || extractedVariant == model.VariantDanmaku {
+		return extractedVariant
 	}
 	if strings.Contains(title, "纯净") || strings.Contains(title, "无弹幕") {
 		return model.VariantClean
 	}
-	return model.VariantDanmaku
-}
-
-// DetectVideoVariantWithParts 在主标题判定的基础上叠加分P多数表决校验：
-// 当第三方录播主标题遗漏「带弹幕版」（例如 7026006 的补档或双版本合集），但 ≥50% 分P标题明确标明「弹幕版」时，自动纠正为 danmaku。
-func DetectVideoVariantWithParts(sourceType, title string, ownerMID int64, variantMode string, partTitles []string) string {
-	variant := DetectVideoVariantForVideo(sourceType, title, ownerMID, variantMode)
-	if sourceType != model.SourceThirdParty || variant != model.VariantClean || len(partTitles) == 0 {
-		return variant
+	if strings.TrimSpace(variantMode) != "default_clean" || reDanmakuTitleLabel.MatchString(title) {
+		return model.VariantDanmaku
 	}
+	// 默认纯净的录播源有时漏标版本，至少一半分 P 带有明确标记时才纠正。
 	danmakuCnt := 0
 	for _, pt := range partTitles {
-		if strings.Contains(pt, "弹幕") && !strings.Contains(pt, "无弹幕") {
+		if reDanmakuPartLabel.MatchString(strings.TrimSpace(pt)) {
 			danmakuCnt++
 		}
 	}
 	if danmakuCnt > 0 && danmakuCnt*2 >= len(partTitles) {
 		return model.VariantDanmaku
 	}
-	return variant
+	return model.VariantClean
 }
 
 func cleanRoomTitleSuffix(raw string) string {
@@ -137,6 +141,31 @@ func pad2(s string) string {
 		return "0" + s
 	}
 	return s
+}
+
+// ExtractTitleGameHintsWithRules 优先应用数据源自定义 game_extract_regex，再合并内置启发式游戏名线索。
+func ExtractTitleGameHintsWithRules(title string, rules config.TitleRulesConfig) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			return
+		}
+		key := strings.ToLower(h)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, h)
+	}
+	for _, h := range rules.ExtractGames(title) {
+		add(h)
+	}
+	for _, h := range ExtractTitleGameHints(title) {
+		add(h)
+	}
+	return out
 }
 
 // ExtractTitleGameHints 从以下两类第三方标题中提取本场游戏名提示：
@@ -599,7 +628,7 @@ func extractDaypartRank(title string) int {
 // 安全护栏：
 //   - 若场次已有官方回放，直接跳过（以官方时间轴为准）；
 //   - 若同组视频之间已经互不重叠（含人工调整的空档偏移），保持原偏移不变；
-//   - 若同组内存在标题完全一致的重复补档，跳过该组不盲目累加。
+//   - 若同组内存在标题重复或首 P 录制时间相同的回放，跳过该组。
 func RecomputeMultiThirdPartyOffsets(videos []model.Video) map[uint]float64 {
 	for _, v := range videos {
 		if v.SourceType == model.SourceOfficial {
@@ -630,8 +659,9 @@ func RecomputeMultiThirdPartyOffsets(videos []model.Video) map[uint]float64 {
 			continue
 		}
 
-		// 护栏 1：若组内任意两条标题归一后相同（重复补档），不盲目串接
+		// 护栏 1：标题重复或首 P 录制起点相同的平行版本，即使变体误标也不能串接
 		seenTitle := make(map[string]bool, len(grp))
+		seenStart := make(map[time.Time]bool, len(grp))
 		hasDup := false
 		sumDur := 0
 		maxDur := 0
@@ -647,6 +677,20 @@ func RecomputeMultiThirdPartyOffsets(videos []model.Video) map[uint]float64 {
 					break
 				}
 				seenTitle[nt] = true
+			}
+			for _, p := range v.Parts {
+				if p.Page != 1 {
+					continue
+				}
+				start, _, ok := ParseRecorderPartMetaWithBaseYear(p.PartTitle, inferBaseYearForVideo(v.StreamDate, v.PubDate))
+				if ok {
+					hasDup = seenStart[start]
+					seenStart[start] = true
+				}
+				break
+			}
+			if hasDup {
+				break
 			}
 		}
 		if hasDup {

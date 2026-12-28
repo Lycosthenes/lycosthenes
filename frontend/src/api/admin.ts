@@ -133,6 +133,17 @@ export interface AlertChannelsStore {
   channels: AlertChannelConfig[]
 }
 
+export interface AdminTitleRulesConfig {
+  include_regex?: string
+  exclude_regex?: string
+  case_insensitive?: boolean
+  date_regex?: string
+  variant_clean_regex?: string
+  variant_danmaku_regex?: string
+  game_extract_regex?: string
+  title_clean_regex?: string
+}
+
 export interface AdminBackupSourceConfig {
   id: string
   mid: number
@@ -142,6 +153,7 @@ export interface AdminBackupSourceConfig {
   biz_id: number
   title_include: string
   title_exclude?: string[]
+  title_rules?: AdminTitleRulesConfig
   exclude_series_ids?: number[]
   variant_mode: 'default_danmaku' | 'default_clean' | string
   parser_profile: string
@@ -155,7 +167,53 @@ export interface AdminSourcesConfig {
   target_up_mid: number
   target_up_name: string
   official_series_id: number
+  official_title_rules?: AdminTitleRulesConfig
   backup_sources: AdminBackupSourceConfig[]
+}
+
+export interface AdminPreviewTitleRulesRequest {
+  source_kind: 'official' | 'backup'
+  mid?: number
+  list_type?: number
+  biz_id?: number
+  variant_mode?: string
+  min_duration_sec?: number
+  title_include?: string
+  title_exclude?: string[]
+  title_rules: AdminTitleRulesConfig
+  sample_mode: 'local' | 'live' | 'custom'
+  custom_titles?: string[]
+  limit?: number
+}
+
+export interface AdminPreviewTitleRuleItem {
+  bvid?: string
+  title: string
+  duration?: number
+  pub_date?: string
+  included: boolean
+  matched_rule: string
+  reason: string
+  extracted_date?: string
+  effective_date?: string
+  extracted_hour: number
+  extracted_variant?: string
+  effective_variant?: string
+  extracted_games?: string[]
+  effective_games?: string[]
+  cleaned_title?: string
+}
+
+export interface AdminPreviewTitleRulesResponse {
+  sample_mode: string
+  summary: {
+    total: number
+    included: number
+    excluded: number
+    date_extracted: number
+    games_extracted: number
+  }
+  items: AdminPreviewTitleRuleItem[]
 }
 
 export interface AdminOverview {
@@ -1190,6 +1248,12 @@ export const adminApi = {
   patchSourcesConfig: (payload: AdminSourcesConfig) =>
     request<AdminSourcesConfig>('/api/v1/admin/sources/config', {
       method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  previewSourceTitleRules: (payload: AdminPreviewTitleRulesRequest) =>
+    request<AdminPreviewTitleRulesResponse>('/api/v1/admin/sources/preview-rules', {
+      method: 'POST',
       body: JSON.stringify(payload),
     }),
 }

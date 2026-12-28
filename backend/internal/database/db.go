@@ -86,9 +86,17 @@ func fixVideoSourceOwnership(db *gorm.DB, cfg *config.Config) {
 	var videos []model.Video
 	db.Find(&videos)
 	for _, v := range videos {
+		if v.SyncStatus == model.VideoSyncLocked {
+			continue
+		}
 		expectedSource := model.SourceThirdParty
 		if v.OwnerMID == cfg.TargetUPMID {
 			expectedSource = model.SourceOfficial
+		}
+		// 启动时没有完整的分 P 和后台正则配置，不能用主标题覆盖已有的第三方版本。
+		if expectedSource == model.SourceThirdParty && v.SourceType == expectedSource &&
+			(v.Variant == model.VariantClean || v.Variant == model.VariantDanmaku) {
+			continue
 		}
 		variantMode := ""
 		if src := cfg.FindBackupSourceByMID(v.OwnerMID); src != nil {

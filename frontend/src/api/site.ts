@@ -1,6 +1,17 @@
 import { cachedFetch } from '../lib/clientCache'
 import { request } from './http'
 
+export interface TitleRulesConfig {
+  include_regex?: string
+  exclude_regex?: string
+  case_insensitive?: boolean
+  date_regex?: string
+  variant_clean_regex?: string
+  variant_danmaku_regex?: string
+  game_extract_regex?: string
+  title_clean_regex?: string
+}
+
 export interface BackupSourceInfo {
   id: string
   mid: number
@@ -10,6 +21,7 @@ export interface BackupSourceInfo {
   biz_id?: number
   title_include?: string
   title_exclude?: string[]
+  title_rules?: TitleRulesConfig
   variant_mode?: 'default_danmaku' | 'default_clean' | string
   parser_profile?: string
   priority?: number
@@ -24,6 +36,7 @@ export interface SiteInfo {
   site_title?: string
   gallery_title?: string
   official_series_id?: number
+  official_title_rules?: TitleRulesConfig
   backup_up_mid?: number
   backup_up_name?: string
   backup_title_filter?: string

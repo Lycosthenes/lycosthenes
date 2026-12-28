@@ -10,7 +10,7 @@ import (
 )
 
 func TestMultiSourceVariantAndParsing7026006(t *testing.T) {
-	// 1. Variant detection: default_clean defaults to clean unless title mentions 弹幕
+	// 1. Variant detection: a default_clean source needs an explicit danmaku label.
 	if got := DetectVideoVariantForVideo(model.SourceThirdParty, "【2025.03.08】黑.牢", 7026006, "default_clean"); got != model.VariantClean {
 		t.Fatalf("expected clean for unmarked default_clean title, got %s", got)
 	}

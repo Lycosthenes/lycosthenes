@@ -325,7 +325,7 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 			model.SourceOfficial,
 			"",
 			60,
-			nil,
+			srcSnap.MatchesOfficialTitle,
 		)
 	}
 

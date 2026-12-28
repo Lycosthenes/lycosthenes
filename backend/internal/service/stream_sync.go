@@ -877,6 +877,9 @@ func (s *StreamSyncService) SyncStreams(ctx context.Context, req SyncRequest, tr
 					cur = item.AID
 				}
 				res.ScannedOfficial++
+				if !srcSnap.MatchesOfficialTitle(item.Title) {
+					continue
+				}
 				itemDate := inferViewItemDate(item)
 				if itemDate != "" && (batchOldestOfficialDate == "" || itemDate < batchOldestOfficialDate) {
 					batchOldestOfficialDate = itemDate
@@ -1173,8 +1176,26 @@ func (s *StreamSyncService) UpsertVideoFromView(
 		return nil, fmt.Errorf("跳过时长仅 %d 秒的断流无效短回放 (%s)", view.Duration, view.BVID)
 	}
 
+	sourceType := opts.SourceType
+	if sourceType != model.SourceOfficial && sourceType != model.SourceThirdParty {
+		targetMID := s.cfg.SnapshotRuntimeSources().TargetUPMID
+		if targetMID > 0 && view.Owner.MID == targetMID {
+			sourceType = model.SourceOfficial
+		} else if targetMID > 0 {
+			sourceType = model.SourceThirdParty
+		} else {
+			sourceType = model.SourceOfficial
+		}
+	}
+
+	titleRules := s.cfg.TitleRulesForVideo(sourceType, view.Owner.MID)
 	pubTime := time.Unix(view.PubDate, 0)
-	titleDate := InferStreamDateFromTitle(view.Title, pubTime)
+	titleDate := ""
+	if d, _, ok := titleRules.ExtractDate(view.Title, pubTime); ok {
+		titleDate = d
+	} else {
+		titleDate = InferStreamDateFromTitle(view.Title, pubTime)
+	}
 	baseYear := inferBaseYearForVideo(titleDate, pubTime)
 
 	var firstPartClock time.Time
@@ -1198,17 +1219,6 @@ func (s *StreamSyncService) UpsertVideoFromView(
 		streamDate = NormalizeBroadcastDate(streamDate, view.Title, firstPartClock, hasPartClock)
 	}
 
-	sourceType := opts.SourceType
-	if sourceType != model.SourceOfficial && sourceType != model.SourceThirdParty {
-		targetMID := s.cfg.SnapshotRuntimeSources().TargetUPMID
-		if targetMID > 0 && view.Owner.MID == targetMID {
-			sourceType = model.SourceOfficial
-		} else if targetMID > 0 {
-			sourceType = model.SourceThirdParty
-		} else {
-			sourceType = model.SourceOfficial
-		}
-	}
 	variantMode := strings.TrimSpace(opts.VariantMode)
 	if variantMode == "" && s.cfg != nil {
 		if src := s.cfg.FindBackupSourceByMID(view.Owner.MID); src != nil {
@@ -1219,7 +1229,7 @@ func (s *StreamSyncService) UpsertVideoFromView(
 	for _, p := range view.Pages {
 		partTitles = append(partTitles, p.Part)
 	}
-	variant := DetectVideoVariantWithParts(sourceType, view.Title, view.Owner.MID, variantMode, partTitles)
+	variant := ResolveVideoVariant(sourceType, view.Title, variantMode, titleRules.ExtractVariant(view.Title), partTitles)
 
 	var existingVideo model.Video
 	alreadyExists := s.db.Where("bvid = ?", view.BVID).First(&existingVideo).Error == nil
@@ -1247,6 +1257,10 @@ func (s *StreamSyncService) UpsertVideoFromView(
 		sess, err = s.resolveTargetSession(view, sourceType, streamDate, firstPartClock, firstRoomTitle, hasPartClock, existingVideo, alreadyExists, opts)
 		if err != nil {
 			return nil, err
+		}
+		if cleaned := titleRules.CleanTitle(view.Title); cleaned != "" && sess.Title == view.Title {
+			sess.Title = cleaned
+			_ = s.db.Model(sess).Update("title", cleaned).Error
 		}
 	}
 	streamDate = sess.StreamDate

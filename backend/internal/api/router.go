@@ -259,6 +259,7 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 				admin.POST("/alerts/test", s.handleAdminTestAlertChannels)
 				admin.GET("/sources/config", s.handleAdminGetSourcesConfig)
 				admin.PATCH("/sources/config", s.handleAdminPatchSourcesConfig)
+				admin.POST("/sources/preview-rules", s.handleAdminPreviewTitleRules)
 				admin.GET("/tasks/overview", s.handleAdminTasksOverview)
 				admin.GET("/tasks/ai", s.handleAdminListTaskAIJobs)
 				admin.GET("/tasks/ai/:id/drafts", s.handleAdminGetAIJobDrafts)
@@ -478,13 +479,18 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 	totalVisibleSegments := humanSegCount + aiVisibleCount
 	rtCfg := s.loadSiteRuntimeSettings()
 	srcSnap := s.cfg.SnapshotRuntimeSources()
+	for i := range srcSnap.BackupSources {
+		src := &srcSnap.BackupSources[i]
+		src.TitleRules = src.TitleRules.FilterOnly()
+	}
 	payload, err := json.Marshal(gin.H{
 		"target_up_mid":       srcSnap.TargetUPMID,
 		"target_up_name":      srcSnap.TargetUPName,
 		"site_title":          rtCfg.SiteTitle,
 		"gallery_title":       rtCfg.GalleryTitle,
-		"official_series_id":  srcSnap.OfficialSeriesID,
-		"backup_up_mid":       srcSnap.BackupUPMID,
+		"official_series_id":   srcSnap.OfficialSeriesID,
+		"official_title_rules": srcSnap.OfficialTitleRules.FilterOnly(),
+		"backup_up_mid":        srcSnap.BackupUPMID,
 		"backup_up_name":      srcSnap.BackupUPName,
 		"backup_title_filter": srcSnap.BackupTitleFilter,
 		"backup_sources":      srcSnap.BackupSources,

@@ -288,20 +288,20 @@ export function inferStreamDateFromTitle(title: string, pubTsSec?: number): stri
   return ''
 }
 
-function classifyVariant(
+// 直连 B 站时按后端 ResolveVideoVariant 的内置规则识别，不把房间标题里的“弹幕”当成版本。
+const danmakuPartLabel = /^带?弹幕版(?:[Pp]\d+|$)|(?:[-_]\s*带?弹幕版|[（(【\[]\s*带?弹幕版\s*[）)】\]])$/
+
+export function classifyVariant(
   sourceType: 'official' | 'third_party',
   title: string,
-  _ownerMid?: number,
-  variantMode?: string
+  variantMode?: string,
+  partTitles: string[] = []
 ): 'official' | 'danmaku' | 'clean' {
   if (sourceType === 'official') return 'official'
-  const mode = (variantMode || '').trim() || 'default_danmaku'
-  if (mode === 'default_clean') {
-    if (title.includes('弹幕')) return 'danmaku'
-    return 'clean'
-  }
   if (title.includes('纯净') || title.includes('无弹幕')) return 'clean'
-  return 'danmaku'
+  if (variantMode?.trim() !== 'default_clean' || /弹幕版|带弹幕|弹幕(?:SC)?内压|弹幕测试/.test(title)) return 'danmaku'
+  const marked = partTitles.filter((pt) => danmakuPartLabel.test(pt.trim())).length
+  return marked > 0 && marked * 2 >= partTitles.length ? 'danmaku' : 'clean'
 }
 
 function getBackupSourcePriority(_ownerMid?: number): number {
@@ -440,7 +440,7 @@ function mediaItemToVideo(
     owner_mid: ownerMid,
     owner_name: m.upper?.name || fallbackName,
     source_type: sourceType,
-    variant: classifyVariant(sourceType, m.title || '', ownerMid, variantMode),
+    variant: classifyVariant(sourceType, m.title || '', variantMode, m.pages?.map((p) => p.title || '')),
     parts_count: partsCount,
     segment_count: 0,
   }
@@ -471,12 +471,34 @@ function resolveBackupSources(site: SiteInfo): BackupSourceInfo[] {
   ]
 }
 
+function compileSafeTitleRegex(pattern?: string, caseInsensitive?: boolean): RegExp | null {
+  let p = (pattern || '').trim()
+  if (!p) return null
+  let ci = Boolean(caseInsensitive)
+  if (p.startsWith('(?i)')) {
+    ci = true
+    p = p.slice(4)
+  }
+  try {
+    return new RegExp(p, ci ? 'i' : '')
+  } catch {
+    return null
+  }
+}
+
 function matchesBackupSourceTitle(title: string, src: BackupSourceInfo): boolean {
   const inc = (src.title_include || '').trim()
   if (inc && !title.includes(inc)) return false
   const excludes = src.title_exclude && src.title_exclude.length > 0 ? src.title_exclude : ['合集', '切片']
   for (const ex of excludes) {
     if (ex && title.includes(ex)) return false
+  }
+  const rules = src.title_rules
+  if (rules) {
+    const incRe = compileSafeTitleRegex(rules.include_regex, rules.case_insensitive)
+    if (incRe && !incRe.test(title)) return false
+    const excRe = compileSafeTitleRegex(rules.exclude_regex, rules.case_insensitive)
+    if (excRe && excRe.test(title)) return false
   }
   return true
 }
@@ -1244,7 +1266,12 @@ export async function fetchLocalVideoWorkbench(
     owner_mid: ownerMid,
     owner_name: ownerName,
     source_type: sourceType,
-    variant: classifyVariant(sourceType, d.title || '', ownerMid),
+    variant: classifyVariant(
+      sourceType,
+      d.title || '',
+      site?.backup_sources?.find((src) => src.mid === ownerMid)?.variant_mode,
+      parts.map((p) => p.part_title)
+    ),
     parts,
     segment_count: 0,
   }

@@ -7,6 +7,7 @@ import {
   Bot,
   Check,
   CheckCheck,
+  FlaskConical,
   Loader2,
   Plug,
   Plus,
@@ -16,6 +17,7 @@ import {
   Save,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
 } from 'lucide-vue-next'
 import {
@@ -23,12 +25,14 @@ import {
   type AdminAIConfig,
   type AdminBackupSourceConfig,
   type AdminSourcesConfig,
+  type AdminTitleRulesConfig,
   type AIQuotaSnapshot,
   type AITestResult,
   type AlertChannelConfig,
   type AlertChannelsStore,
   type SystemAlertItem,
 } from '../../api/client'
+import TitleRulesPreviewModal, { type TitleRulesPreviewTarget } from './TitleRulesPreviewModal.vue'
 
 const emit = defineEmits<{
   (e: 'toast', payload: { type: 'ok' | 'err'; text: string }): void
@@ -90,8 +94,74 @@ const sourcesForm = ref<AdminSourcesConfig>({
   target_up_mid: 0,
   target_up_name: '',
   official_series_id: 0,
+  official_title_rules: {},
   backup_sources: [],
 })
+
+const expandedRuleKeys = ref<Record<string, boolean>>({})
+const previewOpen = ref(false)
+const previewTarget = ref<TitleRulesPreviewTarget | null>(null)
+
+function emptyTitleRules(): AdminTitleRulesConfig {
+  return {
+    include_regex: '',
+    exclude_regex: '',
+    case_insensitive: false,
+    date_regex: '',
+    variant_clean_regex: '',
+    variant_danmaku_regex: '',
+    game_extract_regex: '',
+    title_clean_regex: '',
+  }
+}
+
+function normalizeTitleRules(r?: AdminTitleRulesConfig): AdminTitleRulesConfig {
+  return { ...emptyTitleRules(), ...(r || {}) }
+}
+
+function countActiveTitleRules(r?: AdminTitleRulesConfig): number {
+  if (!r) return 0
+  return [
+    r.include_regex,
+    r.exclude_regex,
+    r.date_regex,
+    r.variant_clean_regex,
+    r.variant_danmaku_regex,
+    r.game_extract_regex,
+    r.title_clean_regex,
+  ].filter((x) => Boolean(x && x.trim())).length
+}
+
+function toggleRulePanel(key: string) {
+  expandedRuleKeys.value[key] = !expandedRuleKeys.value[key]
+}
+
+function openOfficialPreview() {
+  previewTarget.value = {
+    label: `官方源 (${sourcesForm.value.target_up_name || sourcesForm.value.target_up_mid || '未命名'})`,
+    source_kind: 'official',
+    mid: sourcesForm.value.target_up_mid,
+    biz_id: sourcesForm.value.official_series_id,
+    title_rules: normalizeTitleRules(sourcesForm.value.official_title_rules),
+  }
+  previewOpen.value = true
+}
+
+function openBackupPreview(src: AdminBackupSourceConfig) {
+  previewTarget.value = {
+    label: `第三方源 (${src.name || src.mid || '未命名'})`,
+    source_kind: 'backup',
+    mid: src.mid,
+    list_type: src.list_type,
+    biz_id: src.biz_id || src.mid,
+    variant_mode: src.variant_mode,
+    min_duration_sec: src.min_duration_sec,
+    title_include: src.title_include,
+    title_exclude: src.title_exclude,
+    title_rules: normalizeTitleRules(src.title_rules),
+  }
+  previewOpen.value = true
+}
 
 const MODEL_PRESETS = [
   { label: 'GPT-4o-mini ($0.15/$0.6)', provider: 'openai' as const, base_url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', inPrice: 0.15, outPrice: 0.6, currency: '$' },
@@ -183,7 +253,11 @@ async function loadAll() {
       target_up_mid: srcRes.target_up_mid || 0,
       target_up_name: srcRes.target_up_name || '',
       official_series_id: srcRes.official_series_id || 0,
-      backup_sources: (srcRes.backup_sources || []).map((b) => ({ ...b })),
+      official_title_rules: normalizeTitleRules(srcRes.official_title_rules),
+      backup_sources: (srcRes.backup_sources || []).map((b) => ({
+        ...b,
+        title_rules: normalizeTitleRules(b.title_rules),
+      })),
     }
   } catch (e: any) {
     emit('toast', { type: 'err', text: e?.message || '加载 AI 与告警配置失败' })
@@ -370,6 +444,7 @@ function addBackupSource() {
     biz_id: 0,
     title_include: '',
     title_exclude: ['合集', '切片'],
+    title_rules: emptyTitleRules(),
     variant_mode: 'default_danmaku',
     parser_profile: 'recorder_ymd_hms',
     priority: (sourcesForm.value.backup_sources.length + 1) * 10,
@@ -397,7 +472,15 @@ function setExcludeStr(src: AdminBackupSourceConfig, val: string) {
 async function saveSources() {
   savingSources.value = true
   try {
-    sourcesForm.value = await api.admin.patchSourcesConfig(sourcesForm.value)
+    const saved = await api.admin.patchSourcesConfig(sourcesForm.value)
+    sourcesForm.value = {
+      ...saved,
+      official_title_rules: normalizeTitleRules(saved.official_title_rules),
+      backup_sources: (saved.backup_sources || []).map((b) => ({
+        ...b,
+        title_rules: normalizeTitleRules(b.title_rules),
+      })),
+    }
     emit('toast', { type: 'ok', text: '主播与第三方录播数据源已保存并热生效' })
     emit('changed')
   } catch (e: any) {
@@ -1070,33 +1153,162 @@ onMounted(() => {
           </label>
         </div>
 
+        <!-- 官方源标题正则与信息提取规则 -->
+        <div v-if="sourcesForm.official_title_rules" class="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2.5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              @click="toggleRulePanel('official')"
+              class="inline-flex items-center gap-1.5 text-slate-300 hover:text-sky-300 font-medium cursor-pointer"
+            >
+              <SlidersHorizontal class="w-3.5 h-3.5 text-sky-400" />
+              <span>官方源标题正则与提取规则</span>
+              <span
+                v-if="countActiveTitleRules(sourcesForm.official_title_rules) > 0"
+                class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 text-[10px]"
+              >
+                已配 {{ countActiveTitleRules(sourcesForm.official_title_rules) }} 项
+              </span>
+              <span class="text-[11px] text-slate-500">{{ expandedRuleKeys['official'] ? '收起' : '展开配置' }}</span>
+            </button>
+            <button
+              type="button"
+              @click="openOfficialPreview"
+              class="px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <FlaskConical class="w-3.5 h-3.5" /> 测试规则
+            </button>
+          </div>
+          <div v-if="expandedRuleKeys['official']" class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1 border-t border-slate-800/80">
+            <label class="space-y-1">
+              <span class="text-slate-400">包含正则 (include_regex，命中才收录)</span>
+              <input v-model="sourcesForm.official_title_rules.include_regex" type="text" placeholder="例：直播回放|20\d{2}年\d{1,2}月" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400">排除正则 (exclude_regex，命中即排除)</span>
+              <input v-model="sourcesForm.official_title_rules.exclude_regex" type="text" placeholder="例：【(?:切片|精华|预告)】" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400">日期提取正则 (需含 (?P&lt;month&gt;) (?P&lt;day&gt;))</span>
+              <input v-model="sourcesForm.official_title_rules.date_regex" type="text" placeholder="例：(?P<year>\d{4})年(?P<month>\d{1,2})月(?P<day>\d{1,2})日" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400">游戏线索提取正则 (优先 (?P&lt;game&gt;...))</span>
+              <input v-model="sourcesForm.official_title_rules.game_extract_regex" type="text" placeholder="例：】(?P<game>[^（(【]+)" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+            </label>
+            <label class="space-y-1">
+              <span class="text-slate-400">标题清洗正则 (去除匹配到的固定模板前缀/后缀)</span>
+              <input v-model="sourcesForm.official_title_rules.title_clean_regex" type="text" placeholder="例：^【直播回放】\s*" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+            </label>
+            <div class="flex items-end pb-1">
+              <label class="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input v-model="sourcesForm.official_title_rules.case_insensitive" type="checkbox" class="rounded accent-sky-500" />
+                忽略大小写 (Case-Insensitive，Go 与 JS 统一生效)
+              </label>
+            </div>
+          </div>
+        </div>
+
         <div v-if="sourcesForm.backup_sources.length > 0" class="space-y-2.5">
           <div
             v-for="(src, idx) in sourcesForm.backup_sources"
             :key="src.id || idx"
-            class="rounded-xl bg-slate-950/70 border border-slate-800 p-3 grid grid-cols-1 md:grid-cols-6 gap-2 text-xs"
+            class="rounded-xl bg-slate-950/70 border border-slate-800 p-3 space-y-2.5 text-xs"
           >
-            <input v-model.number="src.mid" type="number" placeholder="录播号 UID" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
-            <input v-model="src.name" type="text" placeholder="录播号名称" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
-            <input v-model="src.title_include" type="text" placeholder="标题必须包含词(可选)" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
-            <input
-              :value="excludeStr(src)"
-              @input="setExcludeStr(src, ($event.target as HTMLInputElement).value)"
-              type="text"
-              placeholder="标题排除词(逗号分隔)"
-              class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100"
-            />
-            <select v-model="src.variant_mode" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100">
-              <option value="default_danmaku">默认弹幕版</option>
-              <option value="default_clean">默认纯净流</option>
-            </select>
-            <div class="flex items-center justify-end gap-2">
-              <label class="inline-flex items-center gap-1 text-slate-300 cursor-pointer">
-                <input v-model="src.archived" type="checkbox" class="rounded accent-slate-500" /> 已归档
+            <div class="grid grid-cols-1 md:grid-cols-6 gap-2">
+              <input v-model.number="src.mid" type="number" placeholder="录播号 UID" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              <input v-model="src.name" type="text" placeholder="录播号名称" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
+              <input v-model="src.title_include" type="text" placeholder="标题必须包含词(可选)" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
+              <input
+                :value="excludeStr(src)"
+                @input="setExcludeStr(src, ($event.target as HTMLInputElement).value)"
+                type="text"
+                placeholder="标题排除词(逗号分隔)"
+                class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100"
+              />
+              <select v-model="src.variant_mode" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100">
+                <option value="default_danmaku">默认弹幕版</option>
+                <option value="default_clean">默认纯净流</option>
+              </select>
+              <div class="flex items-center justify-end gap-1.5">
+                <label class="inline-flex items-center gap-1 text-slate-300 cursor-pointer">
+                  <input v-model="src.archived" type="checkbox" class="rounded accent-slate-500" /> 已归档
+                </label>
+                <button
+                  type="button"
+                  @click="toggleRulePanel(src.id || String(idx))"
+                  class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                  title="展开标题正则与信息提取规则"
+                >
+                  <SlidersHorizontal class="w-3 h-3 text-sky-400" />
+                  <span>正则</span>
+                  <span
+                    v-if="countActiveTitleRules(src.title_rules) > 0"
+                    class="px-1 rounded bg-sky-500/25 text-sky-300 text-[10px]"
+                  >
+                    {{ countActiveTitleRules(src.title_rules) }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  @click="openBackupPreview(src)"
+                  class="p-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 cursor-pointer"
+                  title="沙盒测试此录播源的筛选与提取规则"
+                >
+                  <FlaskConical class="w-3.5 h-3.5" />
+                </button>
+                <button @click="removeBackupSource(idx)" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer">
+                  <Trash2 class="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <!-- 第三方源展开的正则与提取规则 -->
+            <div
+              v-if="src.title_rules && expandedRuleKeys[src.id || String(idx)]"
+              class="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-2.5 border-t border-slate-800/80"
+            >
+              <label class="space-y-1">
+                <span class="text-slate-400">包含正则 (include_regex，命中才收录)</span>
+                <input v-model="src.title_rules.include_regex" type="text" placeholder="例：少年\s*pi|pi神" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
               </label>
-              <button @click="removeBackupSource(idx)" class="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-slate-800 cursor-pointer">
-                <Trash2 class="w-3.5 h-3.5" />
-              </button>
+              <label class="space-y-1">
+                <span class="text-slate-400">排除正则 (exclude_regex，命中即排除)</span>
+                <input v-model="src.title_rules.exclude_regex" type="text" placeholder="例：【(?:切片|合集|精华)】" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-slate-400">日期提取正则 (需含 (?P&lt;month&gt;) (?P&lt;day&gt;))</span>
+                <input v-model="src.title_rules.date_regex" type="text" placeholder="例：【(?P<year>\d{4})\.(?P<month>\d{1,2})\.(?P<day>\d{1,2})】" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-slate-400">游戏线索提取正则 (优先 (?P&lt;game&gt;...))</span>
+                <input v-model="src.title_rules.game_extract_regex" type="text" placeholder="例：】(?P<game>[^（(【]+)" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-slate-400">纯净流变体正则 (variant_clean_regex)</span>
+                <input v-model="src.title_rules.variant_clean_regex" type="text" placeholder="例：纯净|无弹幕" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-slate-400">弹幕版变体正则 (variant_danmaku_regex)</span>
+                <input v-model="src.title_rules.variant_danmaku_regex" type="text" placeholder="例：弹幕版|带弹幕" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-slate-400">标题清洗正则 (title_clean_regex)</span>
+                <input v-model="src.title_rules.title_clean_regex" type="text" placeholder="例：^【直播录像】\s*" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              </label>
+              <div class="flex items-end justify-between pb-1 gap-2">
+                <label class="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input v-model="src.title_rules.case_insensitive" type="checkbox" class="rounded accent-sky-500" />
+                  忽略大小写
+                </label>
+                <button
+                  type="button"
+                  @click="openBackupPreview(src)"
+                  class="px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <FlaskConical class="w-3.5 h-3.5" /> 沙盒测试规则
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1113,6 +1325,12 @@ onMounted(() => {
           </button>
         </div>
       </section>
+
+      <TitleRulesPreviewModal
+        :open="previewOpen"
+        :target="previewTarget"
+        @close="previewOpen = false"
+      />
     </template>
   </div>
 </template>

@@ -29,7 +29,7 @@ func (a *AIAutoTagService) recognizeLLM(
 	for i := range sess.Videos {
 		v := &sess.Videos[i]
 		siblingTitles = append(siblingTitles, fmt.Sprintf("[%s/%s] %s", v.SourceType, v.OwnerName, v.Title))
-		for _, g := range ExtractTitleGameHints(v.Title) {
+		for _, g := range ExtractTitleGameHintsWithRules(v.Title, a.cfg.TitleRulesForVideo(v.SourceType, v.OwnerMID)) {
 			if !titleHintsSet[g] {
 				titleHintsSet[g] = true
 				titleHints = append(titleHints, g)
