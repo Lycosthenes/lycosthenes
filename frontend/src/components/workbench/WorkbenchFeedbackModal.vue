@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { Loader2, MessageSquareWarning, X } from 'lucide-vue-next'
+import FormModal from '../ui/FormModal.vue'
+import { feedbackCategoryLabel } from '../../utils/feedbackMeta'
+import LoadingButton from '../ui/LoadingButton.vue'
+import { MessageSquareWarning } from 'lucide-vue-next'
 import type { WorkbenchFeedbackForm } from '../../composables/workbench/types'
 
 defineProps<{
@@ -15,25 +18,17 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div
+  <FormModal
     v-if="open"
-    @click.self="emit('close')"
-    class="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+    title="提交纠错 / 问题反馈给管理员"
+    class="backdrop-blur-xs"
+    panel-class="border-slate-700 p-5 shadow-2xl"
+    footer-class="pt-1"
+    title-class="text-sm font-bold text-amber-300"
+    @close="emit('close')"
   >
-    <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-5 space-y-4">
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2 text-amber-300 font-bold text-sm">
-          <MessageSquareWarning class="w-4 h-4" />
-          <span>提交纠错 / 问题反馈给管理员</span>
-        </div>
-        <button
-          @click="emit('close')"
-          class="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 cursor-pointer"
-        >
-          <X class="w-4 h-4" />
-        </button>
-      </div>
-
+    <template #icon><MessageSquareWarning class="w-4 h-4" /></template>
+    <template #default>
       <div
         v-if="form.context_label"
         class="px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-300 truncate"
@@ -45,22 +40,17 @@ const emit = defineEmits<{
         <div class="text-xs text-slate-400">问题类型</div>
         <div class="grid grid-cols-2 gap-1.5">
           <button
-            v-for="opt in [
-              { val: 'wrong_game', label: '游戏名称有误' },
-              { val: 'wrong_time', label: '起止时间不准' },
-              { val: 'split_session', label: '断播/场次需合并' },
-              { val: 'other', label: '其他异常/建议' },
-            ] as const"
-            :key="opt.val"
-            @click="form.category = opt.val"
+            v-for="category in ['wrong_game', 'wrong_time', 'split_session', 'other'] as const"
+            :key="category"
+            @click="form.category = category"
             class="px-2.5 py-1.5 rounded-lg border text-xs font-medium transition cursor-pointer"
             :class="
-              form.category === opt.val
+              form.category === category
                 ? 'bg-amber-500/20 border-amber-400 text-amber-200'
                 : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
             "
           >
-            {{ opt.label }}
+            {{ feedbackCategoryLabel(category, 'report') }}
           </button>
         </div>
       </div>
@@ -75,23 +65,22 @@ const emit = defineEmits<{
           class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-amber-400 resize-none"
         />
       </div>
-
-      <div class="flex items-center justify-end gap-2 pt-1">
-        <button
-          @click="emit('close')"
-          class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
-        >
-          取消
-        </button>
-        <button
-          @click="emit('submit')"
-          :disabled="submitting"
-          class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-bold text-slate-950 inline-flex items-center gap-1.5 cursor-pointer"
-        >
-          <Loader2 v-if="submitting" class="w-3.5 h-3.5 animate-spin" />
-          <span>{{ submitting ? '提交中...' : '发送给管理员' }}</span>
-        </button>
-      </div>
-    </div>
-  </div>
+    </template>
+    <template #footer>
+      <button
+        @click="emit('close')"
+        class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+      >
+        取消
+      </button>
+      <LoadingButton
+        @click="emit('submit')"
+        :loading="submitting"
+        loading-text="提交中..."
+        class="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-xs font-bold text-slate-950 gap-1.5"
+      >
+        发送给管理员
+      </LoadingButton>
+    </template>
+  </FormModal>
 </template>

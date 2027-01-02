@@ -1,3 +1,17 @@
+import type { BangumiCandidate, ModrinthCandidate, SteamCandidate } from '../api/client'
+
+export type ExternalGameCandidate = SteamCandidate | BangumiCandidate | ModrinthCandidate
+
+export function externalGameKey(item: ExternalGameCandidate) {
+  if ('appid' in item) return `steam:${item.appid}`
+  if ('bangumi_id' in item) return `bgm:${item.bangumi_id}`
+  return `mr:${item.project_id}`
+}
+
+export function parseGameTags(raw: string): string[] {
+  return raw.split(/[,，、]/).map(tag => tag.trim()).filter(Boolean)
+}
+
 export function parsePlatforms(csv?: string, steamAppId?: number): string[] {
   const list = (csv || '')
     .split(',')
@@ -7,26 +21,40 @@ export function parsePlatforms(csv?: string, steamAppId?: number): string[] {
   return list
 }
 
-export function platformBadgeClass(p: string): string {
-  const low = p.toLowerCase()
-  if (low.includes('switch')) return 'bg-red-950/90 text-red-200 border-red-500/50'
-  if (low.includes('xbox')) return 'bg-emerald-950/90 text-emerald-200 border-emerald-500/50'
-  if (low === 'psv' || low === 'ps5' || low === 'ps4' || low === 'ps3' || low === 'psp') {
-    return 'bg-blue-950/90 text-blue-200 border-blue-500/50'
-  }
-  if (low === '3ds' || low === 'nds' || low === 'gba') {
-    return 'bg-orange-950/90 text-orange-200 border-orange-500/50'
-  }
-  if (low === 'steam') return 'bg-slate-950/85 text-sky-300 border-sky-500/40'
-  if (low.includes('手游')) return 'bg-pink-950/90 text-pink-200 border-pink-500/50'
-  return 'bg-slate-950/85 text-slate-200 border-slate-700/70'
+export function platformBadgeClass(platform: string, variant: 'detail' | 'picker' = 'detail'): string {
+  const low = platform.toLowerCase()
+  const picker = variant === 'picker'
+  if (low.includes('switch')) return picker
+    ? 'bg-red-500/20 text-red-200 border-red-500/40'
+    : 'bg-red-950/90 text-red-200 border-red-500/50'
+  if (low.includes('xbox')) return picker
+    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/40'
+    : 'bg-emerald-950/90 text-emerald-200 border-emerald-500/50'
+  if (['psv', 'ps5', 'ps4', 'ps3', 'psp'].includes(low)) return picker
+    ? 'bg-blue-500/20 text-blue-200 border-blue-500/40'
+    : 'bg-blue-950/90 text-blue-200 border-blue-500/50'
+  if (['3ds', 'nds', 'gba'].includes(low)) return picker
+    ? 'bg-orange-500/20 text-orange-200 border-orange-500/40'
+    : 'bg-orange-950/90 text-orange-200 border-orange-500/50'
+  if (low === 'steam') return picker
+    ? 'bg-sky-500/20 text-sky-200 border-sky-500/40'
+    : 'bg-slate-950/85 text-sky-300 border-sky-500/40'
+  if (low.includes('手游')) return picker
+    ? 'bg-pink-500/20 text-pink-200 border-pink-500/40'
+    : 'bg-pink-950/90 text-pink-200 border-pink-500/50'
+  return picker ? 'bg-slate-800 text-slate-300 border-slate-700' : 'bg-slate-950/85 text-slate-200 border-slate-700/70'
+}
+
+export const childKindLabels: Readonly<Record<string, string>> = {
+  modpack: '整合包',
+  mod: '模组',
+  minigame: '小游戏',
+  event: '大型活动',
+  spinoff: '衍生模式',
 }
 
 export function subKindBadge(kind?: string): string {
-  if (kind === 'modpack') return '整合包'
-  if (kind === 'spinoff') return '衍生模式'
-  if (kind === 'event') return '大型活动'
-  return '子项'
+  return kind && Object.hasOwn(childKindLabels, kind) ? childKindLabels[kind]! : '子项'
 }
 
 export type GameRarityKey = 'legend' | 'epic' | 'rare' | 'common'

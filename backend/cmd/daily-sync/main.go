@@ -14,12 +14,13 @@ import (
 	"biliup-clip/backend/internal/service"
 )
 
-// daily-sync 专注直播录播同步、中窗口列表与分P Diff 对账（L2）以及雪碧图元数据预热（已与离线 vision-tagger 彻底解耦）
+// daily-sync 负责同步、对账和缩略图预热。可选的本地视觉补漏只入队，由 Web 进程执行。
 func main() {
 	count := flag.Int("count", 6, "Number of latest sessions to check per run")
 	reconcileDays := flag.Int("reconcile-days", 30, "L2: days to reconcile via medialist diff & anomaly self-heal (0 to disable)")
 	fullReconcile := flag.Bool("full-reconcile", false, "L3: run full medialist & parts reconciliation across all active sources")
 	cacheShots := flag.Bool("cache-shots", true, "Pre-cache videoshot metadata for newly synced latest sessions")
+	visionLimit := flag.Int("enqueue-local-vision", 0, "Queue up to N settled sessions for local vision analysis (0 disables daily backfill)")
 	repairOnly := flag.Bool("repair-videos-only", false, "Recheck local video metadata and exit without fetching remote data")
 	flag.Parse()
 
@@ -139,5 +140,14 @@ func main() {
 		}
 	}
 
-	log.Printf("[daily-sync] finished! (visual tagging is handled independently by vision-tagger CLI)")
+	if *visionLimit > 0 && ctx.Err() == nil {
+		ai := service.NewAIAutoTagService(rt.Config, db, nil, nil, rt.ConsensusSvc)
+		ai.SetChangeFeed(rt.Changes)
+		n, err := ai.EnqueueDailyVision(ctx, *visionLimit)
+		if err != nil {
+			log.Printf("[daily-sync] local vision warning: %v", err)
+		}
+		log.Printf("[daily-sync] queued %d sessions for local vision", n)
+	}
+	log.Print("[daily-sync] finished")
 }

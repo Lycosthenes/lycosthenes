@@ -1,12 +1,12 @@
 import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
-import { api, getNickname, type AIAnalysisJob, type AIDraftSegment, type GameItem, type StreamSession, type VideoItem } from '../../api/client'
+import { api, getNickname, notifyUnconfirmedUpdated, type AIAnalysisJob, type AIDraftSegment, type GameItem, type StreamSession, type VideoItem } from '../../api/client'
 
 interface Options {
   session: Readonly<Ref<StreamSession | null>>
   video: Readonly<Ref<VideoItem | null>>
   showToast: (text: string, type?: 'info' | 'success' | 'warn') => void
   refreshAllSessions: () => Promise<void>
-  reloadSegments: () => Promise<void>
+  reloadSegments: () => Promise<boolean>
   onDismiss: (draftId: string) => void
 }
 
@@ -18,7 +18,6 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
   const aiJob = ref<AIAnalysisJob | null>(null)
   const startingAI = ref(false)
   const adoptingAI = ref(false)
-  const editingDraftForPicker = ref<AIDraftSegment | null>(null)
   let aiPollTimer: number | undefined
   const draftJobId = computed(() => aiJob.value?.draft_job_id ?? (aiJob.value?.status === 'done' ? aiJob.value.id : undefined))
   const pendingAIDrafts = computed(() =>
@@ -43,7 +42,6 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
     generation++
     stopPolling()
     aiJob.value = null
-    editingDraftForPicker.value = null
     startingAI.value = false
     adoptingAI.value = false
   }
@@ -53,15 +51,15 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
 
   function schedulePoll(delay: number) {
     stopPolling()
-    aiPollTimer = window.setTimeout(fetchSessionAIDrafts, delay)
+    aiPollTimer = window.setTimeout(() => fetchSessionAIDrafts(true), delay)
   }
 
-  async function fetchSessionAIDrafts() {
+  async function fetchSessionAIDrafts(polling = false) {
     if (!session.value?.id || session.value.id < 0) return
     stopPolling()
     const request = poll
     try {
-      const { job } = await api.getSessionAIDrafts(session.value.id)
+      const { job } = await api.getSessionAIDrafts(session.value.id, polling)
       if (request !== poll) return
       const previous = aiJob.value?.status
       aiJob.value = job
@@ -137,11 +135,14 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
       })
       if (current !== generation) return
       refreshAfterWrite(res.job)
-      await reloadSegments()
+      const refreshed = await reloadSegments()
       if (current !== generation) return
       refreshAllSessions()
-      window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
-      if (res.failed_draft_ids?.length) {
+      notifyUnconfirmedUpdated()
+      if (!refreshed) {
+        const failed = res.failed_draft_ids?.length
+        showToast(`已采纳 ${res.adopted_count} 个片段${failed ? `，另有 ${failed} 条未提交` : ''}，时间轴刷新失败，请刷新页面查看`, 'warn')
+      } else if (res.failed_draft_ids?.length) {
         showToast(`已采纳 ${res.adopted_count} 个片段，另有 ${res.failed_draft_ids.length} 条未提交，请核对后重试`, 'warn')
       } else if (res.adopted_count > 0) {
         showToast(`✓ 已正式采纳并入库 ${res.adopted_count} 个片段（已同步至本场时间轴与首页陈列馆）`, 'success')
@@ -165,7 +166,7 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
       refreshAfterWrite(res.job)
       onDismiss(draftId)
       refreshAllSessions()
-      window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+      notifyUnconfirmedUpdated()
     } catch (e: any) {
       if (current !== generation) return
       showToast(e.message || '操作失败', 'warn')
@@ -182,7 +183,7 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
       })
       if (current !== generation) return
       refreshAfterWrite(job)
-      window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+      notifyUnconfirmedUpdated()
       showToast('已将分段游戏更换为「' + game.name + '」', 'success')
     } catch (error: any) {
       if (current === generation) showToast(error.message || '更新分段游戏失败', 'warn')
@@ -190,7 +191,7 @@ export function useWorkbenchAI({ session, video, showToast, refreshAllSessions, 
   }
 
   return {
-    aiJob, startingAI, adoptingAI, editingDraftForPicker, pendingAIDrafts, highConfPendingDrafts,
+    aiJob, startingAI, adoptingAI, pendingAIDrafts, highConfPendingDrafts,
     isAIRunning, fetchSessionAIDrafts, triggerAIAnalysis, adoptAIDrafts, dismissAIDraft, updateDraftGame,
   }
 }

@@ -3,7 +3,7 @@ package observability
 
 import "time"
 
-// 流量用途、监听入口和客户端来源相互独立。管理端口也可承载观众请求。
+// 流量用途、监听入口和客户端来源分别记录。专用管理端口的业务请求归入管理流量。
 type Traffic string
 type Listener string
 type Client string
@@ -71,6 +71,7 @@ type RequestTarget struct {
 // InFlight 在开始时生成 request_id。Route 只允许路由模板或固定的 unmatched。
 // ClientTag 仅在进程内短期关联，不能使用原始身份或已有的贡献者 ID。
 type InFlight struct {
+	Purpose   string    `json:"purpose,omitempty"`
 	RequestID string    `json:"request_id"`
 	StartedAt time.Time `json:"started_at"`
 	Listener  Listener  `json:"listener"`
@@ -101,6 +102,7 @@ type QueryCost struct {
 
 // RequestRecord 在请求完成后入队。未采集的分项为 null，有计时但未查询时 count 为 0。
 type RequestRecord struct {
+	TargetName string `json:"target_name,omitempty"`
 	InFlight
 	Result
 	Target        *RequestTarget `json:"target,omitempty"`
@@ -145,10 +147,11 @@ type Cursor struct {
 // Reset 表示旧游标作废。Overwritten 是读取前已被环形缓冲覆盖的条数。
 // DroppedTotal 是本次启动后该流因采集过载主动丢弃的累计数。
 type Page[T RequestRecord | OutboundCall] struct {
-	Items        []T    `json:"items"`
-	NextCursor   Cursor `json:"next_cursor"`
-	HasMore      bool   `json:"has_more"`
-	Reset        bool   `json:"reset"`
-	Overwritten  uint64 `json:"overwritten"`
-	DroppedTotal uint64 `json:"dropped_total"`
+	ProxyHealth  *ProxyHealth `json:"proxy_health,omitempty"`
+	Items        []T          `json:"items"`
+	NextCursor   Cursor       `json:"next_cursor"`
+	HasMore      bool         `json:"has_more"`
+	Reset        bool         `json:"reset"`
+	Overwritten  uint64       `json:"overwritten"`
+	DroppedTotal uint64       `json:"dropped_total"`
 }

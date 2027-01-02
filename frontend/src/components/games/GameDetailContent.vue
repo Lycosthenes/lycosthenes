@@ -1,74 +1,46 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { ArrowLeftRight, ArrowUpRight, Clock, ExternalLink, Play, X } from 'lucide-vue-next'
-import type { GameAppearance, GameChildBrief, GameItem } from '../../api/client'
-import { groupGameSessions, type DetailStickySummary } from '../../composables/games/gameTimeline'
-import { useGamePlayback } from '../../composables/games/useGamePlayback'
-import { useTimelineFilters } from '../../composables/games/useTimelineFilters'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { ArrowLeftRight, Clock, ExternalLink, Play, X } from 'lucide-vue-next'
+import { useGameTimeline, type GameTimelineProps } from '../../composables/games/useGameTimeline'
 import { formatHours, formatTimestamp } from '../../utils/format'
-import { extractThirdPartyCredits, getBiliLinkTarget, isMobileDevice } from '../../utils/biliLink'
-import { parsePlatforms, platformBadgeClass, subKindBadge } from '../../utils/gameMeta'
-import {
-  ensureTimelineExposureReported,
-  formatRelativeWatchTime,
-  getTimelineViewMode,
-  setPreferredSource,
-  setTimelineViewMode,
-  type SourcePreference,
-} from '../../utils/watchHistory'
+import { getBiliLinkTarget } from '../../utils/biliLink'
+import { parsePlatforms, subKindBadge } from '../../utils/gameMeta'
+import GamePlatformBadge from './GamePlatformBadge.vue'
+import SegmentedControl from '../ui/SegmentedControl.vue'
+import { formatRelativeWatchTime } from '../../utils/watchHistory'
 import GameSessionCard from './GameSessionCard.vue'
-import GameSessionHeatmap from './GameSessionHeatmap.vue'
 import GameTimelineFilters from './GameTimelineFilters.vue'
 import WatchProgressSyncModal from './WatchProgressSyncModal.vue'
 
-export type { DetailStickySummary, NextEpisodeTarget, SessionTimelineNode } from '../../composables/games/gameTimeline'
-
-const props = withDefaults(
-  defineProps<{
-    game: GameItem
-    children: GameChildBrief[]
-    subTags: Array<{ tag: string; count: number }>
-    appearances: GameAppearance[]
-    loading: boolean
-    mode?: 'modal' | 'page'
-    autoLocateLast?: boolean
-  }>(),
-  {
-    mode: 'page',
-    autoLocateLast: false,
-  },
-)
-
-const emit = defineEmits<{
-  (e: 'close'): void
-  (e: 'summary-change', summary: DetailStickySummary): void
-}>()
-
-const isMobile = isMobileDevice()
+const props = defineProps<GameTimelineProps>()
+const emit = defineEmits<{ close: [] }>()
 const biliTarget = getBiliLinkTarget()
-const viewMode = computed(getTimelineViewMode)
-const allNodes = computed(() => groupGameSessions(props.appearances))
 const {
-  watchRecord, effectiveExact, preferredSource, watchedUuidSet, watchedNodeKeys,
+  allNodes, rootRef, flashingKey, locateLastWatched, totalDurationSec, allThirdPartyCredits,
+  watchRecord, effectiveExact, watchedUuidSet, watchedNodeKeys,
   watchedSessionsCount, lastWatchedNode, lastWatchedAppearance,
-  resumePrimarySource, resumeHref, mobileNativeResumeHref, nextEpisodeTarget,
+  resumePrimarySource, resumeHref, nextEpisodeTarget,
   onPlaySource, onToggleNodeWatched, onMarkEarlierWatched, undoNotice, applyUndoMarkEarlier,
-} = useGamePlayback(props, allNodes)
-const {
-  filters, updateFilters, sortBy, setSort, yearStats, filteredNodes, visibleNodes,
-  remainingCount, visibleYearMap, shouldShowYearDivider, loadMore, revealNode,
-} = useTimelineFilters(() => props.game.id, allNodes, watchedNodeKeys, lastWatchedNode)
+  filters, updateFilters, sortBy, selectSort, yearStats, filteredNodes, visibleNodes,
+  remainingCount, visibleYearMap, shouldShowYearDivider, loadMore,
+} = useGameTimeline(props, 'modal')
+
+const sortOptions = computed(() => [
+  { value: 'time', label: sortBy.value === 'asc' ? '按时间排序 ↑' : '按时间排序 ↓' },
+  { value: 'duration', label: '最长' },
+] as const)
 
 const openFeedbackKeys = ref<Set<string>>(new Set())
-const selectedNodeKey = ref<string | null>(null)
-const flashingKey = ref<string | null>(null)
-const heatmapCollapsed = ref(false)
 const showSyncModal = ref(false)
 const imgFailed = ref(false)
-let flashTimer: number | undefined
 
-const rootRef = ref<HTMLElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
+
+function sortSessions(option: 'time' | 'duration') {
+  selectSort(option)
+  if (listRef.value) listRef.value.scrollTop = 0
+}
+
 let heightAnim: Animation | null = null
 let listAnim: Animation | null = null
 
@@ -89,20 +61,10 @@ const skeletonCount = computed(() => {
   return 4
 })
 
-const expectFilterBar = computed(
-  () =>
-    (props.game.children_count || 0) > 0 ||
-    (props.game.children && props.game.children.length > 0) ||
-    (props.game.sub_tags && props.game.sub_tags.length > 0)
-)
-
 watch(
   () => props.game.id,
   () => {
     openFeedbackKeys.value = new Set()
-    selectedNodeKey.value = null
-    flashingKey.value = null
-    window.clearTimeout(flashTimer)
     imgFailed.value = false
   }
 )
@@ -114,56 +76,10 @@ watch(
   }
 )
 
-onMounted(() => {
-  ensureTimelineExposureReported()
-})
-
 const watchProgressPct = computed(() => {
   if (!allNodes.value.length) return 0
   return Math.round((watchedSessionsCount.value / allNodes.value.length) * 100)
 })
-
-// 同步汇总信息给父级（供 GameDetailView 手机吸顶栏使用）
-watch(
-  [() => allNodes.value.length, watchedSessionsCount, nextEpisodeTarget],
-  () => {
-    emit('summary-change', {
-      totalSessions: allNodes.value.length,
-      watchedSessions: watchedSessionsCount.value,
-      nextEpisode: nextEpisodeTarget.value,
-    })
-  },
-  { immediate: true }
-)
-
-function onChangePrefSource(ev: Event) {
-  const val = (ev.target as HTMLSelectElement).value as SourcePreference
-  setPreferredSource(val)
-}
-
-async function scrollToNodeKey(key: string) {
-  selectedNodeKey.value = key
-  revealNode(key)
-  await nextTick()
-  const el = rootRef.value?.querySelector(`[data-node-key="${CSS.escape(key)}"]`) as HTMLElement | null
-  if (el) {
-    el.scrollIntoView({ behavior: prefersReducedMotion ? 'auto' : 'smooth', block: 'center' })
-    flashingKey.value = null
-    await nextTick()
-    flashingKey.value = key
-    window.clearTimeout(flashTimer)
-    flashTimer = window.setTimeout(() => {
-      if (flashingKey.value === key) flashingKey.value = null
-    }, 2200)
-  }
-}
-
-function locateLastWatched() {
-  const target = lastWatchedNode.value
-  if (target) {
-    void scrollToNodeKey(target.key)
-  }
-}
 
 function toggleFeedbackPanel(key: string) {
   const next = new Set(openFeedbackKeys.value)
@@ -179,16 +95,6 @@ function variantText(v?: string): string {
   return '片源'
 }
 
-// 如果从首页「最近观看 -> 续看」进入，数据就绪后自动定位到上次那一场
-watch(
-  [() => props.loading, () => props.autoLocateLast, () => allNodes.value.length],
-  ([isLoading, shouldLocate, len]) => {
-    if (!isLoading && shouldLocate && len > 0 && lastWatchedNode.value) {
-      void locateLastWatched()
-    }
-  }
-)
-
 // 零重排 FLIP（桌面弹窗打开时高度顺滑舒展）
 watch(
   [
@@ -198,7 +104,7 @@ watch(
     () => props.subTags.length,
   ],
   async (newVals, oldVals) => {
-    if (props.mode !== 'modal' || prefersReducedMotion) return
+    if (prefersReducedMotion) return
     const el = rootRef.value
     if (!el || typeof el.animate !== 'function') return
     const prevHeight = el.offsetHeight
@@ -252,48 +158,21 @@ watch(
 onUnmounted(() => {
   heightAnim?.cancel()
   listAnim?.cancel()
-  window.clearTimeout(flashTimer)
-})
-
-const totalDurationSec = computed(() => {
-  if (props.game.total_duration_sec && props.game.total_duration_sec > 0) {
-    return props.game.total_duration_sec
-  }
-  return props.appearances.reduce((acc, ap) => acc + Math.max(0, ap.end_time - ap.start_time), 0)
-})
-
-const allThirdPartyCredits = computed(() => {
-  const flat = filteredNodes.value.flatMap((n) => n.segments.flatMap((ap) => ap.sources || []))
-  return extractThirdPartyCredits(flat)
-})
-
-defineExpose({
-  locateLastWatched,
-  onPlaySource,
 })
 </script>
 
 <template>
   <div
     ref="rootRef"
-    :class="
-      mode === 'modal'
-        ? 'game-modal-panel w-full max-w-6xl rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden max-h-[90vh] lg:h-[90vh] flex flex-col lg:flex-row'
-        : 'rounded-2xl bg-slate-900 border border-slate-800/90 shadow-xl overflow-x-clip flex flex-col'
-    "
+    class="game-modal-panel w-full max-w-6xl rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden max-h-[90vh] lg:h-[90vh] flex flex-col lg:flex-row"
   >
-    <!-- 左侧概览与筛选栏（桌面弹窗采用左右分栏，页面模式自然垂直流） -->
+    <!-- 左侧概览与筛选栏 -->
     <aside
-      :class="
-        mode === 'modal'
-          ? 'w-full lg:w-[316px] xl:w-[332px] shrink-0 lg:border-r lg:border-slate-800 lg:bg-slate-950/65 max-h-[42vh] lg:max-h-none overflow-y-auto flex flex-col'
-          : 'flex flex-col'
-      "
+      class="w-full lg:w-[316px] xl:w-[332px] shrink-0 lg:border-r lg:border-slate-800 lg:bg-slate-950/65 max-h-[42vh] lg:max-h-none overflow-y-auto flex flex-col"
     >
-      <!-- 1. 顶部海报头图（弹窗 & 详情页统一紧凑高质感） -->
+      <!-- 1. 顶部海报头图 -->
       <div
-        class="relative bg-slate-950 shrink-0 overflow-hidden"
-        :class="mode === 'modal' ? 'h-32 sm:h-36 lg:h-36' : 'h-36 sm:h-44 rounded-t-2xl'"
+        class="relative bg-slate-950 shrink-0 overflow-hidden h-32 sm:h-36 lg:h-36"
       >
         <img
           v-if="game.header_image && !imgFailed"
@@ -310,16 +189,7 @@ defineExpose({
         />
         <div class="absolute inset-0 bg-gradient-to-t from-slate-900 via-slate-900/65 to-slate-950/35" />
 
-        <!-- 窄屏弹窗仍保留右上角入口；桌面宽屏弹窗移至右侧栏顶栏，给左栏海报留出完整标题空间 -->
-        <div v-if="mode === 'modal'" class="lg:hidden absolute top-3 right-3 flex items-center gap-2 z-10">
-          <RouterLink
-            :to="`/games/${game.id}`"
-            title="独立详情页打开"
-            class="px-2.5 h-8 rounded-full bg-slate-950/75 text-slate-300 hover:text-white text-xs inline-flex items-center gap-1 border border-slate-700/70 transition"
-          >
-            <span>详情页</span>
-            <ArrowUpRight class="w-3.5 h-3.5" />
-          </RouterLink>
+        <div class="lg:hidden absolute top-3 right-3 z-10">
           <button
             type="button"
             @click="emit('close')"
@@ -331,31 +201,22 @@ defineExpose({
         </div>
 
         <div
-          class="absolute bottom-3 flex items-end justify-between gap-3 z-10"
-          :class="mode === 'modal' ? 'left-4 right-4' : 'left-3.5 right-3.5 sm:left-5 sm:right-5'"
+          class="absolute bottom-3 flex items-end justify-between gap-3 z-10 left-4 right-4"
         >
           <div class="min-w-0 flex-1">
             <div v-if="game.parent" class="text-[11px] text-emerald-300 mb-0.5">
               隶属 {{ game.parent.name }} · {{ subKindBadge(game.sub_kind) }}
             </div>
-            <h1
-              v-if="mode === 'page'"
-              class="text-lg sm:text-2xl font-bold text-white leading-snug break-words"
-            >
-              {{ game.name }}
-            </h1>
-            <h2 v-else class="text-lg sm:text-xl font-bold text-white leading-snug line-clamp-2">
+            <h2 class="text-lg sm:text-xl font-bold text-white leading-snug line-clamp-2">
               {{ game.name }}
             </h2>
             <div class="text-[11.5px] text-slate-300 mt-1 flex flex-wrap items-center gap-1.5 sm:gap-2">
-              <span
+              <GamePlatformBadge
                 v-for="pf in parsePlatforms(game.platforms, game.steam_appid)"
                 :key="pf"
-                class="px-1.5 py-0.5 rounded border text-[10px] font-semibold"
-                :class="platformBadgeClass(pf)"
-              >
-                {{ pf }}
-              </span>
+                :platform="pf"
+                variant="detail"
+              />
               <span v-if="game.name_en && game.name_en !== game.name" class="text-slate-300/90 truncate max-w-[180px]">
                 {{ game.name_en }}
               </span>
@@ -386,12 +247,7 @@ defineExpose({
 
       <!-- 2. 统一汇总条（时长/场次/跨度/追更进度） -->
       <div
-        class="py-2.5 bg-slate-950/70 border-b border-slate-800/85 text-xs text-slate-300 shrink-0"
-        :class="
-          mode === 'modal'
-            ? 'px-4 flex flex-wrap items-center justify-between gap-2 lg:flex-col lg:items-stretch lg:gap-2'
-            : 'px-3.5 sm:px-5 flex flex-wrap items-center justify-between gap-2'
-        "
+        class="py-2.5 bg-slate-950/70 border-b border-slate-800/85 text-xs text-slate-300 shrink-0 px-4 flex flex-wrap items-center justify-between gap-2 lg:flex-col lg:items-stretch lg:gap-2"
       >
         <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -412,13 +268,11 @@ defineExpose({
         <div class="flex items-center gap-2.5">
           <div
             v-if="allNodes.length > 0"
-            class="flex items-center gap-2"
-            :class="mode === 'modal' ? 'lg:flex-1' : ''"
+            class="flex items-center gap-2 lg:flex-1"
             title="本游戏追更进度（策略 2：切到下一场自动标前一场为已看，也可手动勾选）"
           >
             <div
-              class="h-1.5 rounded-full bg-slate-800 overflow-hidden"
-              :class="mode === 'modal' ? 'w-16 sm:w-20 lg:flex-1 lg:w-auto' : 'w-16 sm:w-20'"
+              class="h-1.5 rounded-full bg-slate-800 overflow-hidden w-16 sm:w-20 lg:flex-1 lg:w-auto"
             >
               <div
                 class="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
@@ -442,17 +296,12 @@ defineExpose({
         </div>
       </div>
 
-      <!-- 3. 上次观看 / 继续追更卡片（桌面弹窗左栏为紧凑卡片，页面模式为通栏横条） -->
+      <!-- 3. 上次观看 / 继续追更卡片 -->
       <div
         v-if="!loading && watchRecord && lastWatchedNode"
-        class="border-b border-sky-400/30 bg-gradient-to-r from-sky-500/15 via-emerald-500/10 to-slate-900/90 shrink-0"
-        :class="
-          mode === 'modal'
-            ? 'px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 lg:m-3.5 lg:p-3 lg:rounded-xl lg:border lg:border-sky-400/35 lg:flex-col lg:items-stretch lg:gap-2.5'
-            : 'px-3.5 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2.5'
-        "
+        class="border-b border-sky-400/30 bg-gradient-to-r from-sky-500/15 via-emerald-500/10 to-slate-900/90 shrink-0 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 lg:m-3.5 lg:p-3 lg:rounded-xl lg:border lg:border-sky-400/35 lg:flex-col lg:items-stretch lg:gap-2.5"
       >
-        <div class="flex items-center gap-2.5 min-w-0 flex-1" :class="mode === 'modal' ? 'lg:flex-none' : 'basis-56'">
+        <div class="flex items-center gap-2.5 min-w-0 flex-1 lg:flex-none">
           <div class="w-7 h-7 rounded-lg bg-sky-500/20 border border-sky-400/50 text-sky-300 flex items-center justify-center shrink-0 shadow-[0_0_12px_rgba(56,189,248,0.3)]">
             <Play class="w-3.5 h-3.5 fill-current" />
           </div>
@@ -478,14 +327,7 @@ defineExpose({
         </div>
 
         <div
-          class="flex flex-wrap items-center gap-1.5 shrink-0"
-          :class="
-            isMobile
-              ? 'w-full grid grid-cols-2 gap-1.5'
-              : mode === 'modal'
-                ? 'lg:w-full lg:grid lg:grid-cols-2 lg:gap-1.5'
-                : ''
-          "
+          class="flex flex-wrap items-center gap-1.5 shrink-0 lg:w-full lg:grid lg:grid-cols-2"
         >
           <button
             type="button"
@@ -495,26 +337,14 @@ defineExpose({
             定位该场
           </button>
 
-          <!-- 手机端：优先给「B站续播」（不带 start_progress，让 B站 App 自己接上次播放进度） -->
-          <a
-            v-if="isMobile && mobileNativeResumeHref && lastWatchedAppearance && resumePrimarySource"
-            :href="mobileNativeResumeHref"
-            rel="noopener noreferrer"
-            referrerpolicy="no-referrer"
-            @click="onPlaySource(lastWatchedAppearance, resumePrimarySource)"
-            class="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/45 text-sky-100 text-xs font-semibold inline-flex items-center justify-center transition"
-            title="不重置进度，交给 B站 App 自动接上次播放秒数"
-          >
-            B站续播
-          </a>
           <!-- 桌面端：直接从精准断点或起点续播 -->
           <a
-            v-else-if="resumeHref && lastWatchedAppearance && resumePrimarySource"
+            v-if="resumeHref && lastWatchedAppearance && resumePrimarySource"
             :href="resumeHref"
             :target="biliTarget"
             rel="noopener noreferrer"
             referrerpolicy="no-referrer"
-            @click="onPlaySource(lastWatchedAppearance, resumePrimarySource)"
+            @click="onPlaySource(lastWatchedAppearance, resumePrimarySource, 'resume')"
             class="px-2.5 py-1.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/45 text-sky-100 text-xs font-semibold inline-flex items-center justify-center transition"
           >
             {{ effectiveExact ? '断点续播' : '重看此场' }}
@@ -526,9 +356,8 @@ defineExpose({
             :target="biliTarget"
             rel="noopener noreferrer"
             referrerpolicy="no-referrer"
-            @click="onPlaySource(nextEpisodeTarget.appearance, nextEpisodeTarget.source)"
-            class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1 shadow-sm shadow-emerald-600/25 transition"
-            :class="isMobile ? 'col-span-2' : mode === 'modal' ? 'lg:col-span-2' : ''"
+            @click="onPlaySource(nextEpisodeTarget.appearance, nextEpisodeTarget.source, 'next')"
+            class="lg:col-span-2 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1 shadow-sm shadow-emerald-600/25 transition"
           >
             <span>下一场 #{{ nextEpisodeTarget.epNo }}</span>
             <span class="font-mono text-[11px] opacity-90">({{ nextEpisodeTarget.streamDate.slice(5) }})</span>
@@ -536,8 +365,7 @@ defineExpose({
           </a>
           <span
             v-else
-            class="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold inline-flex items-center justify-center"
-            :class="isMobile ? 'col-span-2' : mode === 'modal' ? 'lg:col-span-2' : ''"
+            class="lg:col-span-2 px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-semibold inline-flex items-center justify-center"
           >
             已追平全部场次 ✓
           </span>
@@ -545,9 +373,8 @@ defineExpose({
       </div>
 
       <GameTimelineFilters
-        v-if="mode === 'modal' && !loading && appearances.length > 0"
-        sidebar
-        :mode="mode"
+        v-if="!loading && appearances.length > 0"
+        layout="sidebar"
         :filters="filters"
         :year-stats="yearStats"
         :session-count="allNodes.length"
@@ -557,56 +384,27 @@ defineExpose({
       />
     </aside>
 
-    <!-- 右侧场次主区（桌面弹窗占满全高：精简工具栏 + 瘦身热力尺 + 超大场次滚动列表） -->
+    <!-- 场次工具栏与列表 -->
     <section
-      :class="
-        mode === 'modal'
-          ? 'flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden'
-          : 'flex flex-col'
-      "
+      class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden"
     >
-      <!-- 4. 控制栏：排序 + 色标图例 + 片源偏好 + 光轨/热力尺单选（桌面弹窗右侧始终挂载关闭与详情页按钮） -->
       <div
-        v-if="mode === 'modal' || (!loading && appearances.length > 0)"
-        class="py-2 bg-slate-950/85 border-b border-slate-800 space-y-2 shrink-0"
-        :class="mode === 'modal' ? 'px-4 sm:px-5' : 'px-3.5 sm:px-5'"
+        class="py-2 bg-slate-950/85 border-b border-slate-800 space-y-2 shrink-0 px-4 sm:px-5"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <!-- 排序切换 -->
-          <div
+          <SegmentedControl
             v-if="!loading && appearances.length > 0"
-            class="inline-flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-xs"
-          >
-            <button
-              type="button"
-              @click="setSort('asc')"
-              class="px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap"
-              :class="sortBy === 'asc' ? 'bg-slate-800 text-sky-300 font-semibold' : 'text-slate-400 hover:text-slate-200'"
-            >
-              从头追更 ↑
-            </button>
-            <button
-              type="button"
-              @click="setSort('desc')"
-              class="px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap"
-              :class="sortBy === 'desc' ? 'bg-slate-800 text-sky-300 font-semibold' : 'text-slate-400 hover:text-slate-200'"
-            >
-              最新 ↓
-            </button>
-            <button
-              type="button"
-              @click="setSort('duration')"
-              class="px-2.5 py-1 rounded-md transition cursor-pointer whitespace-nowrap"
-              :class="sortBy === 'duration' ? 'bg-slate-800 text-sky-300 font-semibold' : 'text-slate-400 hover:text-slate-200'"
-            >
-              最长
-            </button>
-          </div>
+            label="场次排序"
+            variant="tabs"
+            :model-value="sortBy === 'duration' ? 'duration' : 'time'"
+            :options="sortOptions"
+            @update:model-value="sortSessions"
+          />
           <div v-else class="text-xs text-slate-400">
             {{ loading ? '正在加载场次时间线...' : '暂无场次记录' }}
           </div>
 
-          <!-- 右侧操作组：片源色标图例 + 偏好源 + 光轨/热力尺单选 + 桌面弹窗详情页/关闭按钮 -->
           <div class="flex flex-wrap items-center gap-1.5 sm:gap-2 ml-auto">
             <!-- 片源颜色图例：绿=官方、蓝=纯净版、橙=弹幕版 -->
             <span
@@ -619,90 +417,20 @@ defineExpose({
               <span class="inline-flex items-center gap-1"><i class="w-2 h-2 rounded-full bg-amber-400 inline-block" />弹幕版</span>
             </span>
 
-            <select
-              v-if="!loading && appearances.length > 0"
-              :value="preferredSource"
-              @change="onChangePrefSource"
-              aria-label="片源偏好"
-              class="px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11.5px] text-slate-300 outline-none focus:border-sky-400 cursor-pointer shrink-0"
-              :class="mode === 'modal' ? 'hidden lg:inline-block' : 'hidden sm:inline-block'"
+            <button
+              type="button"
+              @click="emit('close')"
+              aria-label="关闭"
+              class="hidden lg:flex w-7 h-7 rounded-full bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white items-center justify-center cursor-pointer border border-slate-700/80 transition"
             >
-              <option value="auto">偏好：自动</option>
-              <option value="official">偏好：官方</option>
-              <option value="clean">偏好：纯净版</option>
-              <option value="danmaku">偏好：弹幕版</option>
-            </select>
-
-            <!-- 视图风格单选（🌌 光轨 vs 🎛️ 热力尺，切换即静默上报匿名去重偏好） -->
-            <div
-              v-if="!loading && appearances.length > 0"
-              role="radiogroup"
-              aria-label="场次时间线视图切换"
-              class="inline-flex items-center p-0.5 rounded-lg bg-slate-950 border border-sky-400/35 text-xs gap-0.5"
-            >
-              <button
-                type="button"
-                role="radio"
-                :aria-checked="viewMode === 'rail'"
-                @click="setTimelineViewMode('rail')"
-                class="px-2.5 py-1 rounded-md inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                :class="
-                  viewMode === 'rail'
-                    ? 'bg-sky-500/25 text-sky-100 font-semibold shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                "
-              >
-                <span
-                  class="w-1.5 h-1.5 rounded-full border"
-                  :class="viewMode === 'rail' ? 'bg-sky-400 border-sky-200' : 'border-slate-500'"
-                />
-                <span>光轨</span>
-              </button>
-              <button
-                type="button"
-                role="radio"
-                :aria-checked="viewMode === 'heatmap'"
-                @click="setTimelineViewMode('heatmap')"
-                class="px-2.5 py-1 rounded-md inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
-                :class="
-                  viewMode === 'heatmap'
-                    ? 'bg-emerald-500/25 text-emerald-100 font-semibold shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200'
-                "
-              >
-                <span
-                  class="w-1.5 h-1.5 rounded-full border"
-                  :class="viewMode === 'heatmap' ? 'bg-emerald-400 border-emerald-200' : 'border-slate-500'"
-                />
-                <span>热力尺</span>
-              </button>
-            </div>
-
-            <!-- 桌面宽屏弹窗的详情页入口与关闭按钮 -->
-            <template v-if="mode === 'modal'">
-              <RouterLink
-                :to="`/games/${game.id}`"
-                title="独立详情页打开"
-                class="hidden lg:inline-flex px-2.5 h-7 rounded-full bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white text-xs items-center gap-1 border border-slate-700/80 transition"
-              >
-                <span>详情页</span>
-                <ArrowUpRight class="w-3.5 h-3.5" />
-              </RouterLink>
-              <button
-                type="button"
-                @click="emit('close')"
-                aria-label="关闭"
-                class="hidden lg:flex w-7 h-7 rounded-full bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white items-center justify-center cursor-pointer border border-slate-700/80 transition"
-              >
-                <X class="w-4 h-4" />
-              </button>
-            </template>
+              <X class="w-4 h-4" />
+            </button>
           </div>
         </div>
 
         <GameTimelineFilters
           v-if="!loading && appearances.length > 0"
-          :mode="mode"
+          layout="toolbar"
           :filters="filters"
           :year-stats="yearStats"
           :session-count="allNodes.length"
@@ -712,33 +440,10 @@ defineExpose({
         />
       </div>
 
-      <!-- 预估筛选条骨架占位 -->
-      <div
-        v-else-if="loading && expectFilterBar"
-        class="px-3.5 sm:px-5 py-3 bg-slate-950/80 border-b border-slate-800 shrink-0 flex items-center gap-2 animate-pulse"
-      >
-        <div class="h-5 w-20 rounded bg-slate-800/80" />
-        <div class="h-6 w-16 rounded-full bg-slate-800/90" />
-        <div class="h-6 w-20 rounded-full bg-slate-800/75" />
-      </div>
-
-      <GameSessionHeatmap
-        v-if="!loading && viewMode === 'heatmap' && allNodes.length > 0"
-        :key="game.id"
-        v-model:collapsed="heatmapCollapsed"
-        :mode="mode"
-        :nodes="allNodes"
-        :last-node="lastWatchedNode"
-        :selected-key="selectedNodeKey"
-        :watched-keys="watchedNodeKeys"
-        @locate="scrollToNodeKey"
-      />
-
       <!-- 批量「已看至此」撤回条 -->
       <div
         v-if="undoNotice"
-        class="py-2 bg-emerald-950/75 border-b border-emerald-500/35 text-xs text-emerald-100 flex items-center justify-between gap-3 shrink-0"
-        :class="mode === 'modal' ? 'px-5' : 'px-3.5 sm:px-5'"
+        class="py-2 bg-emerald-950/75 border-b border-emerald-500/35 text-xs text-emerald-100 flex items-center justify-between gap-3 shrink-0 px-5"
       >
         <span>✓ {{ undoNotice.text }}</span>
         <button
@@ -750,10 +455,10 @@ defineExpose({
         </button>
       </div>
 
-      <!-- 6. 霓虹光轨时间线场次列表（方案 1 & 方案 2 共享列表，切换零跳动） -->
+      <!-- 场次列表 -->
       <div
         ref="listRef"
-        :class="mode === 'modal' ? 'flex-1 overflow-y-auto px-4 sm:px-5 py-3.5' : 'px-3 sm:px-5 py-3.5'"
+        class="flex-1 overflow-y-auto px-4 sm:px-5 py-3.5"
       >
       <!-- 骨架卡 -->
       <template v-if="loading">
@@ -810,9 +515,8 @@ defineExpose({
             :watched-uuid-set="watchedUuidSet"
             :last-uuid="watchRecord?.last_segment_uuid"
             :effective-exact="effectiveExact"
-            :preferred-source="preferredSource"
             :feedback-open="openFeedbackKeys.has(node.key)"
-            @play="(appearance, source) => onPlaySource(appearance, source, 'version_select')"
+            @play="(appearance, source) => onPlaySource(appearance, source, 'select')"
             @toggle-watched="onToggleNodeWatched"
             @mark-earlier="onMarkEarlierWatched"
             @toggle-feedback="toggleFeedbackPanel"

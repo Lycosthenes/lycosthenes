@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { Sparkles, Boxes, Calendar, Play } from 'lucide-vue-next'
-import { api, type GameItem } from '../../api/client'
+import type { GameItem } from '../../api/client'
+import { scheduleGameDetailPrefetch } from '../../composables/games/gameDetailPrefetch'
 import { formatHours } from '../../utils/format'
 import { getGameRarity, parsePlatforms, subKindBadge } from '../../utils/gameMeta'
 import { getGameWatchRecord } from '../../utils/watchHistory'
+import GamePlatformBadge from './GamePlatformBadge.vue'
 
 const props = defineProps<{
   game: GameItem
@@ -67,19 +69,13 @@ const isTouchOnly =
 // 轻盈 3D 倾斜 + 炫彩全息扫光：全程绕开 Vue 响应式，使用缓存 rect + rAF + 原生 CSS 变量
 let cachedRect: DOMRect | null = null
 let rafId = 0
-let prefetchTimer: number | undefined
+let cancelPrefetch: (() => void) | undefined
 let pendingX = 0
 let pendingY = 0
 
-function schedulePrefetchDetail() {
-  if (api.peekGameDetailCache(props.game.id)) return
-  clearTimeout(prefetchTimer)
-  prefetchTimer = window.setTimeout(() => {
-    prefetchTimer = undefined
-    if (!api.peekGameDetailCache(props.game.id)) {
-      void api.getGameDetail(props.game.id).catch(() => {})
-    }
-  }, 150)
+function selectGame() {
+  cancelPrefetch?.()
+  emit('select', props.game)
 }
 
 function onPointerEnter(e: PointerEvent) {
@@ -91,7 +87,7 @@ function onPointerEnter(e: PointerEvent) {
   pendingX = e.clientX
   pendingY = e.clientY
   scheduleFrame()
-  schedulePrefetchDetail()
+  cancelPrefetch = scheduleGameDetailPrefetch(props.game.id)
 }
 
 function onPointerMove(e: PointerEvent) {
@@ -126,8 +122,7 @@ function scheduleFrame() {
 }
 
 function onPointerLeave() {
-  clearTimeout(prefetchTimer)
-  prefetchTimer = undefined
+  cancelPrefetch?.()
   if (rafId) {
     cancelAnimationFrame(rafId)
     rafId = 0
@@ -143,7 +138,7 @@ function onPointerLeave() {
 }
 
 onUnmounted(() => {
-  clearTimeout(prefetchTimer)
+  cancelPrefetch?.()
   if (rafId) cancelAnimationFrame(rafId)
 })
 </script>
@@ -151,10 +146,16 @@ onUnmounted(() => {
 <template>
   <article
     ref="cardRef"
-    @click="emit('select', game)"
+    role="button"
+    tabindex="0"
+    :aria-label="game.name"
+    @click="selectGame"
+    @keydown.enter.prevent="selectGame"
+    @keydown.space.prevent="selectGame"
     @pointerenter="onPointerEnter"
     @pointermove="onPointerMove"
     @pointerleave="onPointerLeave"
+    @pointercancel="onPointerLeave"
     class="holo-card group relative rounded-2xl cursor-pointer flex flex-col select-none"
     :class="`rarity-${rarity.key}`"
   >
@@ -245,13 +246,7 @@ onUnmounted(() => {
             {{ game.name }}
           </h3>
           <div v-if="platforms.length > 0" class="flex items-center gap-1 shrink-0">
-            <span
-              v-for="pf in platforms"
-              :key="pf"
-              class="px-1.5 py-0.5 rounded bg-slate-950/88 text-[9.5px] font-medium text-slate-200 border border-white/12"
-            >
-              {{ pf }}
-            </span>
+            <GamePlatformBadge v-for="pf in platforms" :key="pf" :platform="pf" variant="card" />
           </div>
         </div>
       </div>

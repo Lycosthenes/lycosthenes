@@ -7,6 +7,7 @@ export type ExceptionRange = MonitorRange | '30d'
 type CacheState = 'hit' | 'miss' | 'bypass' | 'unknown'
 
 export interface InFlight {
+  purpose?: 'init' | 'prefetch' | 'poll'
   request_id: string
   started_at: string
   listener: 'public' | 'admin' | 'shared'
@@ -36,6 +37,7 @@ interface RequestTarget {
 }
 
 export interface RequestRecord extends InFlight, Result {
+  target_name?: string
   target?: RequestTarget
   response_cache: CacheState
   snapshot_cache: CacheState
@@ -106,7 +108,16 @@ export interface MonitorCursor {
   sequence: string // uint64，全程按字符串传递
 }
 
+export interface ProxyHealth {
+  state: 'up' | 'suspect' | 'down'
+  checked_at: string
+  failed_since?: string
+  recovered_at?: string
+  consecutive_failures: number
+}
+
 export interface MonitorPage<T> {
+  proxy_health?: ProxyHealth
   items: T[]
   next_cursor: MonitorCursor
   has_more: boolean
@@ -153,6 +164,7 @@ export interface MonitorOverview {
 }
 
 export interface VisitCounts {
+  page_views: number
   game_opens: number
   replay_opens: number
   version_selects: number
@@ -161,7 +173,113 @@ export interface VisitCounts {
   danmaku: number
 }
 
+export interface Breakdown {
+  value: string
+  page_views: number
+  game_opens: number
+  replay_opens: number
+}
+
+export interface VisitAudience {
+  last_ms: number
+  active: number
+  today: number
+  visits: number
+  multiple: number
+  unlinked: number
+  opened_pairs: number
+  converted_pairs: number
+  repeated_pairs: number
+  entries: Breakdown[]
+  devices: Breakdown[]
+  actions: Breakdown[]
+}
+
+export interface VisitDetail {
+  occurred_ms: number
+  event_kind: string
+  visit_key: string
+  entry: string
+  device: string
+  action: string
+  game_id: number
+  name: string
+  session_id: number
+  title: string
+  stream_date: string
+  bvid: string
+  owner_name: string
+  variant: string
+  part: number
+  start_sec: number | null
+}
+
+export interface VisitRank {
+  name: string
+  game_id?: number
+  session_id?: number
+  stream_date?: string
+  bvid?: string
+  owner_name?: string
+  count: number
+  last_ms: number
+  official: number
+  clean: number
+  danmaku: number
+}
+
+export interface VisitPath {
+  visit_key: string
+  first_ms: number
+  last_ms: number
+  games: number
+  page_views: number
+  game_opens: number
+  replay_opens: number
+}
+
+export interface VisitHistory {
+  trend: MonitorVisits['trend']
+  today: VisitCounts
+  yesterday: VisitCounts
+  week: VisitCounts
+  previous_week: VisitCounts
+}
+
+interface VisitPage<T> {
+  items: T[]
+  as_of_ms: number
+  has_more: boolean
+}
+
+export type VisitResult =
+  | { section: 'overview'; data: MonitorVisits }
+  | { section: 'events'; data: VisitPage<VisitDetail> }
+  | { section: 'rankings'; data: VisitPage<VisitRank> }
+  | { section: 'paths'; data: VisitPage<VisitPath> }
+  | { section: 'history'; data: VisitHistory }
+
+export interface VisitQuery {
+  section: VisitResult['section']
+  range: MonitorRange | '30d' | '90d'
+  group?: 'games' | 'sessions' | 'sources'
+  date?: string
+  q?: string
+  event_kind?: string
+  device?: string
+  entry?: string
+  action?: string
+  variant?: string
+  game_id?: string
+  session_id?: string
+  bvid?: string
+  visit_key?: string
+  offset?: string
+  as_of_ms?: string
+}
+
 export interface MonitorVisits {
+  audience?: VisitAudience
   as_of: string
   period_sec: number
   summary: VisitCounts
@@ -174,6 +292,7 @@ export interface MonitorVisits {
 
 export type TrafficFilter = MonitorTraffic | 'all'
 export interface MonitorFilters {
+  hide_auto?: string
   traffic: TrafficFilter
   method?: string
   operation?: string
@@ -195,7 +314,7 @@ function readPage<T>(path: 'requests' | 'calls') {
   return (filters: MonitorFilters, cursor?: MonitorCursor, signal?: AbortSignal) => {
     const { traffic, method, status, kind, q, operation, provider } = filters
     return read<MonitorPage<T>>(path, {
-      traffic, method, status, kind, q, operation, provider, limit: '100',
+      traffic, method, status, kind, q, operation, provider, hide_auto: filters.hide_auto, limit: '100',
       boot_id: cursor?.boot_id, stream: cursor?.stream, sequence: cursor?.sequence,
     }, signal)
   }
@@ -212,6 +331,13 @@ export const monitorApi = {
     read<MonitorTrace>('trace', target, signal),
   overview: (filters: { traffic: TrafficFilter; stream: MonitorStream; range: MonitorRange }, signal?: AbortSignal) =>
     read<MonitorOverview>('overview', filters, signal),
-  visits: (range: MonitorRange = '24h', signal?: AbortSignal) =>
-    read<MonitorVisits>('visits', { range }, signal),
+  async visits({ section, ...params }: VisitQuery, signal?: AbortSignal): Promise<VisitResult> {
+    switch (section) {
+      case 'overview': return { section, data: await read<MonitorVisits>('visits', params, signal) }
+      case 'history': return { section, data: await read<VisitHistory>('visits/history', {}, signal) }
+      case 'events': return { section, data: await read<VisitPage<VisitDetail>>('visits/events', params, signal) }
+      case 'paths': return { section, data: await read<VisitPage<VisitPath>>('visits/paths', params, signal) }
+      case 'rankings': return { section, data: await read<VisitPage<VisitRank>>('visits/rankings', params, signal) }
+    }
+  },
 }

@@ -103,7 +103,7 @@ func (a *AIAutoTagService) matchDraftToLibraries(ctx context.Context, seg aiRawS
 
 	// 2. 非主机平台优先检索 Steam 商店
 	if !isConsole {
-		if items, err := a.steam.SearchStore(ctx, seg.GameName); err == nil && len(items) > 0 {
+		if items, _ := a.steam.SearchStore(ctx, seg.GameName); len(items) > 0 {
 			top := items[0]
 			appid := top.AppID
 			d.MatchSource = "steam"
@@ -192,12 +192,15 @@ func (a *AIAutoTagService) prepareDraftGame(ctx context.Context, d *model.AIDraf
 		g := model.Game{
 			Type:        model.GameTypeSteam,
 			SteamAppID:  &appid,
-			Platforms:   "Steam",
+			Platforms:   "PC",
 			Name:        name,
 			HeaderImage: steam.HeaderURL(appid),
 			Color:       "#3b82f6",
 		}
 		if a.steam == nil {
+			if err := CheckNewGameSource(db, g); err != nil {
+				return nil, err
+			}
 			return &g, nil
 		}
 		if details, err := a.steam.GetAppDetails(ctx, appid); err == nil {
@@ -211,6 +214,10 @@ func (a *AIAutoTagService) prepareDraftGame(ctx context.Context, d *model.AIDraf
 				g.Genres = strings.Join(details.Genres, ",")
 			}
 			g.ReleaseDate = details.ReleaseDate
+			g.NameEN = details.NameEN
+		}
+		if err := CheckNewGameSource(db, g); err != nil {
+			return nil, err
 		}
 		return &g, nil
 	}
@@ -220,32 +227,11 @@ func (a *AIAutoTagService) prepareDraftGame(ctx context.Context, d *model.AIDraf
 	if name == "" {
 		name = strings.TrimSpace(d.GameName)
 	}
-	var existing model.Game
-	if d.SuggestedBangumiID != nil && *d.SuggestedBangumiID > 0 {
-		if err := db.Where("bangumi_id = ?", *d.SuggestedBangumiID).First(&existing).Error; err == nil {
-			return &existing, nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, err
-		}
-	}
-	if err := db.Where("name = ?", name).First(&existing).Error; err == nil {
-		return &existing, nil
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, err
-	}
-
 	platforms := strings.TrimSpace(d.SuggestedPlatforms)
 	if platforms == "" {
 		platforms = strings.TrimSpace(d.Platform)
 	}
 	genres := strings.TrimSpace(d.SuggestedGenres)
-	if genres == "" {
-		if platforms != "" {
-			genres = strings.Split(platforms, ",")[0] + " 游戏"
-		} else {
-			genres = "非Steam游戏"
-		}
-	}
 	g := model.Game{
 		Type:        model.GameTypeNonSteam,
 		ParentID:    d.SuggestedParentID,
@@ -258,6 +244,28 @@ func (a *AIAutoTagService) prepareDraftGame(ctx context.Context, d *model.AIDraf
 		ReleaseDate: strings.TrimSpace(d.SuggestedRelease),
 		HeaderImage: strings.TrimSpace(d.SuggestedHeaderImg),
 		Color:       "#8b5cf6",
+	}
+	if d.SuggestedModrinthID != "" {
+		id := d.SuggestedModrinthID
+		g.ModrinthID = &id
+	}
+	if _, err := PrepareGameCategory(db, &g); err != nil {
+		return nil, err
+	}
+	if match, err := FindCatalogGame(db, g); err != nil || match != nil {
+		if match != nil && g.BangumiID != nil && (match.BangumiID == nil || *match.BangumiID != *g.BangumiID) {
+			return nil, errors.New("同名游戏的 Bangumi 来源尚未确认，请先核对绑定")
+		}
+		return match, err
+	}
+	if err := CheckNewGameSource(db, g); err != nil {
+		return nil, err
+	}
+	if g.Genres == "" {
+		g.Genres = "非Steam游戏"
+		if g.Platforms != "" {
+			g.Genres = strings.Split(g.Platforms, ",")[0] + " 游戏"
+		}
 	}
 	return &g, nil
 }

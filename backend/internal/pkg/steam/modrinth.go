@@ -62,6 +62,9 @@ func (c *Client) SearchModrinthModpacks(ctx context.Context, term string, allowB
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 	if err != nil {
@@ -78,7 +81,7 @@ func (c *Client) SearchModrinthModpacks(ctx context.Context, term string, allowB
 			Downloads   int    `json:"downloads"`
 		} `json:"hits"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Hits == nil {
 		observability.MarkProviderError(resp)
 		return nil
 	}

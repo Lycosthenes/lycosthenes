@@ -1,14 +1,15 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   monitorApi, type ExceptionCursor, type MonitorCursor, type MonitorFilters, type MonitorOverview, type MonitorRange,
-  type MonitorStream, type MonitorVisits, type TrafficFilter,
+  type MonitorStream, type ProxyHealth, type VisitQuery, type VisitResult, type TrafficFilter,
 } from '../../../api/monitor'
 import { toRow, type MonitorRow } from './records'
+import { pageSize } from './visitDisplay'
 
 export type MonitorView = 'requests' | 'active' | 'calls' | 'exceptions' | 'overview' | 'visits'
 export type Query =
   | { view: 'requests' | 'calls'; filters: MonitorFilters }
-  | { view: 'visits'; filters: { range: MonitorRange } }
+  | { view: 'visits'; filters: VisitQuery }
   | { view: 'active'; filters: { traffic: TrafficFilter } }
   | { view: 'exceptions'; filters: Parameters<typeof monitorApi.exceptions>[0] }
   | { view: 'overview'; filters: { traffic: TrafficFilter; stream: MonitorStream; range: MonitorRange } }
@@ -18,8 +19,9 @@ export const rowLimit = 300
 export function useMonitor(getQuery: () => Query) {
   const query = computed(getQuery)
   const rows = shallowRef<MonitorRow[]>([])
+  const proxyHealth = shallowRef<ProxyHealth>()
   const overview = shallowRef<MonitorOverview>()
-  const visits = shallowRef<MonitorVisits>()
+  const visits = shallowRef<VisitResult>()
   const activeTotal = ref(0)
   const dropped = ref(0)
   const missed = ref(0)
@@ -34,7 +36,8 @@ export function useMonitor(getQuery: () => Query) {
   // 只记每页的边界。历史翻页成功才切换页码，读取失败仍可查看原页。
   const archiveStack = shallowRef<ExceptionCursor[]>([])
   const nextArchive = shallowRef<ExceptionCursor>()
-  const archivePage = computed(() => archiveStack.value.length + 1)
+  const archivePage = computed(() => query.value.view === 'visits'
+    ? 1 + Number(query.value.filters.offset ?? 0) / pageSize : archiveStack.value.length + 1)
   let timer: number | undefined
   let pending: AbortController | undefined
 
@@ -49,6 +52,7 @@ export function useMonitor(getQuery: () => Query) {
     archiveStack.value = []
     nextArchive.value = undefined
     rows.value = []
+    proxyHealth.value = undefined
     overview.value = undefined
     visits.value = undefined
     updatedAt.value = undefined
@@ -93,6 +97,7 @@ export function useMonitor(getQuery: () => Query) {
           if (incoming.length) rows.value = incoming.concat(rows.value).slice(0, rowLimit)
           // 空结果页也可能已扫描过大量不匹配的记录。
           cursor = page.next_cursor
+          proxyHealth.value = page.proxy_health
           missed.value += page.overwritten
           dropped.value = page.dropped_total
           hasMore = page.has_more
@@ -116,12 +121,15 @@ export function useMonitor(getQuery: () => Query) {
           break
         }
         case 'visits': {
-          const data = await monitorApi.visits(current.filters.range, signal)
+          const result = await monitorApi.visits(current.filters, signal)
           if (signal.aborted) return
-          if (!data.summary || !Array.isArray(data.trend) || !Array.isArray(data.games) || !Array.isArray(data.sessions)) {
-            throw new Error('访问统计不可用')
+          if (result.section === 'overview') {
+            const { summary, trend, games, sessions } = result.data
+            if (!summary || !Array.isArray(trend) || !Array.isArray(games) || !Array.isArray(sessions)) throw new Error('访问统计不可用')
+          } else if (result.section === 'history' ? !Array.isArray(result.data.trend) : !Array.isArray(result.data.items)) {
+            throw new Error('访问明细不可用')
           }
-          visits.value = data
+          visits.value = result
           break
         }
         case 'overview': {
@@ -164,7 +172,7 @@ export function useMonitor(getQuery: () => Query) {
   })
 
   return {
-    query, rows, overview, visits, activeTotal, dropped, missed, restarted, updatedAt,
+    query, rows, proxyHealth, overview, visits, activeTotal, dropped, missed, restarted, updatedAt,
     archivePage, nextArchive, moveArchive,
     paused, loading, error, interval, refresh,
   }

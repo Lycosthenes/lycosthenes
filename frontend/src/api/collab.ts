@@ -186,6 +186,7 @@ export interface PublicFeedbackItem {
 }
 
 export interface FeedbackItem {
+  escalation_note?: string
   id: number
   session_id: number
   game_id?: number
@@ -373,8 +374,8 @@ export const collabApi = {
       { method: 'POST' }
     ),
 
-  listMyFeedback: () =>
-    request<{ items: MyFeedbackItem[] }>('/api/v1/feedback/mine'),
+  listMyFeedback: (silent = false) =>
+    request<{ items: MyFeedbackItem[] }>('/api/v1/feedback/mine', silent ? { headers: { 'X-Lyco-Purpose': 'init' } } : undefined),
 
   submitFeedback: (payload: {
     session_id?: number
@@ -401,8 +402,8 @@ export const collabApi = {
   // AI 视觉自动打标（草稿预览 -> 一键采纳正式入库）
   getAIStatus: () => request<AIStatusInfo>('/api/v1/ai/status'),
 
-  getSessionAIDrafts: (sessionId: number) =>
-    request<{ job: AIAnalysisJob | null; status: AIStatusInfo }>(`/api/v1/sessions/${sessionId}/ai-drafts`),
+  getSessionAIDrafts: (sessionId: number, polling = false) =>
+    request<{ job: AIAnalysisJob | null; status: AIStatusInfo }>(`/api/v1/sessions/${sessionId}/ai-drafts`, polling ? { headers: { 'X-Lyco-Purpose': 'poll' } } : undefined),
 
   startSessionAIAnalysis: (sessionId: number, bvid?: string, ignoreBudget = false) =>
     request<{ job: AIAnalysisJob }>(`/api/v1/sessions/${sessionId}/ai-analyze`, {

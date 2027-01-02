@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { reportGameOpen, reportReplay } from '../visit'
-import { setVisitReporting } from '../../utils/visitPrivacy'
+import { reportGameOpen, reportReplay, reportPageView } from '../visit'
+import { setVisitReporting, visitPreference } from '../../utils/visitPrivacy'
 
 const post = vi.fn()
 const uuidV4 = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
@@ -13,9 +13,21 @@ describe('anonymous visit reporting', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
+    sessionStorage.clear()
     vi.unstubAllGlobals()
     localStorage.clear()
   })
+
+  it.each(['127.0.0.1:8081', '127.0.0.2:8080', 'localhost', 'LOCALHOST.:8080', '[::1]:8080'])(
+    'skips visits on %s', host => {
+      vi.stubGlobal('window', { location: new URL('http://' + host), navigator, localStorage })
+      expect(visitPreference()).toBe('local')
+      reportGameOpen(1)
+      reportReplay('version_select', 9, source)
+      expect(post).not.toHaveBeenCalled()
+    },
+  )
 
   it('only sends allowlisted fields and a unique event id for each action', () => {
     localStorage.setItem('biliup_admin_token', 'private')
@@ -35,10 +47,12 @@ describe('anonymous visit reporting', () => {
       })
       return JSON.parse(init.body)
     })
+    expect(events[0].visit_id).toMatch(uuidV4)
+    const common = { visit_id: events[0].visit_id, device: 'desktop' }
     expect(events).toEqual([
-      { event_id: expect.stringMatching(uuidV4), event_kind: 'game_open', game_id: 1 },
-      { event_id: expect.stringMatching(uuidV4), event_kind: 'version_select', session_id: 9, variant: 'clean' },
-      { event_id: expect.stringMatching(uuidV4), event_kind: 'replay_open', session_id: 9, variant: 'clean' },
+      { ...common, event_id: expect.stringMatching(uuidV4), event_kind: 'game_open', game_id: 1, entry: 'game_page' },
+      { ...common, event_id: expect.stringMatching(uuidV4), event_kind: 'version_select', action: 'select', session_id: 9, variant: 'clean' },
+      { ...common, event_id: expect.stringMatching(uuidV4), event_kind: 'replay_open', action: 'default', session_id: 9, variant: 'clean' },
     ])
     expect(new Set(events.map(event => event.event_id)).size).toBe(3)
   })
@@ -77,6 +91,38 @@ describe('anonymous visit reporting', () => {
     } finally {
       delete browser.globalPrivacyControl
     }
+  })
+
+  it('only counts public pages, rotates the anonymous tab session on inactivity and clears it on opt-out', () => {
+    vi.useFakeTimers()
+    reportPageView('admin')
+    reportPageView('workbench')
+    reportPageView('games?search=private')
+    expect(post).not.toHaveBeenCalled()
+    reportPageView('games')
+    vi.advanceTimersByTime(29 * 60000)
+    reportGameOpen(1, 'game_modal')
+    vi.advanceTimersByTime(30 * 60000)
+    reportPageView('videos')
+    setVisitReporting(false)
+    expect(sessionStorage.getItem('lyco_visit_session')).toBeNull()
+    setVisitReporting(true)
+    reportPageView('identify')
+    const [a, b, c, d] = post.mock.calls.map(([, init]) => JSON.parse(init.body))
+    expect(a).toMatchObject({ event_kind: 'page_view', entry: 'games' })
+    expect(b).toMatchObject({ visit_id: a.visit_id, entry: 'game_modal' })
+    expect(c.visit_id).not.toBe(b.visit_id)
+    expect(d.visit_id).not.toBe(c.visit_id)
+  })
+
+  it('reports only the actual jump target and omits native app progress', () => {
+    const target = { ...source, bvid: 'BV1234567890', page: 3, local_start: 0 }
+    reportReplay('replay_open', 42, target, 'game_page', 8, 'next')
+    reportReplay('replay_open', 42, target, 'game_modal', 8, 'native_resume')
+    const [next, native] = post.mock.calls.map(([, init]) => JSON.parse(init.body))
+    expect(next).toMatchObject({ action: 'next', origin_game_id: 8, bvid: target.bvid, part: 3, start_sec: 0 })
+    expect(next).not.toHaveProperty('owner_name')
+    expect(native).not.toHaveProperty('start_sec')
   })
 
   it('never throws or retries on failure', async () => {

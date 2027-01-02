@@ -1,8 +1,9 @@
 import { createApp, nextTick, type App } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MonitorStats, MonitorVisits, RequestRecord } from '../../../api/monitor'
+import { exportVisits } from '../monitoring/visitDisplay'
 import AdminMonitor from '../AdminMonitor.vue'
-import { exportRows, toRow } from '../monitoring/records'
+import { exportRows, localTime, toRow } from '../monitoring/records'
 
 const record: RequestRecord = {
   request_id: 'request-A', started_at: '2026-10-01T00:00:00Z', finished_at: '2026-10-01T00:00:01Z',
@@ -20,7 +21,7 @@ const empty: MonitorStats = {
 
 const emptyVisits: MonitorVisits = {
   as_of: '2026-10-01T00:00:00Z', period_sec: 3600, trend: [], games: [], sessions: [],
-  summary: { game_opens: 0, replay_opens: 0, version_selects: 0, official: 0, clean: 0, danmaku: 0 },
+  summary: { page_views: 0, game_opens: 0, replay_opens: 0, version_selects: 0, official: 0, clean: 0, danmaku: 0 },
 }
 
 function page(items: unknown[], sequence = '0') {
@@ -95,6 +96,34 @@ describe('admin request monitoring', () => {
     expect(root.textContent).toContain('/new')
     expect(root.textContent).not.toContain('/sessions/:id')
     expect(root.textContent).not.toContain('覆盖 5 条')
+  })
+
+  it('updates local proxy alerts and recovery on empty live pages without extra polling', async () => {
+    const failure = { failed_since: record.started_at, checked_at: record.finished_at }
+    const recovered = { checked_at: '2026-10-01T00:03:00Z', recovered_at: '2026-10-01T00:02:00Z' }
+    fetchMock.mockResolvedValueOnce(response({
+      ...page([]), proxy_health: { ...failure, state: 'suspect', consecutive_failures: 1 },
+    })).mockResolvedValueOnce(response({
+      ...page([]), proxy_health: { ...failure, state: 'down', consecutive_failures: 3 },
+    })).mockResolvedValueOnce(response({
+      ...page([]), reset: true, proxy_health: { ...recovered, state: 'up', consecutive_failures: 0 },
+    }))
+    await mount()
+    expect(root.textContent).toContain('本机出站代理 TCP 端口复检中')
+    expect(root.querySelector('[role="alert"]')).toBeNull()
+    await tick(2000)
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('TCP 端口不可用')
+    expect(root.textContent).toContain('连续失败 3 次')
+    expect(root.textContent).toContain(localTime(failure.failed_since))
+    await click('外部调用')
+    expect(root.querySelector('[role="alert"]')).toBeNull()
+    expect(root.textContent).toContain('TCP 端口可连接')
+    expect(root.textContent).toContain('最近恢复 ' + localTime(recovered.recovered_at))
+    expect(root.textContent).toContain('检测于 ' + localTime(recovered.checked_at))
+    expect(root.textContent).not.toContain('连续失败')
+    await tick(2000)
+    expect(root.textContent).not.toContain('本机出站代理')
+    expect(fetchMock).toHaveBeenCalledTimes(4)
   })
 
   it('stops timers while paused, hidden or unmounted and restarts filters without the previous cursor', async () => {
@@ -354,7 +383,7 @@ describe('admin request monitoring', () => {
   })
 
   it('plots visits, ranks the top ten games and computes shares from all replay opens', async () => {
-    const summary = { game_opens: 66, replay_opens: 8, version_selects: 2, official: 4, clean: 1, danmaku: 3 }
+    const summary = { page_views: 0, game_opens: 66, replay_opens: 8, version_selects: 2, official: 4, clean: 1, danmaku: 3 }
     const data: MonitorVisits = {
       ...emptyVisits,
       summary,
@@ -410,6 +439,93 @@ describe('admin request monitoring', () => {
     await click('继续')
     await tick(10000)
     expect(fetchMock).toHaveBeenCalledTimes(7)
+  })
+
+  it('shows the request purpose and title, and filters automatic reads without carrying the cursor', async () => {
+    fetchMock.mockResolvedValueOnce(response(page([{ ...record, purpose: 'prefetch', target_name: '回放标题' }], '1')))
+    await mount()
+    expect(root.querySelector('tbody')?.textContent).toContain('回放标题')
+    expect(root.querySelector('tbody')?.textContent).toContain('预取')
+    const hideAuto = root.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    hideAuto.checked = true
+    hideAuto.dispatchEvent(new Event('change'))
+    await tick()
+    expect(lastURL().searchParams.get('hide_auto')).toBe('1')
+    expect(lastURL().searchParams.has('sequence')).toBe(false)
+    expect(root.textContent).not.toContain('回放标题')
+  })
+
+  it('keeps visit filters and the page cutoff when inspecting a path and returning', async () => {
+    await mount()
+    fetchMock.mockResolvedValueOnce(response(emptyVisits))
+    await click('访问行为')
+    const row = {
+      visit_key: 'a71f6227199988776666666666666666', occurred_ms: 1700000000000, event_kind: 'version_select',
+      game_id: 7, name: '测试游戏', session_id: 11, title: '测试回放', stream_date: '2026-10-01', variant: 'clean',
+      action: 'select', entry: 'game_modal', device: 'mobile', bvid: 'BV1234567890', part: 2, start_sec: 0, owner_name: '作者',
+      extra: 'private',
+    }
+    fetchMock.mockResolvedValue(response({ items: [row], as_of_ms: 1700000001000, has_more: true }))
+    await click('访问流水')
+    expect(lastURL().pathname).toContain('/visits/events')
+    expect(root.querySelector('tbody')?.textContent).toContain('游戏弹窗')
+    expect(root.querySelector('tbody')?.textContent).toContain('P2 · 0 秒')
+    const input = root.querySelector<HTMLInputElement>('[aria-label="搜索访问"]')!
+    input.value = '游戏#7'
+    input.dispatchEvent(new Event('input'))
+    input.form!.dispatchEvent(new Event('submit', { cancelable: true }))
+    await tick()
+    const device = root.querySelector<HTMLSelectElement>('[aria-label="设备"]')!
+    device.value = 'mobile'
+    device.dispatchEvent(new Event('change'))
+    await tick()
+    await click('下一页')
+    const url = lastURL()
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ game_id: '7', device: 'mobile', offset: '50', as_of_ms: '1700000001000' })
+    const calls = fetchMock.mock.calls.length
+    await tick(20000)
+    expect(fetchMock).toHaveBeenCalledTimes(calls)
+    await click('a71f6227')
+    expect(Object.fromEntries(lastURL().searchParams)).toEqual({ range: '7d', visit_key: row.visit_key })
+    expect(root.textContent).toContain('从早到晚')
+    await click('返回上一级')
+    expect(lastURL().href).toEqual(url.href)
+    await click('回到最新')
+    expect(lastURL().searchParams.has('offset')).toBe(false)
+    await tick(10000)
+    expect(fetchMock).toHaveBeenCalledTimes(calls + 4)
+    const exported = exportVisits([row])
+    expect(exported).not.toMatch(/a71f6227|visit_key|private/)
+    expect(JSON.parse(exported)[0]).toMatchObject({ bvid: row.bvid, start_sec: 0, title: '测试回放' })
+  })
+
+  it('drills into retained detail from long-term rankings and dates', async () => {
+    await mount()
+    fetchMock.mockResolvedValueOnce(response(emptyVisits))
+    await click('访问行为')
+    const ranking = { items: [{ game_id: 5, name: '示例游戏', last_ms: 1700000000000, count: 3 }], has_more: false }
+    fetchMock.mockResolvedValue(response(ranking))
+    await click('完整排行')
+    const range = root.querySelector<HTMLSelectElement>('[aria-label="时间范围"]')!
+    range.value = '90d'
+    range.dispatchEvent(new Event('change'))
+    await tick()
+    expect(lastURL().pathname).toContain('/visits/rankings')
+    expect(lastURL().searchParams.get('range')).toBe('90d')
+    fetchMock.mockResolvedValueOnce(response({ items: [] }))
+    await click('示例游戏')
+    expect(Object.fromEntries(lastURL().searchParams)).toMatchObject({ range: '7d', game_id: '5', event_kind: 'game_open' })
+    await click('返回上一级')
+    expect(lastURL().searchParams.get('range')).toBe('90d')
+    const counts = emptyVisits.summary
+    fetchMock.mockResolvedValueOnce(response({ today: counts, yesterday: counts, week: counts, previous_week: counts,
+      trend: [{ ...counts, start_unix: Date.parse('2026-09-30T16:00:00Z') / 1000 }] }))
+    await click('日周对比')
+    expect(lastURL().pathname).toContain('/visits/history')
+    expect(root.textContent).toContain('积累中')
+    fetchMock.mockResolvedValueOnce(response({ items: [] }))
+    await click('2026-10-01')
+    expect(lastURL().searchParams.get('date')).toBe('2026-10-01')
   })
 
   it('only exports selected fields and never exports anonymous tags or unknown fields', () => {

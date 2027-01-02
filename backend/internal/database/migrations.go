@@ -32,6 +32,41 @@ var migrations = []struct {
 	{"http_observability", migrateHTTPObservability},
 	{"anonymous_visit_events", migrateVisitEvents},
 	{"http_exception_operation_index", indexExceptionOperation},
+	{"video_part_timeline_corrections", addTimelineCorrections},
+	{"visit_context_and_daily_counts", observability.MigrateVisitAnalytics},
+	{"game_catalog_identity", migrateGameCatalogIdentity},
+	{"game_sources", migrateGameSources},
+	{"game_metadata", migrateGameMetadata},
+	{"moderation_roles", migrateModerationRoles},
+	{"session_recording_growth", addRecordingGrowth},
+}
+
+// 旧数据的 last_parts_changed_at 也可能是历史导入时间，不能作为重分析信号回填。
+func addRecordingGrowth(tx *gorm.DB) error {
+	const field = "LastRecordingGrowthAt"
+	sess := &model.StreamSession{}
+	if !tx.Migrator().HasColumn(sess, field) {
+		if err := tx.Migrator().AddColumn(sess, field); err != nil {
+			return err
+		}
+	}
+	if !tx.Migrator().HasIndex(sess, field) {
+		return tx.Migrator().CreateIndex(sess, field)
+	}
+	return nil
+}
+
+// 由版本记录保证只执行一次。后续手动授予的 Lv.3 不可在重启时再次晋升。
+func migrateModerationRoles(tx *gorm.DB) error {
+	report := &model.FeedbackReport{}
+	for _, field := range []string{"ModeratorID", "AssignedUntil", "Escalation"} {
+		if !tx.Migrator().HasColumn(report, field) {
+			if err := tx.Migrator().AddColumn(report, field); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Model(&model.Contributor{}).Where("trust_level = ?", 3).UpdateColumn("trust_level", 4).Error
 }
 
 func schemaVersion(db *gorm.DB) (int, error) {
@@ -215,4 +250,16 @@ func indexExceptionOperation(tx *gorm.DB) error {
 		return nil
 	}
 	return tx.Migrator().CreateIndex(&observability.HTTPException{}, name)
+}
+
+func addTimelineCorrections(tx *gorm.DB) error {
+	part := &model.VideoPart{}
+	for _, field := range []string{"TimelineOrder", "ClockTitle"} {
+		if !tx.Migrator().HasColumn(part, field) {
+			if err := tx.Migrator().AddColumn(part, field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

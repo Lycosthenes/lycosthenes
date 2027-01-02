@@ -6,7 +6,7 @@ import type {
   VideoItem,
   VideoPart,
 } from '../../api/client'
-import { formatTimestamp } from '../../utils/format'
+import { formatTimestamp, proxiedBiliImage } from '../../utils/format'
 import type { MappedVideoPosition } from './types'
 
 export function buildOfficialSlotLabels(officialList: VideoItem[]): Map<string, string> {
@@ -35,27 +35,6 @@ export function buildOfficialSlotLabels(officialList: VideoItem[]): Map<string, 
 export function shortSlotLabel(label?: string): string {
   if (!label) return ''
   return label.replace('点场', '点')
-}
-
-export function feedbackCategoryLabel(cat: string): string {
-  switch (cat) {
-    case 'too_early':
-      return '标早了'
-    case 'too_late':
-      return '标晚了'
-    case 'wrong_end':
-      return '结束不准'
-    case 'wrong_game':
-      return '游戏认错了'
-    case 'source_issue':
-      return '跳转/片源有误'
-    case 'wrong_time':
-      return '起止时间不准'
-    case 'split_session':
-      return '断播/场次需合并'
-    default:
-      return '观众反馈'
-  }
 }
 
 export function isDraftUnconfirmed(d: AIDraftSegment): boolean {
@@ -105,7 +84,7 @@ export function findNearestFrameIndex(frames: UnifiedTimelineFrame[], targetStre
 export function mapStreamTsToTimelineVideo(
   tl: TimelineShotsPayload | null,
   video: VideoItem | null,
-  isCompositeOfficial: boolean,
+  _isCompositeOfficial: boolean,
   streamTs: number
 ): MappedVideoPosition {
   const fallbackBvid = video?.bvid || ''
@@ -114,46 +93,18 @@ export function mapStreamTsToTimelineVideo(
     return { bvid: fallbackBvid, aid: fallbackAid, page: 1, cid: 0, localSec: 0, inRange: false }
   }
   const videoTs = streamTs - tl.offset_sec
-  if (videoTs < -2 || videoTs > tl.total_duration + 2) {
-    return { bvid: fallbackBvid, aid: fallbackAid, page: 1, cid: tl.parts[0].cid, localSec: 0, inRange: false }
+  // 每个 P 采用左闭右开区间。切 P 的那一秒属于下一 P，断流期间没有落点。
+  const hit = tl.parts.find((p) => videoTs >= p.start_offset && videoTs < p.start_offset + p.duration)
+  const part = hit ?? tl.parts[0]
+  return {
+    bvid: part.source_bvid || fallbackBvid,
+    aid: part.source_aid ?? fallbackAid,
+    sourceLabel: part.source_label,
+    page: part.page,
+    cid: part.cid,
+    localSec: hit ? Math.floor(videoTs - hit.start_offset) : 0,
+    inRange: !!hit,
   }
-
-  for (let i = 0; i < tl.parts.length; i++) {
-    const p = tl.parts[i]
-    if (videoTs >= p.start_offset - 2 && videoTs <= p.start_offset + p.duration + 2) {
-      const localSec = Math.max(0, Math.min(Math.max(0, p.duration - 1), Math.floor(videoTs - p.start_offset)))
-      return {
-        bvid: p.source_bvid || fallbackBvid,
-        aid: p.source_aid ?? fallbackAid,
-        sourceLabel: p.source_label,
-        page: p.page,
-        cid: p.cid,
-        localSec,
-        inRange: true,
-      }
-    }
-  }
-
-  const clamped = Math.max(0, Math.min(tl.total_duration, videoTs))
-  for (let i = 0; i < tl.parts.length; i++) {
-    const p = tl.parts[i]
-    if (clamped < p.start_offset + p.duration || i === tl.parts.length - 1) {
-      const gapAhead = p.start_offset - clamped
-      if (isCompositeOfficial && gapAhead > 120) {
-        return { bvid: fallbackBvid, aid: fallbackAid, page: p.page, cid: p.cid, localSec: 0, inRange: false }
-      }
-      return {
-        bvid: p.source_bvid || fallbackBvid,
-        aid: p.source_aid ?? fallbackAid,
-        sourceLabel: p.source_label,
-        page: p.page,
-        cid: p.cid,
-        localSec: Math.max(0, Math.floor(clamped - p.start_offset)),
-        inRange: true,
-      }
-    }
-  }
-  return { bvid: fallbackBvid, aid: fallbackAid, page: 1, cid: tl.parts[0].cid, localSec: 0, inRange: false }
 }
 
 // 将同场次多段接续官方回放无缝串联为一条贯通总时间轴
@@ -194,7 +145,7 @@ export function composeMultiOfficialTimeline(
     }
 
     const srcParts = (payload?.parts && payload.parts.length > 0 ? payload.parts : ov.parts || []).slice()
-    srcParts.sort((a, b) => a.page - b.page)
+    srcParts.sort((a, b) => a.start_offset - b.start_offset || a.page - b.page)
     for (let pi = 0; pi < srcParts.length; pi++) {
       const p = srcParts[pi]
       const absStart = off + (p.start_offset || 0)
@@ -275,21 +226,17 @@ export function composeMultiOfficialTimeline(
   }
 }
 
-function toSameOriginSheetUrl(raw: string): string {
-  const s = (raw || '').trim()
-  if (!s) return ''
-  if (s.startsWith('/') || s.startsWith('data:')) return s
-  const normalized = s.startsWith('//') ? `https:${s}` : s
-  return `/api/v1/proxy/image?url=${encodeURIComponent(normalized)}`
-}
-
 function loadImgElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image()
+    // 公网端口不提供图片代理。用匿名跨域请求直接读取雪碧图，供 Canvas 导出。
     img.crossOrigin = 'anonymous'
+    img.referrerPolicy = 'no-referrer'
+    // 网格可能还在加载整场回放的几十张图，优先请求用户刚选中的片段。
+    img.fetchPriority = 'high'
     img.onload = () => resolve(img)
     img.onerror = () => reject(new Error('load failed'))
-    img.src = src
+    img.src = proxiedBiliImage(src)
   })
 }
 
@@ -318,7 +265,7 @@ export async function captureRangeThumbDataURL(
         return
       }
       try {
-        const img = await loadImgElement(toSameOriginSheetUrl(rawUrl))
+        const img = await loadImgElement(rawUrl)
         sheetCache.set(si, img)
       } catch {
         sheetCache.set(si, null)

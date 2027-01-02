@@ -344,7 +344,7 @@ onMounted(loadAll)
           <input v-model.number="syncPolicy.settle_quiet_hours" type="number" min="1" max="168" class="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-mono" />
         </label>
         <label class="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
-          <span class="text-[11px] text-slate-400 block">官方宽限期 (小时)</span>
+          <span class="text-[11px] text-slate-400 block">缺源宽限期 (小时)</span>
           <input v-model.number="syncPolicy.missing_grace_hours" type="number" min="6" max="336" class="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-mono" />
         </label>
         <label class="p-2.5 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
@@ -368,6 +368,9 @@ onMounted(loadAll)
         </label>
       </div>
 
+      <p class="text-xs leading-relaxed text-slate-400">
+        静默时间从每个录像源最后一次增长算起。缺源宽限期从预计开播时间算起，三源齐全后无需等待宽限期结束。
+      </p>
       <div v-if="syncStatus" class="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
         <span>共 <strong class="text-white">{{ syncStatus.total_sessions }}</strong> 场 / <strong class="text-white">{{ syncStatus.total_videos }}</strong> 个视频</span>
         <span>·</span>

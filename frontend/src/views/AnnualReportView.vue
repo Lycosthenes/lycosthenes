@@ -1,6 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import BaseModal from '../components/ui/BaseModal.vue'
+import SegmentedControl from '../components/ui/SegmentedControl.vue'
+import YearlyBarChart from '../components/YearlyBarChart.vue'
+import { computed, onMounted, ref } from 'vue'
+import { useGameSessions } from '../composables/games/useGameSessions'
+import GameSessionsModal from '../components/games/GameSessionsModal.vue'
 import {
   ArrowLeft,
   BarChart3,
@@ -14,7 +18,7 @@ import {
   Zap,
   Sprout,
   Search,
-  ExternalLink,
+  Play,
   X,
   Layers,
   Loader2,
@@ -27,13 +31,20 @@ import {
   type ReportMarathonItem,
 } from '../api/client'
 import { buildBiliVideoLink, getBiliLinkTarget, isMobileViewport } from '../utils/biliLink'
-import { getGameRarity } from '../utils/gameMeta'
+import { getGameRarity, subKindBadge } from '../utils/gameMeta'
 
 defineOptions({ name: 'AnnualReportView' })
 
-const router = useRouter()
+const { sessionModal, openGameSessions } = useGameSessions()
 
-type BoardKey = 'hours' | 'sessions' | 'marathon' | 'avg' | 'months'
+const boards = [
+  { key: 'hours', label: '肝度总时长', icon: Flame, color: 'text-orange-400' },
+  { key: 'sessions', label: '常驻出勤', icon: CalendarDays, color: 'text-sky-400' },
+  { key: 'marathon', label: '单场坐牢纪录', icon: Link2, color: 'text-rose-400' },
+  { key: 'avg', label: '场均上头', icon: Zap, color: 'text-amber-400' },
+  { key: 'months', label: '长青老友', icon: Sprout, color: 'text-emerald-400' },
+] as const
+type BoardKey = typeof boards[number]['key']
 
 interface EffectiveGame extends ReportGameItem {
   _dur: number
@@ -56,7 +67,6 @@ const scope = ref<string>(String(new Date().getFullYear()))
 const board = ref<BoardKey>('hours')
 const groupMode = ref<'merge' | 'split'>('merge')
 const avgMinSessions = ref<number>(3)
-const selectedGenre = ref<string>('')
 const searchQuery = ref<string>('')
 const listLimit = ref<number>(50)
 
@@ -146,16 +156,11 @@ function computeEffectiveGames(sc: string): EffectiveGame[] {
   return Array.from(merged.values()).filter((g) => g._dur > 0 && g._segs > 0)
 }
 
-const scopeOptions = computed(() => {
-  const yrs = report.value?.years || []
-  const yearCount = yrs.length
-  return [
-    ...yrs.map((y) => ({ key: y, label: `${y} 年度` })),
-    { key: 'total', label: yearCount > 1 ? `全时期 (${yearCount}年)` : '全时期' },
-    { key: '30d', label: '近 30 天' },
-    { key: '90d', label: '近 90 天' },
-  ]
-})
+const periodOptions = [
+  { value: 'total', label: '全时期' },
+  { value: '30d', label: '近 30 天' },
+  { value: '90d', label: '近 90 天' },
+]
 
 const effectiveGames = computed(() => computeEffectiveGames(scope.value))
 
@@ -201,27 +206,12 @@ const yearlyBars = computed(() => {
   return stats.map((x) => ({
     ...x,
     pct: x.hrs > 0 ? Math.max(6, Math.round((x.hrs / maxHrs) * 100)) : 0,
-    labelHrs: x.hrs >= 10 ? `${Math.round(x.hrs)}h` : `${x.hrs.toFixed(1)}h`,
+    label: x.hrs >= 10 ? `${Math.round(x.hrs)}h` : `${x.hrs.toFixed(1)}h`,
   }))
-})
-
-const topGenres = computed(() => {
-  const counts = new Map<string, number>()
-  for (const g of effectiveGames.value) {
-    for (const gn of g.genres || []) {
-      counts.set(gn, (counts.get(gn) || 0) + 1)
-    }
-  }
-  return Array.from(counts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 9)
 })
 
 const rankedGames = computed<EffectiveGame[]>(() => {
   let list = effectiveGames.value.slice()
-  if (selectedGenre.value) {
-    list = list.filter((g) => (g.genres || []).includes(selectedGenre.value))
-  }
   if (board.value === 'avg') {
     list = list.filter((g) => g._sess >= avgMinSessions.value)
   }
@@ -259,10 +249,6 @@ const rankedMarathons = computed<RankedMarathon[]>(() => {
     list = list.filter((m) => m.stream_date >= report.value!.d90_start)
   } else if (/^\d{4}$/.test(scope.value)) {
     list = list.filter((m) => m.stream_date.startsWith(scope.value))
-  }
-  if (selectedGenre.value) {
-    const gMap = new Map(report.value.games.map((g) => [g.id, g]))
-    list = list.filter((m) => (gMap.get(m.game_id)?.genres || []).includes(selectedGenre.value))
   }
   const withRank = list.map((m, i) => ({ ...m, _rank: i + 1 }))
   const q = searchQuery.value.trim().toLowerCase()
@@ -374,14 +360,9 @@ function setBoard(b: BoardKey) {
   listLimit.value = 50
 }
 
-function toggleGenre(gn: string) {
-  selectedGenre.value = selectedGenre.value === gn ? '' : gn
-  listLimit.value = 50
-}
-
 function openGameStats(gid: number) {
   if (isMobileViewport()) {
-    router.push(`/games/${gid}`)
+    void openGameSessions(gid)
     return
   }
   activeModalGameId.value = gid
@@ -429,12 +410,6 @@ const modalStats = computed(() => {
   }
 })
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && activeModalGameId.value !== null) {
-    activeModalGameId.value = null
-  }
-}
-
 async function loadReport() {
   const cached = api.peekAnnualReportCache()
   if (cached) {
@@ -467,14 +442,7 @@ async function loadReport() {
   }
 }
 
-onMounted(() => {
-  loadReport()
-  window.addEventListener('keydown', onKeydown)
-})
-
-onUnmounted(() => {
-  window.removeEventListener('keydown', onKeydown)
-})
+onMounted(loadReport)
 </script>
 
 <template>
@@ -502,9 +470,17 @@ onUnmounted(() => {
           <span>{{ getScopeLabel(scope) }}</span>
         </h1>
         <p class="text-xs sm:text-sm text-slate-400 mt-1">
-          从历年直播回放沉淀出的游戏战绩：支持按年份回顾、类型筛选、查看单场坐牢纪录并直达回放
+          查看历年游戏排行和单场坐牢纪录，直达对应回放。
         </p>
       </div>
+      <SegmentedControl
+        v-if="report"
+        label="统计时段"
+        variant="tabs"
+        :options="periodOptions"
+        :model-value="scope"
+        @update:model-value="setScope"
+      />
     </div>
 
     <!-- 加载态 -->
@@ -519,8 +495,8 @@ onUnmounted(() => {
 
     <template v-else-if="report">
       <!-- KPI + 历年趋势柱状图 -->
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div class="lg:col-span-7 grid grid-cols-2 gap-3">
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <div class="xl:col-span-4 grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-2 gap-3">
           <div class="rounded-2xl bg-gradient-to-b from-slate-900/95 to-slate-950 border border-slate-800/90 p-4">
             <div class="flex items-center justify-between text-xs text-slate-400">
               <span>累计游戏时长</span>
@@ -577,174 +553,75 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 历年柱状图 + 热门类型筛选 -->
-        <div class="lg:col-span-5 rounded-2xl bg-gradient-to-b from-slate-900/95 to-slate-950 border border-slate-800/90 p-4 flex flex-col justify-between">
-          <div class="flex items-center justify-between gap-2 mb-2">
-            <span class="text-xs font-bold text-slate-200">历年直播游戏时长趋势</span>
-            <span class="text-[11px] text-slate-500">点击年份柱子切换</span>
-          </div>
-
-          <div
-            class="grid gap-2 items-end pt-1"
-            :style="{ gridTemplateColumns: `repeat(${Math.max(1, yearlyBars.length)}, minmax(0, 1fr))` }"
-          >
-            <button
-              v-for="bar in yearlyBars"
-              :key="bar.yr"
-              @click="setScope(scope === bar.yr ? 'total' : bar.yr)"
-              class="flex flex-col items-center gap-1 rounded-xl py-1.5 px-1 transition cursor-pointer"
-              :class="scope === bar.yr ? 'bg-sky-500/15' : 'hover:bg-slate-800/60'"
-              :title="`${bar.yr}年：${bar.labelHrs} · ${bar.cnt}款游戏`"
-            >
-              <span class="text-[10px] font-semibold text-slate-400 tabular-nums">{{ bar.labelHrs }}</span>
-              <div class="w-full max-w-[32px] h-16 rounded-md bg-slate-800/60 flex items-end overflow-hidden">
-                <div
-                  class="w-full rounded-t-md transition-all duration-300"
-                  :class="scope === bar.yr ? 'bg-gradient-to-t from-amber-500 to-yellow-300' : 'bg-gradient-to-t from-sky-600 to-sky-400'"
-                  :style="{ height: `${bar.pct}%` }"
-                />
-              </div>
-              <span class="text-[11px] font-bold tabular-nums" :class="scope === bar.yr ? 'text-amber-300' : 'text-slate-300'">
-                {{ bar.yr }}
-              </span>
-              <span class="text-[10px] text-slate-500 tabular-nums">{{ bar.cnt }}款</span>
-            </button>
-          </div>
-
-          <div class="flex flex-wrap items-center gap-1.5 mt-3 pt-3 border-t border-slate-800/70">
-            <span class="text-[11px] text-slate-500 mr-0.5">热门类型：</span>
-            <button
-              v-if="selectedGenre"
-              @click="selectedGenre = ''"
-              class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/20 border border-sky-400/60 text-sky-200 cursor-pointer"
-            >
-              ✕ {{ selectedGenre }}
-            </button>
-            <button
-              v-for="[gn, cnt] in topGenres"
-              :key="gn"
-              @click="toggleGenre(gn)"
-              class="px-2 py-0.5 rounded-full text-[11px] border transition cursor-pointer"
-              :class="
-                selectedGenre === gn
-                  ? 'bg-sky-500/20 border-sky-400 text-sky-200 font-semibold'
-                  : 'bg-slate-950/80 border-slate-800 text-slate-400 hover:text-white hover:border-slate-600'
-              "
-            >
-              {{ gn }} <span class="opacity-65">{{ cnt }}</span>
-            </button>
-          </div>
+        <!-- 历年柱状图 -->
+        <div class="xl:col-span-8 min-w-0 rounded-2xl bg-gradient-to-b from-slate-900/95 to-slate-950 border border-slate-800/90 p-4 flex flex-col justify-between">
+          <YearlyBarChart
+            title="历年直播游戏时长趋势"
+            :bars="yearlyBars"
+            :scope="scope"
+            @select="setScope(scope === $event ? 'total' : $event)"
+          />
         </div>
       </div>
 
-      <!-- 筛选与子榜单控制栏 -->
-      <div class="rounded-2xl bg-slate-900/90 border border-slate-800/90 p-3.5 sm:p-4 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2.5">
-          <!-- 时间范围 pills -->
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button
-              v-for="opt in scopeOptions"
-              :key="opt.key"
-              @click="setScope(opt.key)"
-              class="px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer"
-              :class="
-                scope === opt.key
-                  ? 'bg-gradient-to-r from-sky-500 to-indigo-500 text-white border-sky-400/70 shadow-md shadow-sky-500/25'
-                  : 'bg-slate-950/80 text-slate-300 border-slate-800 hover:border-slate-600 hover:text-white'
-              "
-            >
-              {{ opt.label }}
-            </button>
-          </div>
+      <!-- 榜单与子项显示方式 -->
+      <div class="rounded-2xl bg-slate-900/90 border border-slate-800/90 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-2.5">
+        <div class="grid grid-cols-4 md:flex items-center gap-1.5 w-full md:w-auto" role="group" aria-label="榜单与子项">
+          <button
+            v-for="item in boards"
+            :key="item.key"
+            type="button"
+            :aria-pressed="board === item.key"
+            @click="setBoard(item.key)"
+            class="col-span-2 px-2 lg:px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-bold border inline-flex items-center justify-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+            :class="[
+              item.key !== 'hours' && 'sm:col-span-1',
+              board === item.key
+                ? 'bg-gradient-to-r from-sky-500/25 to-indigo-500/25 border-sky-400/65 text-white'
+                : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:text-white',
+            ]"
+          >
+            <component :is="item.icon" class="size-3.5" :class="item.color" />
+            <span>{{ item.label }}</span>
+          </button>
 
-          <!-- 保留：合并整合包 / 展开整合包 -->
-          <div class="inline-flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs shrink-0">
-            <Layers class="w-3.5 h-3.5 text-slate-500 ml-1.5 mr-1" />
+          <div class="row-start-1 col-start-3 col-span-2 inline-flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800 text-xs md:ml-1">
+            <Layers class="hidden lg:block size-3.5 text-slate-500 ml-1.5 mr-1" />
             <button
-              @click="groupMode = 'merge'; listLimit = 50"
-              class="px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer"
-              :class="groupMode === 'merge' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'"
+              v-for="mode in (['merge', 'split'] as const)"
+              :key="mode"
+              type="button"
+              :aria-pressed="groupMode === mode"
+              @click="groupMode = mode; listLimit = 50"
+              class="flex-1 px-1 md:px-2 lg:px-2.5 py-1 rounded-lg font-semibold whitespace-nowrap transition cursor-pointer text-slate-400 hover:text-slate-200 aria-pressed:bg-sky-500/20 aria-pressed:text-sky-200"
             >
-              合并整合包
-            </button>
-            <button
-              @click="groupMode = 'split'; listLimit = 50"
-              class="px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer"
-              :class="groupMode === 'split' ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'"
-            >
-              展开整合包
+              {{ mode === 'merge' ? '合并子项' : '展开子项' }}
             </button>
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2.5 pt-2.5 border-t border-slate-800/70">
-          <!-- 5 个子维度 Tab -->
-          <div class="flex flex-wrap items-center gap-1.5">
+        <div class="flex items-center gap-2 flex-wrap flex-1 justify-end">
+          <!-- 场均榜最低场次门槛 -->
+          <div v-if="board === 'avg'" class="inline-flex bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-xs">
             <button
-              @click="setBoard('hours')"
-              class="px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-bold border inline-flex items-center gap-1.5 transition cursor-pointer"
-              :class="board === 'hours' ? 'bg-gradient-to-r from-sky-500/25 to-indigo-500/25 border-sky-400/65 text-white' : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:text-white'"
+              v-for="minN in [3, 5, 10]"
+              :key="minN"
+              @click="avgMinSessions = minN"
+              class="px-2 py-1 rounded-md font-semibold cursor-pointer"
+              :class="avgMinSessions === minN ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'"
             >
-              <Flame class="w-3.5 h-3.5 text-orange-400" />
-              <span>肝度总时长</span>
-            </button>
-            <button
-              @click="setBoard('sessions')"
-              class="px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-bold border inline-flex items-center gap-1.5 transition cursor-pointer"
-              :class="board === 'sessions' ? 'bg-gradient-to-r from-sky-500/25 to-indigo-500/25 border-sky-400/65 text-white' : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:text-white'"
-            >
-              <CalendarDays class="w-3.5 h-3.5 text-sky-400" />
-              <span>常驻出勤</span>
-            </button>
-            <button
-              @click="setBoard('marathon')"
-              class="px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-bold border inline-flex items-center gap-1.5 transition cursor-pointer"
-              :class="board === 'marathon' ? 'bg-gradient-to-r from-sky-500/25 to-indigo-500/25 border-sky-400/65 text-white' : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:text-white'"
-            >
-              <Link2 class="w-3.5 h-3.5 text-rose-400" />
-              <span>单场坐牢纪录</span>
-            </button>
-            <button
-              @click="setBoard('avg')"
-              class="px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-bold border inline-flex items-center gap-1.5 transition cursor-pointer"
-              :class="board === 'avg' ? 'bg-gradient-to-r from-sky-500/25 to-indigo-500/25 border-sky-400/65 text-white' : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:text-white'"
-            >
-              <Zap class="w-3.5 h-3.5 text-amber-400" />
-              <span>场均上头</span>
-            </button>
-            <button
-              @click="setBoard('months')"
-              class="px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-bold border inline-flex items-center gap-1.5 transition cursor-pointer"
-              :class="board === 'months' ? 'bg-gradient-to-r from-sky-500/25 to-indigo-500/25 border-sky-400/65 text-white' : 'bg-slate-950/75 border-slate-800 text-slate-400 hover:text-white'"
-            >
-              <Sprout class="w-3.5 h-3.5 text-emerald-400" />
-              <span>长青老友</span>
+              ≥{{ minN }}场
             </button>
           </div>
 
-          <div class="flex items-center gap-2 flex-wrap">
-            <!-- 场均榜最低场次门槛 -->
-            <div v-if="board === 'avg'" class="inline-flex bg-slate-950 p-0.5 rounded-lg border border-slate-800 text-xs">
-              <button
-                v-for="minN in [3, 5, 10]"
-                :key="minN"
-                @click="avgMinSessions = minN"
-                class="px-2 py-1 rounded-md font-semibold cursor-pointer"
-                :class="avgMinSessions === minN ? 'bg-sky-500/20 text-sky-200' : 'text-slate-400 hover:text-slate-200'"
-              >
-                ≥{{ minN }}场
-              </button>
-            </div>
-
-            <div class="relative">
-              <Search class="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                v-model="searchQuery"
-                type="text"
-                placeholder="查某款游戏排第几名…"
-                class="pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-sky-500 w-48 sm:w-56"
-              />
-            </div>
+          <div class="relative flex-1 min-w-36 lg:max-w-56">
+            <Search class="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              v-model="searchQuery"
+              type="text"
+              placeholder="查某款游戏排第几名…"
+              class="pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-sky-500 w-full"
+            />
           </div>
         </div>
       </div>
@@ -910,7 +787,7 @@ onUnmounted(() => {
         </div>
 
         <div v-if="activeRowCount === 0" class="py-14 text-center text-sm text-slate-400">
-          当前筛选条件下暂无上榜记录，试试放宽年份或类型筛选～
+          暂无上榜记录，试试切换统计时段或调整搜索条件。
         </div>
 
         <!-- 游戏榜单行 -->
@@ -938,13 +815,13 @@ onUnmounted(() => {
                   v-if="g._mergedChildren.length > 0"
                   class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300"
                 >
-                  含 {{ g._mergedChildren.length }} 个整合包
+                  含 {{ g._mergedChildren.length }} 个子项
                 </span>
                 <span
-                  v-else-if="g.sub_kind === 'modpack'"
+                  v-else-if="g.sub_kind"
                   class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 border border-emerald-500/35 text-emerald-300"
                 >
-                  整合包
+                  {{ subKindBadge(g.sub_kind) }}
                 </span>
               </div>
               <div class="text-[11px] text-slate-500 truncate mt-0.5">
@@ -1035,10 +912,11 @@ onUnmounted(() => {
 
     <!-- 桌面端游戏历年战绩弹窗 -->
     <Teleport to="body">
-      <div
+      <BaseModal
         v-if="modalStats"
-        class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
-        @click.self="activeModalGameId = null"
+        label="游戏历年战绩"
+        class="bg-slate-950/80 backdrop-blur-xs"
+        @close="activeModalGameId = null"
       >
         <div class="w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl bg-slate-900 border border-sky-500/35 shadow-2xl">
           <div class="relative aspect-[460/200] bg-slate-800 overflow-hidden">
@@ -1072,14 +950,14 @@ onUnmounted(() => {
                   <span v-if="modalStats.game._firstDate"> · {{ modalStats.game._firstDate }} ~ {{ modalStats.game._lastDate }}</span>
                 </p>
               </div>
-              <RouterLink
-                :to="`/games/${modalStats.game.id}`"
-                @click="activeModalGameId = null"
+              <button
+                type="button"
+                @click="openGameSessions(modalStats.game.id); activeModalGameId = null"
                 class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/50 text-sky-200 text-xs font-bold transition"
               >
                 <span>查看全部回放空降点</span>
-                <ExternalLink class="w-3.5 h-3.5" />
-              </RouterLink>
+                <Play class="w-3.5 h-3.5" />
+              </button>
             </div>
 
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
@@ -1106,23 +984,11 @@ onUnmounted(() => {
             </div>
 
             <div>
-              <div class="text-xs font-bold text-slate-300 mb-2">历年游玩分布</div>
-              <div
-                class="grid gap-2 items-end"
-                :style="{ gridTemplateColumns: `repeat(${Math.max(1, modalStats.yrBars.length)}, minmax(0, 1fr))` }"
-              >
-                <div v-for="b in modalStats.yrBars" :key="b.yr" class="flex flex-col items-center gap-1">
-                  <span class="text-[10px] text-slate-400 tabular-nums">{{ b.label }}</span>
-                  <div class="w-full max-w-[30px] h-14 rounded-md bg-slate-800/70 flex items-end overflow-hidden">
-                    <div class="w-full rounded-t-md bg-gradient-to-t from-sky-600 to-sky-400" :style="{ height: `${b.pct}%` }" />
-                  </div>
-                  <span class="text-[11px] font-bold text-slate-400 tabular-nums">{{ b.yr }}</span>
-                </div>
-              </div>
+              <YearlyBarChart title="历年游玩分布" :bars="modalStats.yrBars" />
             </div>
 
             <div v-if="modalStats.game._mergedChildren.length > 0" class="pt-3 border-t border-slate-800">
-              <div class="text-xs font-bold text-emerald-300 mb-2">旗下合并统计的整合包 / 子项目</div>
+              <div class="text-xs font-bold text-emerald-300 mb-2">合并统计的子项</div>
               <div class="flex flex-wrap gap-2">
                 <span
                   v-for="ch in modalStats.game._mergedChildren.slice().sort((a, b) => b.dur - a.dur)"
@@ -1135,7 +1001,8 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
-      </div>
+      </BaseModal>
     </Teleport>
+    <GameSessionsModal :request="sessionModal" @close="sessionModal = null" />
   </div>
 </template>

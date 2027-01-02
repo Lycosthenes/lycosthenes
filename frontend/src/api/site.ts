@@ -17,6 +17,7 @@ export interface BackupSourceInfo {
   mid: number
   name: string
   short_name?: string
+  remark?: string
   list_type?: number
   biz_id?: number
   title_include?: string
@@ -33,6 +34,7 @@ export interface BackupSourceInfo {
 export interface SiteInfo {
   target_up_mid: number
   target_up_name: string
+  official_remark?: string
   site_title?: string
   gallery_title?: string
   official_series_id?: number
@@ -83,6 +85,8 @@ export interface BiliQRPollResult {
 }
 
 export interface IdentityProfile {
+  capabilities?: string[]
+  retired?: boolean
   public_user_id: string
   nickname: string
   trust_level: number
@@ -129,13 +133,13 @@ export interface GuestbookMessageItem {
 }
 
 export const siteApi = {
-  getSiteInfo: () => request<SiteInfo>('/api/v1/site/info'),
+  getSiteInfo: () => request<SiteInfo>('/api/v1/site/info', { headers: { 'X-Lyco-Purpose': 'init' } }),
 
   // B站账号扫码登录 / 粘贴 Cookie
   getBiliAuthStatus: () => request<BiliAuthStatus>('/api/v1/bili/auth/status'),
   generateBiliQRCode: () => request<BiliQRCodeSession>('/api/v1/bili/auth/qrcode'),
   pollBiliQRCode: (qrcodeKey: string) =>
-    request<BiliQRPollResult>(`/api/v1/bili/auth/qrcode/poll?qrcode_key=${encodeURIComponent(qrcodeKey)}`),
+    request<BiliQRPollResult>(`/api/v1/bili/auth/qrcode/poll?qrcode_key=${encodeURIComponent(qrcodeKey)}`, { headers: { 'X-Lyco-Purpose': 'poll' } }),
   setBiliCookie: (cookie: string) =>
     request<{ saved: boolean; user: BiliAuthStatus }>('/api/v1/bili/auth/cookie', {
       method: 'POST',
@@ -157,7 +161,7 @@ export const siteApi = {
     }),
 
   // 跨设备身份漫游（匿名密钥 + 端到端加密云端保险箱）
-  getIdentityMe: () => request<IdentityProfile>('/api/v1/identity/me'),
+  getIdentityMe: () => request<IdentityProfile>('/api/v1/identity/me', { headers: { 'X-Lyco-Purpose': 'init' } }),
 
   bindIdentityVault: (payload: { account_handle: string; passphrase: string; nickname?: string }) =>
     request<{ ok: boolean; public_user_id: string; trust_level: number; account_masked: string; message: string }>(
@@ -183,30 +187,6 @@ export const siteApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-
-  // 匿名去重 UI 视图偏好统计（光轨 vs 热力尺，静默上报、绝不阻塞界面）
-  reportUIPreference: (payload: {
-    client_id: string
-    feature?: string
-    choice: 'rail' | 'heatmap'
-    initial_choice?: 'rail' | 'heatmap'
-    device: 'desktop' | 'mobile'
-    is_manual_switch: boolean
-  }) => {
-    try {
-      void fetch('/api/v1/telemetry/ui-preference', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Lyco-Client': 'web' },
-        body: JSON.stringify({
-          feature: 'game_timeline_view',
-          ...payload,
-        }),
-        keepalive: true,
-      }).catch(() => {})
-    } catch {
-      // ignore network errors silently
-    }
-  },
 
   // 💬 临时公开使用反馈留言区（公网只读+发表，无删除指令）
   listGuestbook: (category?: string) => {

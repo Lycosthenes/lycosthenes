@@ -164,6 +164,7 @@ func (s *Server) InvalidateAIStatus() {
 
 // InvalidateSessions 使录像来源、分 P、时长和场次摘要的所有投影失效。
 func (s *Server) InvalidateSessions() {
+	s.galleryDrafts.Invalidate()
 	s.sessionsCache.Invalidate()
 	s.randomPool.Invalidate()
 	s.respCache.InvalidatePrefixes("sessions:", "tagged_index", "site_info:", "unconfirmed:",
@@ -199,6 +200,7 @@ func (s *Server) invalidateScope(scope cacheInvalidationScope) {
 		s.respCache.InvalidatePrefixes("site_info:", "unconfirmed:")
 	case cacheScopeGameCatalog:
 		// 新建条目可能按别名或第三方平台 ID 补全之前未匹配的草稿。
+		s.galleryDrafts.Invalidate()
 		s.randomPool.Invalidate()
 		s.respCache.InvalidatePrefixes("site_info:", "gallery:", "games_search:", "game_detail:", "annual_report:", "random-deck:")
 	case cacheScopeSessions:
@@ -239,6 +241,7 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 	// 1. 不影响公开响应缓存的查询类 POST / 遥测 / 留言 / 预热 / 后台运维控制
 	switch path {
 	case "/api/v1/sessions/lookup",
+		"/api/v1/moderation/session", "/api/v1/moderation/exit",
 		"/api/v1/telemetry/ui-preference", "/api/v1/telemetry/visits",
 		"/api/v1/guestbook",
 		"/api/v1/bili/auth/cookie",
@@ -255,7 +258,7 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 		"/api/v1/admin/sync/trigger",
 		"/api/v1/admin/sessions/auto-merge",
 		"/api/v1/admin/system/cleanup-thumbs",
-		"/api/v1/admin/games/merge/preview",
+		"/api/v1/admin/games/merge/preview", "/api/v1/admin/contributors/merge/preview",
 		"/api/v1/admin/games/enrich/preview":
 		return cacheScopeNone
 	}
@@ -282,7 +285,7 @@ func classifyCacheInvalidation(method, path string) cacheInvalidationScope {
 	}
 
 	// 4. 纠错反馈（不含会写入 segment 的 /propose-fix）
-	if path == "/api/v1/feedback" ||
+	if strings.HasPrefix(path, "/api/v1/moderation/feedback/") || path == "/api/v1/feedback" ||
 		(strings.HasPrefix(path, "/api/v1/feedback/") && (strings.HasSuffix(path, "/agree") || strings.HasSuffix(path, "/confirm-resolved"))) ||
 		strings.HasPrefix(path, "/api/v1/admin/feedback/") {
 		return cacheScopeFeedback

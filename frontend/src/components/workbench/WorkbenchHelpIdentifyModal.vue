@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { HelpCircle, Loader2, X } from 'lucide-vue-next'
+import FormModal from '../ui/FormModal.vue'
+import LoadingButton from '../ui/LoadingButton.vue'
+import { HelpCircle, Loader2 } from 'lucide-vue-next'
 import { formatTimestamp } from '../../utils/format'
 
 defineProps<{
-  open: boolean
   mode: 'create' | 'return'
-  range: { start: number; end: number }
+  range: { start_time: number; end_time: number }
   clue: string
   thumb: string
   generating: boolean
@@ -20,28 +21,22 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
-    @click.self="emit('close')"
+  <FormModal
+    :title="mode === 'return' ? '打回协作广场 · 重新帮认' : '发布到协作广场 · 求帮认游戏'"
+    class="backdrop-blur-xs"
+    panel-class="border-violet-500/40 p-5 shadow-2xl"
+    footer-class="pt-1"
+    title-class="text-sm font-bold text-violet-200"
+    @close="emit('close')"
   >
-    <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-violet-500/40 p-5 shadow-2xl space-y-4">
-      <div class="flex items-center justify-between">
-        <div class="text-sm font-bold text-violet-200 flex items-center gap-2">
-          <HelpCircle class="w-4 h-4 text-violet-400" />
-          <span>{{ mode === 'return' ? '打回协作广场 · 重新帮认' : '发布到协作广场 · 求帮认游戏' }}</span>
-        </div>
-        <button @click="emit('close')" class="text-slate-400 hover:text-white cursor-pointer">
-          <X class="w-4 h-4" />
-        </button>
-      </div>
-
+    <template #icon><HelpCircle class="w-4 h-4" /></template>
+    <template #default>
       <div class="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs">
         <span class="text-slate-400">切片时间区间</span>
         <span class="font-mono font-bold text-sky-300">
-          {{ formatTimestamp(range.start) }} ~ {{ formatTimestamp(range.end) }}
+          {{ formatTimestamp(range.start_time) }} ~ {{ formatTimestamp(range.end_time) }}
           <span class="text-slate-400 font-normal">
-            ({{ Math.round((range.end - range.start) / 60) }} 分钟)
+            ({{ Math.round((range.end_time - range.start_time) / 60) }} 分钟)
           </span>
         </span>
       </div>
@@ -74,23 +69,23 @@ const emit = defineEmits<{
           class="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-violet-400 resize-none"
         />
       </div>
-
-      <div class="flex items-center justify-end gap-2 pt-1">
-        <button
-          @click="emit('close')"
-          class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
-        >
-          取消
-        </button>
-        <button
-          @click="emit('submit')"
-          :disabled="submitting || generating"
-          class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
-        >
-          <Loader2 v-if="submitting" class="w-3.5 h-3.5 animate-spin" />
-          <span>{{ submitting ? '发布中...' : mode === 'return' ? '确认打回帮认池' : '发布求帮认' }}</span>
-        </button>
-      </div>
-    </div>
-  </div>
+    </template>
+    <template #footer>
+      <button
+        @click="emit('close')"
+        class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+      >
+        取消
+      </button>
+      <LoadingButton
+        @click="emit('submit')"
+        :loading="submitting"
+        loading-text="发布中..."
+        :disabled="generating"
+        class="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-xs font-bold text-white gap-1.5"
+      >
+        {{ mode === 'return' ? '确认打回帮认池' : '发布求帮认' }}
+      </LoadingButton>
+    </template>
+  </FormModal>
 </template>

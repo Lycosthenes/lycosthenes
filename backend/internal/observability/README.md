@@ -2,7 +2,7 @@
 
 入口在「后台管理 → 运行监控」。Web 进程共享两个监听端口的采集器。配置 `ADMIN_PORT` 时，公网端口不挂载监控接口。单端口模式沿用后台鉴权。监控接口返回 `private, no-store`，读取监控本身不会计入请求流。
 
-应用初始化数据库时按需执行迁移。v5 新增 `http_buckets` 和 `http_exceptions`，v6 新增 `visit_events`，v7 给 `http_exceptions.operation_id` 增加查询索引。Web、`daily-sync` 和 `history-sync` 使用同一迁移列表。共享库的所有入口需要一起升级。没有历史请求回填。
+应用初始化数据库时按需执行迁移。v5 新增 `http_buckets` 和 `http_exceptions`，v6 新增 `visit_events`，v7 给 `http_exceptions.operation_id` 增加查询索引，v9 扩展访问明细并新增 `visit_daily`。Web、`daily-sync` 和 `history-sync` 使用同一迁移列表。共享库的所有入口需要一起升级。没有历史请求回填。
 
 ## 一次请求如何记录
 
@@ -15,14 +15,22 @@
 | `OutboundCall` | `call_id` | 单次上游调用、重试次序和关联任务 | 每个进程最近 2,000 条 |
 | `HTTPException` | `event_id` | 从慢请求和错误中选取的诊断字段 | 慢请求 7 天，异常 30 天 |
 | `HTTPBucket` | 时间、进程、流向和操作维度 | 可合并的计数、累计耗时和延迟直方图 | 分钟 7 天，小时 90 天 |
-| `VisitEvent` | 每次操作独立的 `event_id` | 接收时间、动作、来源、游戏或场次及版本 | 7 天 |
+| `VisitEvent` | 每次操作独立的 `event_id` | 接收时间、会话摘要、入口、设备、行为、内容及跳转目标 | 7 天 |
+| `VisitDaily` | UTC+8 日期、行为、游戏或场次、版本和 BV | 汇总次数 | 含当天的 90 个自然日 |
+
+### 本机出站代理
+
+Web 进程按默认 HTTP 客户端的 HTTPS 代理规则检查 B 站、Steam、Bangumi 和 Modrinth 的出站配置，遵循 `NO_PROXY`。若使用本机回环代理，启动时立即检查其 TCP 端口，此后每 30 秒检查一次，连接超时为 2 秒。第一次失败后等待 5 秒复检，连续两次失败时在后台告警并写一次服务日志。恢复后写一次恢复日志。检查不会向上游发送请求，不改变业务流量走向，也不计入外呼量。
+
+「实时请求」与「外部调用」共用 `proxy_health` 快照。状态为 `up`（端口可连接）、`suspect`（等待复检）或 `down`（连续失败）。端口可连接不能保证上游可用。未使用本机代理或首次检查尚未完成时省略此字段。快照仅保存在当前进程，不含地址、凭据和原始错误。启动脚本读取系统代理配置，代理地址变更后需重启服务才能重新读取。
 
 ### 关联和边界
 
 - 每个进程每次启动生成新的 `boot_id`。请求、逻辑操作、单次外呼分别使用服务端生成的 UUID。请求 ID 仅用于排查，不能用作身份或权限凭据。
 - 外呼按一次 HTTP Client.Do 或 SDK 尝试计数，内部重定向与连接重传合并在这次尝试中。监控已接入 B 站、图片、游戏元数据、AI 和告警通知等调用点，范围见[外部操作注册表](outbound.go)。同一请求可触发多个外部操作。同一操作的重试共用 `operation_id`，每次分配独立的 `call_id`，`attempt` 从 1 递增。一次调用失败后重试成功，外呼统计为两次尝试、一次失败、一次重试，入站请求仍只计一次。
 - `parent_request_id` 关联触发调用的请求。定时任务可没有父请求。`ai_job_id`、`sync_run_id` 直接引用现有任务 ID。允许父记录已过期，不加级联删除。异步或跨进程执行时以任务 ID 关联，只有显式传递了请求 ID 才能恢复原始请求关系。
-- `listener` 说明从观众端口、管理端口或共用端口进入。`traffic` 按路由用途分类。已通过管理员鉴权且声明来自管理页面的共用接口请求也归入管理。概览默认只统计 `inbound + viewer`。后台轮询、统计上报、预检、健康、静态资源、未匹配路由分开看，监控读取自身完全排除。外呼继承触发请求的用途，独立任务使用 `background`。
+- `listener` 说明从观众端口、管理端口或共用端口进入。`traffic` 按路由用途和入口分类。概览默认只统计 `inbound + viewer`。后台轮询、观众统计上报、预检、健康、静态资源、未匹配路由分开看，监控读取自身完全排除。外呼继承触发请求的用途，独立任务使用 `background`。
+- 专用管理端口、本机直连，以及已通过管理员鉴权且声明来自管理页面的共用接口请求归入 `admin`。本机直连要求 TCP 对端为回环地址，且 Host 为回环 IP 或 `localhost`。通过本机隧道转发并保留公网 Host 的请求仍按公网用途统计。分类不授予任何权限。
 - `client` 表示客户端声明的渠道。只接受 `X-Lyco-Client` 的 `web`、`admin` 或 `userscript`，其他情况填 `unknown`。设备类型使用 `Sec-CH-UA-Mobile`，缺失时省略。来源不参与鉴权。客户端缓存、CDN 命中、油猴直连 B 站均可能绕过 Go 服务。请求数不能换算为访客数、播放次数或观看时长。
 
 ## 查询接口
@@ -37,9 +45,14 @@
 | `exceptions` | 已入库的慢请求与错误，最新完成的优先 | 流量、时间范围、流向、类型、方法、状态、关键词、接口、分页 |
 | `trace` | 父请求与关联外呼，或单个操作的多次尝试 | `request_id` 和 `operation_id` 二选一，按需刷新 |
 | `overview` | 当前 QPS、区间汇总、趋势与排行 | 流量、时间范围、流向，默认入站观众 |
-| `visits` | 匿名访问汇总、趋势、热门游戏和场次 | 仅时间范围，默认 `range=24h` |
+| `visits` | 匿名访问概览、趋势、热门游戏和场次 | 时间范围，默认 `range=24h` |
+| `visits/events` | 访问明细或单个会话路径 | 时间范围、日期、行为、入口、设备、跳转方式、版本、内容、会话、关键词、分页 |
+| `visits/paths` | 按最近操作倒序列出匿名会话 | 时间范围、分页 |
+| `visits/rankings` | 游戏、场次或片源排行 | `group=games/sessions/sources`、时间范围、分页 |
+| `visits/history` | 90 日趋势及日周对比 | 固定 UTC+8 自然日 |
 
-- `traffic` 可选 `viewer/admin/telemetry/asset/health/preflight/unmatched/background/all`。列表接口 `limit` 默认 100，允许 1 至 200。实时列表在浏览器内最多显示 300 条，导出仅包含当前列表。
+- `traffic` 可选 `viewer/admin/telemetry/asset/health/preflight/unmatched/background/all`。HTTP 列表接口 `limit` 默认 100，允许 1 至 200。实时列表在浏览器内最多显示 300 条，导出仅包含当前列表。
+- 网页可用 `X-Lyco-Purpose` 标注 GET 请求的用途。仅识别 `init`（初始化）、`prefetch`（预取）和 `poll`（轮询）。`requests?hide_auto=1` 隐藏带这些标注的请求，不改变 HTTP 总量。后台在返回当页结果时按游戏、场次编号批量查当前名称，填入 `target_name`。未标注的请求也可能是自动请求。
 - 实时流用 `method`、`status`（如 `404`、`5xx`）、`kind`（`slow/error/write`）和 `q`（最长 128 个字符）筛选。`write` 根据 HTTP 方法判定，包含 POST、PUT、PATCH 和 DELETE。排行跳转用 `operation` 精确匹配，外呼可配合 `provider` 区分同名操作。
 - HTTP 历史查询接受 `stream=inbound|outbound`，异常还支持 `all` 和 `kind=slow|error`。默认 `range=1h`。近 5 分钟、1 小时按分钟聚合，近 24 小时、7 天按小时聚合（`5m/1h/24h/7d`）。异常按实际完成时间过滤。趋势包含当前尚未结束的桶，按 UTC 对齐并补齐空桶，区间平均 QPS 按已覆盖秒数计算。
 - `current_qps` 是当前进程最近 10 个自然秒的完成量除以 10。`in_flight` 只表示入站在途数。趋势、排行、异常来自共享数据库中已提交的记录。
@@ -140,16 +153,28 @@
 
 ## 访问行为
 
-观众网页单独发送 `POST /api/v1/telemetry/visits`，请求类型为 `application/json`，声明 `X-Lyco-Client: web`，请求体上限 1 KiB。每次操作生成独立的 UUID v4 作为 `event_id`。相同编号在保留期内重复提交只写一次，成功和重复均返回 204。除 `event_id` 和 `event_kind` 外只允许下表对应的字段。
+### 上报与隐私
+
+观众网页单独发送 `POST /api/v1/telemetry/visits`，请求类型为 `application/json`，声明 `X-Lyco-Client: web`，请求体上限 1 KiB。每次操作生成独立的 UUID v4 作为 `event_id`。相同编号在明细保留期内重复提交只写一次，成功和重复均返回 204。公共字段为 `event_id`、`event_kind` 和可选的 `entry`、`device`、`visit_id`，其余字段按行为校验。
 
 | event_kind | 目标字段 | 触发条件 |
 |---|---|---|
-| `game_open` | `game_id` | 游戏详情页或弹窗成功显示。先展示缓存再刷新只算一次，预取和过期响应跳过 |
-| `replay_open` | `session_id`、`variant` | 默认观看、续播或下一场等跳转 |
-| `version_select` | `session_id`、`variant` | 点击具体版本的跳转链接，包括回放列表、游戏详情、随机切片和协作广场的明确片源 |
+| `page_view` | 必填 `entry` | 成功进入游戏列表、独立详情、回放列表、协作广场、年报或留言板。只改查询参数或锚点不计数 |
+| `game_open` | `game_id` | 独立详情页或弹窗成功展示。缓存展示后刷新只算一次，预取和过期响应跳过 |
+| `replay_open` | `session_id`、`variant` | 默认播放、续播、B 站原生续播或下一场等跳转 |
+| `version_select` | `session_id`、`variant` | 点击具体版本后跳转，包括回放列表、游戏详情、随机切片和协作广场的明确片源 |
 
-- `session_id` 是直播场次编号。服务端核对游戏、场次及同一视频的来源和版本。官方原流为 `official`，第三方无弹幕和有弹幕分别为 `clean`、`danmaku`。忽略油猴临时场次、年报等缺少可靠编号或版本的跳转。管理操作和工作台不触发访问事件。
-- `occurred_ms` 取服务端接收时的 Unix 毫秒数。网页异步发送，不重试，不携带身份、Cookie 或来源页。服务端在内存中按加盐后的 IP 独立限流，每分钟最多 60 次。事件表不存 IP、身份、浏览器标签、链接或观看历史。后台只提供聚合查询。网页默认开启，观众可在页脚关闭，偏好仅保存在当前站点的浏览器中。DNT 或 GPC 开启、无法读取本地偏好时跳过。服务端收到 `DNT: 1` 或 `Sec-GPC: 1` 也会直接返回 204。
-- `GET /api/v1/admin/monitor/visits` 返回 `as_of`、`period_sec`、`summary`、`trend`、`games` 和 `sessions`。时间范围支持 `5m/1h/24h/7d`，按 UTC 对齐分钟或小时，包含当前未结束的区间并补齐空桶。游戏和场次各取前十名，同次数按编号升序。榜单按编号聚合后关联当前名称，已删除条目保留次数。
-- `replay_opens` 包含 `replay_open` 和 `version_select`，其中的主动选版次数另列为 `version_selects`。三个版本的次数之和等于回放跳转总数。统计反映网页报告的点击意图，可能受拦截、重复点击、手工请求或网络失败影响，无法确认播放成功、人数或时长。
-- 访问事件直接入库，每分钟随监控清理过期记录，单批最多 512 条。访问和界面偏好上报的 HTTP 请求单列为 `traffic=telemetry`，不生成观众标识，也不使业务缓存失效。重试、无效请求和隐私偏好拦截可能使上报请求数高于有效事件数。
+- `entry` 对应 `games/game_page/game_modal/videos/random/identify/report/guestbook`。`device` 仅分 `desktop/mobile`。两类跳转还支持 `action`（`default/resume/native_resume/next/select`）、`origin_game_id`、`bvid`、`part` 和 `start_sec`。来自游戏详情或随机切片时须带来源游戏。分 P 从 1 开始，跳转秒数可为 0，原生续播不报秒数。
+- `session_id` 是直播场次编号。服务端检查游戏是否存在，按场次、来源和版本核对视频，有 BV、分 P 或秒数时继续校验目标。版本为 `official/clean/danmaku`。缺少可靠场次或版本的跳转、后台操作、工作台均跳过。
+- `visit_id` 是标签页临时随机 UUID v4，存于 `sessionStorage`，不可用时退回内存。连续 30 分钟无上报后更换，关闭统计时清除。服务端仅保留 SHA-256 摘要的前 16 字节作为 `visit_key`，与实时请求的 `client_tag` 独立。后台明细和路径用摘要关联，页面只显示前 8 个十六进制字符，导出当前页时剔除摘要。去重编号和原始会话编号均不返回。
+- 时间由服务端记录为 Unix 毫秒。异步上报不重试，不携带用户身份、Cookie、来源页、搜索词或本机观看记录列表。服务端按加盐后的 IP 在内存中独立限流，每分钟最多 60 次，访问表不存 IP。页脚可关闭统计，浏览器禁止追踪或无法读取本地偏好时跳过。服务端收到 `DNT: 1` 或 `Sec-GPC: 1` 返回 204。
+- 回环地址网页跳过访问和界面偏好上报。服务端收到管理流量的这两类上报时直接返回 204，不消耗配额，不写入访问事件、日汇总或界面偏好。观众上报的 HTTP 请求单列为 `traffic=telemetry`，不生成观众标识，也不使业务缓存失效。上报请求数可能高于有效事件数。
+
+### 查询口径与保留期
+
+- 概览 `visits` 返回 `as_of`、`period_sec`、`summary`、`trend`、`games`、`sessions` 和 `audience`。`range=5m/1h/24h/7d` 使用 UTC 对齐的分钟或小时桶，包含当前未结束的桶。游戏和场次各取前十，按编号关联当前名称。已删除内容仍保留次数。
+- `replay_opens` 包含直接跳转和主动选版，`version_selects` 单列其中的主动选版。统计反映网页报告的点击意图，无法确认播放成功或观看时长。`audience` 包含入口、设备和方式分布。活跃会话和今日会话分别按近 30 分钟和 UTC+8 当天去重。其他会话指标随所选时段变化，连续操作指同一会话有至少两条记录。一次会话不代表一名独立观众。
+- 详情转化按「会话 × 游戏」组合计算。分母是所选时段内打开过详情的组合数，分子是先打开详情、随后从该游戏独立页或弹窗跳转的组合数。重复打开计一个组合。无法关联会话的事件仅参与行为计数，另以 `unlinked` 标示。
+- 流水、会话列表和排行的 `limit` 默认 50，允许 1 至 200。使用 `offset` 翻页，明细查询传回第一页的 `as_of_ms` 固定截止时间。历史页暂停轮询。流水默认逆序，按 `visit_key` 查看会话时改为正序。`date=YYYY-MM-DD` 按 UTC+8 日期覆盖时段，仍受明细保留期限制。可组合 `event_kind/entry/device/action/variant/game_id/session_id/bvid` 和 `q`（最长 128 字符，匹配游戏名、场次标题、直播日期、BV 号）。
+- 完整排行按详情打开次数或回放跳转次数排序。片源排行只含有 BV 的跳转。`range=30d/90d` 读取含当天的自然日汇总，最近访问仅精确到日，当天计数可随新上报变化。`history` 从最早有数据的日期起补零，展示今日、昨日、截至昨天的 7 天和此前 7 天。数据积累不足时界面暂不计算变化率。
+- v9 在迁移事务内用尚未过期的明细初始化日汇总，不推断旧记录的会话、设备、入口和 BV。新事件去重和日计数更新在同一事务提交。明细保留 7 天。日汇总保留 90 个自然日，不含会话、精确时间或跳转来源游戏。过期数据随监控清理，每表每批最多 512 条。

@@ -1,7 +1,8 @@
-import { createApp, h, ref } from 'vue'
+import { createApp, h, nextTick, ref } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { TimelineShotsPayload, UnifiedTimelineFrame } from '../../../api/client'
 import type { UnifiedTimelineItem } from '../types'
+import WorkbenchSpriteGrid from '../../../components/workbench/WorkbenchSpriteGrid.vue'
 import { useSpriteViewport } from '../useSpriteViewport'
 
 function frame(index: number, bvid = 'BV1', page = 1): UnifiedTimelineFrame {
@@ -26,17 +27,26 @@ function mountViewport(frames = Array.from({ length: 16 }, (_, idx) => frame(idx
   const focusedItem = ref<UnifiedTimelineItem | null>(selection)
   const host = document.createElement('div')
   document.body.appendChild(host)
+  const start = ref<number | null>(null)
+  const end = ref<number | null>(null)
+  const onMark = vi.fn()
+  const onPreview = vi.fn()
+  const onZoom = vi.fn((_ts: number, event: MouseEvent) => event.currentTarget)
   let viewport!: ReturnType<typeof useSpriteViewport>
   const app = createApp({
     setup() {
       viewport = useSpriteViewport({ timeline, lockedItem, focusedItem })
       return () => h('div', { ref: viewport.spriteScrollRef, style: { overflowY: 'auto' } }, [
-        h('div', { ref: viewport.thumbGridRef }, viewport.visibleCoarseFrames.value.map((f) => h('div', {
-          key: f.global_index,
-          id: 'sprite-frame-' + f.global_index,
-          'data-stream-ts': f.stream_ts,
-          onMouseenter: (e: MouseEvent) => viewport.onCardMouseEnter(f.global_index, e),
-        }))),
+        h('div', { ref: viewport.thumbGridRef }, [
+          h(WorkbenchSpriteGrid, {
+            frames: viewport.visibleCoarseFrames.value, sheets: ['sprite.jpg'], items: [selection],
+            focusedBounds: viewport.focusFrameBounds.value, dimUnfocused: !viewport.focusOnlySelected.value,
+            dense: false, merged: false, canZoom: viewport.sampleIntervalSec.value > 20,
+            hovered: viewport.hoveredCardIdx.value, flash: viewport.anchorFlashFrameIdx.value,
+            start: start.value, end: end.value, onMark, onPreview, onZoom,
+            onHover: viewport.onCardMouseEnter, onLeave: viewport.scheduleClosePopover,
+          }),
+        ]),
       ])
     },
   })
@@ -51,7 +61,7 @@ function mountViewport(frames = Array.from({ length: 16 }, (_, idx) => frame(idx
     host.remove()
   }
   cleanup = unmount
-  return { viewport, timeline, lockedItem, focusedItem, pane, scroll, unmount }
+  return { viewport, timeline, lockedItem, focusedItem, pane, scroll, unmount, start, end, onMark, onPreview, onZoom }
 }
 
 let cleanup: (() => void) | undefined
@@ -79,12 +89,46 @@ describe('useSpriteViewport', () => {
     const { viewport, focusedItem, lockedItem } = mountViewport()
     await viewport.toggleFocusOnlySelected()
     expect(viewport.visibleCoarseFrames.value.map((f) => f.stream_ts)).toEqual([180, 360, 540, 720])
-    expect(viewport.isFrameInFocusedRange(0)).toBe(false)
-    expect(viewport.isFrameInFocusedRange(1)).toBe(true)
+    const cells = viewport.thumbGridRef.value!.children
+    expect(cells[0].textContent).not.toContain('▶ 段首')
+    expect(cells[1].textContent).toContain('▶ 段首')
+    expect(cells[2].textContent).toContain('■ 段尾')
     focusedItem.value = { ...selection, start_time: 680, end_time: 705 }
     expect(viewport.focusFrameBounds.value).toMatchObject({ startIdx: 3, endIdx: 3 })
     lockedItem.value = null
     expect(viewport.visibleCoarseFrames.value).toEqual(viewport.coarseFrames.value)
+  })
+
+  it('keeps grid anchors and gives explicit marks priority over focus badges', async () => {
+    const { viewport, start, end } = mountViewport()
+    const grid = viewport.thumbGridRef.value!
+    expect(Array.from(grid.children, el => Number(el.getAttribute('data-stream-ts'))))
+      .toEqual(viewport.visibleCoarseFrames.value.map(f => f.stream_ts))
+    expect(grid.querySelectorAll('[id^="part-anchor-"]')).toHaveLength(1)
+    expect(grid.children[0].classList.contains('opacity-40')).toBe(true)
+    expect(grid.children[2].classList.contains('opacity-40')).toBe(false)
+    expect(grid.children[2].textContent).toContain('Game')
+    start.value = 360
+    end.value = 540
+    await nextTick()
+    expect(grid.children[2].textContent).toContain('● 起点')
+    expect(grid.children[2].textContent).not.toContain('▶ 段首')
+    expect(grid.children[3].textContent).toContain('■ 终点')
+    expect(grid.children[3].textContent).not.toContain('■ 段尾')
+  })
+
+  it('passes the zoom anchor synchronously and never marks a frame when using its tools', () => {
+    const { onMark, onPreview, onZoom } = mountViewport()
+    const card = document.getElementById('sprite-frame-6')!
+    const zoom = card.querySelector<HTMLButtonElement>('button[title*="时间锚点"]')!
+    zoom.click()
+    expect(onZoom).toHaveBeenCalledWith(360, expect.any(MouseEvent))
+    expect(onZoom.mock.results[0].value).toBe(zoom)
+    card.querySelector<HTMLButtonElement>('button[title*="播放器"]')!.click()
+    expect(onPreview).toHaveBeenCalledWith(expect.objectContaining({ global_index: 6 }))
+    expect(onMark).not.toHaveBeenCalled()
+    card.click()
+    expect(onMark).toHaveBeenCalledWith(360)
   })
 
   it('selects nine original frames near the beginning, middle and end regardless of sampling', () => {

@@ -179,3 +179,80 @@ func TestVisitErrors(t *testing.T) {
 		t.Fatalf("read ignored cancellation: %v", err)
 	}
 }
+
+func TestVisitConversionsAreOrderedDistinctPairs(t *testing.T) {
+	db := newVisitsDB(t)
+	now := time.Date(2026, 12, 29, 16, 30, 0, 0, time.UTC)
+	record := func(id, key, kind, entry string, game uint, seconds int) {
+		e := VisitEvent{EventID: id, OccurredMS: now.Add(-time.Duration(seconds) * time.Second).UnixMilli(), VisitKey: key, GameID: game, Device: "desktop", EventKind: kind, Entry: entry}
+		if kind == "replay_open" || kind == "version_select" {
+			e.SessionID = 1
+			e.Variant = "official"
+		}
+		if err := AddVisit(t.Context(), db, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record("page", "a", "page_view", "games", 0, 1800)
+	record("a1", "a", "game_open", "game_modal", 1, 100)
+	record("a2", "a", "game_open", "game_modal", 1, 90)
+	record("a3", "a", "replay_open", "game_page", 1, 80)
+	record("a4", "a", "version_select", "game_page", 1, 75)
+	record("a5", "a", "game_open", "game_modal", 2, 70)
+	record("a6", "a", "version_select", "random", 2, 60)
+	record("b1", "b", "replay_open", "game_page", 2, 50)
+	record("b2", "b", "game_open", "game_page", 2, 40)
+	record("c1", "c", "page_view", "videos", 0, 1801)
+	record("old", "", "game_open", "", 1, 20)
+	record("other", "d", "page_view", "report", 0, 0)
+	o, err := ReadVisits(t.Context(), db, now, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := o.Audience
+	if a.Active != 3 || a.Today != 3 || a.Visits != 4 || a.Multiple != 2 || a.Unlinked != 1 || a.OpenedPairs != 3 || a.ConvertedPairs != 1 || a.RepeatedPairs != 1 || a.LastMS != now.UnixMilli() {
+		t.Fatal(a)
+	}
+	if o.Summary.PageViews != 3 || o.Summary.GameOpens != 5 || o.Summary.ReplayOpens != 4 || a.Devices[0].ReplayOpens != 4 {
+		t.Fatal(o.Summary, a.Devices)
+	}
+}
+
+func TestVisitDailyRetentionAndComparisons(t *testing.T) {
+	db := newVisitsDB(t)
+	now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+	for _, age := range []int{0, 1, 7, 8, 14, 15, 89, 90} {
+		e := VisitEvent{EventID: fmt.Sprint(age), EventKind: "game_open", OccurredMS: now.AddDate(0, 0, -age).UnixMilli(), GameID: 2, VisitKey: "temporary"}
+		for range 2 {
+			if err := AddVisit(t.Context(), db, e); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if more, err := CleanupVisits(t.Context(), db, now); err != nil || more {
+		t.Fatal(more, err)
+	}
+	var short, long int64
+	if err := db.Model(&VisitEvent{}).Count(&short).Error; err != nil || short != 2 {
+		t.Fatal(short, err)
+	}
+	if err := db.Model(&VisitDaily{}).Count(&long).Error; err != nil || long != 7 {
+		t.Fatal(long, err)
+	}
+	h, err := ReadVisitHistory(t.Context(), db, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Trend) != 90 || h.Trend[89].StartUnix != now.Unix() || h.Today.GameOpens != 1 || h.Yesterday.GameOpens != 1 || h.Week.GameOpens != 2 || h.PreviousWeek.GameOpens != 2 || h.Trend[1].GameOpens != 0 {
+		t.Fatal(h)
+	}
+	if err := db.Migrator().DropTable(&VisitDaily{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AddVisit(t.Context(), db, VisitEvent{EventID: "rollback", OccurredMS: now.UnixMilli(), EventKind: "game_open"}); err == nil {
+		t.Fatal("missing rollup must roll back raw insert")
+	}
+	if err := db.Model(&VisitEvent{}).Count(&short).Error; err != nil || short != 2 {
+		t.Fatal(short, err)
+	}
+}

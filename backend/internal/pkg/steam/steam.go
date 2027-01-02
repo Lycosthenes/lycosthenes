@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"biliup-clip/backend/internal/observability"
@@ -136,6 +137,7 @@ func (c *Client) SearchStore(ctx context.Context, term string) ([]SearchResultIt
 		weight int
 	}
 
+	var incomplete atomic.Bool
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	collected := make([]weightedItem, 0, 20)
@@ -152,7 +154,11 @@ func (c *Client) SearchStore(ctx context.Context, term string) ([]SearchResultIt
 			go func() {
 				defer targetWG.Done()
 				items, err := c.rawStoreSearchAPI(searchCtx, jb.q, cc)
-				if err == nil && len(items) > 0 {
+				if err != nil {
+					incomplete.Store(true)
+					return
+				}
+				if len(items) > 0 {
 					mu.Lock()
 					for idx, it := range items {
 						if jb.cnHint != "" && !containsChinese(it.Name) {
@@ -172,7 +178,11 @@ func (c *Client) SearchStore(ctx context.Context, term string) ([]SearchResultIt
 			go func() {
 				defer targetWG.Done()
 				items, err := c.searchCheapSharkMirror(searchCtx, jb.q)
-				if err == nil && len(items) > 0 {
+				if err != nil {
+					incomplete.Store(true)
+					return
+				}
+				if len(items) > 0 {
 					mu.Lock()
 					for idx, it := range items {
 						if jb.cnHint != "" && !containsChinese(it.Name) {
@@ -198,6 +208,9 @@ func (c *Client) SearchStore(ctx context.Context, term string) ([]SearchResultIt
 		go func() {
 			defer wg.Done()
 			bgmPairs := c.lookupBangumiEnglishTitles(searchCtx, term)
+			if bgmPairs == nil || searchCtx.Err() != nil {
+				incomplete.Store(true)
+			}
 			if len(bgmPairs) == 0 || searchCtx.Err() != nil {
 				return
 			}
@@ -221,7 +234,11 @@ func (c *Client) SearchStore(ctx context.Context, term string) ([]SearchResultIt
 	go func() {
 		defer wg.Done()
 		items, err := c.rawSearchResultsHTML(searchCtx, term)
-		if err == nil && len(items) > 0 {
+		if err != nil {
+			incomplete.Store(true)
+			return
+		}
+		if len(items) > 0 {
 			mu.Lock()
 			for idx, it := range items {
 				collected = append(collected, weightedItem{item: it, weight: 25 + idx})
@@ -249,6 +266,9 @@ func (c *Client) SearchStore(ctx context.Context, term string) ([]SearchResultIt
 			break
 		}
 	}
+	if incomplete.Load() {
+		return out, fmt.Errorf("incomplete Steam search")
+	}
 	if len(out) > 0 {
 		c.steamCache.Set(cacheKey, out, 3*time.Minute)
 	}
@@ -269,6 +289,9 @@ func (c *Client) rawStoreSearchAPI(ctx context.Context, term, cc string) ([]Sear
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("search status %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
@@ -286,6 +309,10 @@ func (c *Client) rawStoreSearchAPI(ctx context.Context, term, cc string) ([]Sear
 		return nil, err
 	}
 
+	if parsed.Items == nil {
+		observability.MarkProviderError(resp)
+		return nil, fmt.Errorf("missing Steam items")
+	}
 	out := make([]SearchResultItem, 0, len(parsed.Items))
 	for _, it := range parsed.Items {
 		if it.ID <= 0 {
@@ -313,6 +340,9 @@ func (c *Client) rawSearchResultsHTML(ctx context.Context, term string) ([]Searc
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("search status %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
@@ -320,14 +350,18 @@ func (c *Client) rawSearchResultsHTML(ctx context.Context, term string) ([]Searc
 	}
 
 	var parsed struct {
-		ResultsHTML string `json:"results_html"`
+		ResultsHTML *string `json:"results_html"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		observability.MarkProviderError(resp)
 		return nil, err
 	}
 
-	matches := reSteamSearchRow.FindAllStringSubmatch(parsed.ResultsHTML, 8)
+	if parsed.ResultsHTML == nil {
+		observability.MarkProviderError(resp)
+		return nil, fmt.Errorf("missing Steam results")
+	}
+	matches := reSteamSearchRow.FindAllStringSubmatch(*parsed.ResultsHTML, 8)
 	out := make([]SearchResultItem, 0, len(matches))
 	for _, m := range matches {
 		// data-ds-appid 可能是逗号分隔的 bundle，取第一个正整数
@@ -367,6 +401,9 @@ func (c *Client) searchCheapSharkMirror(ctx context.Context, term string) ([]Sea
 		}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("search status %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 	if err != nil {

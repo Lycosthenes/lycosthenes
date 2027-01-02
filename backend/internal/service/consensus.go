@@ -1,9 +1,12 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,43 +60,92 @@ func (s *ConsensusService) InvalidateAll() {
 	s.cacheMu.Unlock()
 }
 
+func (s *ConsensusService) lookupSegments(id uint) (cachedSegments, bool) {
+	if v, ok := s.cache.Load(id); ok {
+		entry := v.(cachedSegments)
+		return entry, time.Now().Before(entry.exp)
+	}
+	return cachedSegments{}, false
+}
+
 // GetSegmentsForSession 返回某场直播统一时间轴 (T_stream) 下的众包片段
 func (s *ConsensusService) GetSegmentsForSession(sessionID uint, adoptedOnly bool) ([]model.Segment, error) {
-	if val, ok := s.cache.Load(sessionID); ok {
-		entry := val.(cachedSegments)
-		if time.Now().Before(entry.exp) {
-			if adoptedOnly {
-				return cloneSegments(entry.adopted), nil
-			}
-			return cloneSegments(entry.all), nil
+	entry, ok := s.lookupSegments(sessionID)
+	if !ok {
+		loaded, err := s.loadSegments(s.db, []uint{sessionID})
+		if err != nil {
+			return nil, err
+		}
+		entry = loaded[sessionID]
+	}
+	if adoptedOnly {
+		return cloneSegments(entry.adopted), nil
+	}
+	return cloneSegments(entry.all), nil
+}
+
+// GetAdoptedSegmentsForSessions 仅批量读取缓存未命中的场次。必须保留同场其他游戏参与重叠裁决。
+func (s *ConsensusService) GetAdoptedSegmentsForSessions(ctx context.Context, sessionIDs []uint) (map[uint][]model.Segment, error) {
+	if len(sessionIDs) == 0 {
+		return nil, nil
+	}
+	if s == nil {
+		return nil, errors.New("consensus service unavailable")
+	}
+	out := make(map[uint][]model.Segment, len(sessionIDs))
+	var missing []uint
+	for _, id := range sessionIDs {
+		if _, seen := out[id]; seen {
+			continue
+		}
+		if entry, ok := s.lookupSegments(id); ok {
+			out[id] = cloneSegments(entry.adopted)
+		} else {
+			out[id] = nil
+			missing = append(missing, id)
 		}
 	}
+	for ids := range slices.Chunk(missing, 500) {
+		entries, err := s.loadSegments(s.db.WithContext(ctx), ids)
+		if err != nil {
+			return nil, err
+		}
+		for id, entry := range entries {
+			out[id] = cloneSegments(entry.adopted)
+		}
+	}
+	return out, nil
+}
 
+func (s *ConsensusService) loadSegments(db *gorm.DB, ids []uint) (map[uint]cachedSegments, error) {
 	s.cacheMu.RLock()
 	rev := s.revision
 	s.cacheMu.RUnlock()
+
 	var list []model.Segment
-	if err := s.db.Preload("Game.Parent").
-		Where("session_id = ? AND shadow_hidden = ?", sessionID, false).
+	if err := db.Preload("Game.Parent").
+		Where("session_id IN ? AND shadow_hidden = ?", ids, false).
 		Find(&list).Error; err != nil {
 		return nil, err
 	}
-
-	all, adopted := ResolveOverlappingSegments(list)
+	grouped := make(map[uint][]model.Segment, len(ids))
+	for _, seg := range list {
+		grouped[seg.SessionID] = append(grouped[seg.SessionID], seg)
+	}
+	entries := make(map[uint]cachedSegments, len(ids))
+	exp := time.Now().Add(5 * time.Minute)
+	for _, id := range ids {
+		all, adopted := ResolveOverlappingSegments(grouped[id])
+		entries[id] = cachedSegments{all: all, adopted: adopted, exp: exp}
+	}
 	s.cacheMu.RLock()
 	if s.revision == rev {
-		s.cache.Store(sessionID, cachedSegments{
-			all:     all,
-			adopted: adopted,
-			exp:     time.Now().Add(5 * time.Minute),
-		})
+		for id, entry := range entries {
+			s.cache.Store(id, entry)
+		}
 	}
 	s.cacheMu.RUnlock()
-
-	if adoptedOnly {
-		return cloneSegments(adopted), nil
-	}
-	return cloneSegments(all), nil
+	return entries, nil
 }
 
 // GetSegmentsForCID 将场次统一时间轴片段结合视频 OffsetSec 自动投影到具体单个分P (CID) 的本地秒数上
@@ -113,12 +165,15 @@ func (s *ConsensusService) GetSegmentsForCID(cid int64, adoptedOnly bool) ([]mod
 
 	EnrichVideoTimeline(&video)
 
-	var targetPartStart float64
+	targetPartStart := -1.0
 	for _, p := range video.Parts {
 		if p.CID == cid {
 			targetPartStart = float64(p.StartOffset)
 			break
 		}
+	}
+	if targetPartStart < 0 {
+		return nil, nil
 	}
 	partGlobalStart := targetPartStart
 	partGlobalEnd := partGlobalStart + float64(targetPart.Duration)
@@ -171,6 +226,11 @@ type VideoJumpProjection struct {
 // ProjectSegmentToVideo 计算场次片段 [seg.StartTime, seg.EndTime] 在指定视频多P结构（含断流间隔）中的精确落点
 func ProjectSegmentToVideo(seg model.Segment, video model.Video) (*VideoJumpProjection, bool) {
 	EnrichVideoTimeline(&video)
+	return ProjectSegmentOnTimeline(seg, video)
+}
+
+// ProjectSegmentOnTimeline 复用已执行 EnrichVideoTimeline 的分 P 顺序和偏移，不再重复解析时钟。
+func ProjectSegmentOnTimeline(seg model.Segment, video model.Video) (*VideoJumpProjection, bool) {
 	parts := video.Parts
 	if len(parts) == 0 {
 		return nil, false
@@ -203,6 +263,9 @@ func ProjectSegmentToVideo(seg model.Segment, video model.Video) (*VideoJumpProj
 	for i, p := range parts {
 		pStart := float64(p.StartOffset)
 		pEnd := pStart + float64(p.Duration)
+		if vEnd <= pStart {
+			return nil, false
+		}
 		if vStart < pEnd || i == len(parts)-1 {
 			chosenPage = p.Page
 			chosenCID = p.CID

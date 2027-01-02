@@ -16,6 +16,7 @@ type BackupSourceConfig struct {
 	MID              int64    `json:"mid"`                          // B站 UP 主 UID
 	Name             string   `json:"name"`                         // 展示全名
 	ShortName        string   `json:"short_name"`                   // UI 胶囊短名
+	Remark           string   `json:"remark"`                       // 游戏场次播放按钮的公开名称
 	ListType         int      `json:"list_type"`                    // 1=Space全投稿, 5=Series系列
 	BizID            int64    `json:"biz_id"`                       // 默认与 MID 相同
 	TitleInclude     string           `json:"title_include"`                // 标题必须包含的关键词（为空表示专号不过滤）
@@ -91,6 +92,7 @@ func (c *Config) SourcePriority(mid int64) int {
 type SourcesConfig struct {
 	TargetUPMID        int64                `json:"target_up_mid"`
 	TargetUPName       string               `json:"target_up_name"`
+	OfficialRemark     string               `json:"official_remark"`
 	OfficialSeriesID   int64                `json:"official_series_id"`
 	OfficialTitleRules TitleRulesConfig     `json:"official_title_rules,omitempty"`
 	BackupSources      []BackupSourceConfig `json:"backup_sources"`
@@ -100,6 +102,7 @@ type SourcesConfig struct {
 type SourcesRuntimeSnapshot struct {
 	TargetUPMID        int64
 	TargetUPName       string
+	OfficialRemark     string
 	OfficialSeriesID   int64
 	OfficialTitleRules TitleRulesConfig
 	BackupUPMID        int64
@@ -148,6 +151,7 @@ type Config struct {
 	CacheDir          string
 	TargetUPMID        int64
 	TargetUPName       string
+	OfficialRemark     string
 	OfficialSeriesID   int64
 	OfficialTitleRules TitleRulesConfig
 	BackupUPMID        int64
@@ -193,6 +197,7 @@ func (c *Config) ApplySourcesConfig(sc SourcesConfig) {
 
 	c.TargetUPMID = sc.TargetUPMID
 	c.TargetUPName = strings.TrimSpace(sc.TargetUPName)
+	c.OfficialRemark = strings.TrimSpace(sc.OfficialRemark)
 	c.OfficialSeriesID = sc.OfficialSeriesID
 	c.OfficialTitleRules = sc.OfficialTitleRules.Normalize()
 	c.BackupSources = cloned
@@ -218,6 +223,7 @@ func (c *Config) SnapshotSourcesConfig() SourcesConfig {
 	return SourcesConfig{
 		TargetUPMID:        c.TargetUPMID,
 		TargetUPName:       c.TargetUPName,
+		OfficialRemark:     c.OfficialRemark,
 		OfficialSeriesID:   c.OfficialSeriesID,
 		OfficialTitleRules: c.OfficialTitleRules,
 		BackupSources:      cloneBackupSources(c.BackupSources),
@@ -244,6 +250,7 @@ func (c *Config) SnapshotRuntimeSources() SourcesRuntimeSnapshot {
 	return SourcesRuntimeSnapshot{
 		TargetUPMID:        c.TargetUPMID,
 		TargetUPName:       c.TargetUPName,
+		OfficialRemark:     c.OfficialRemark,
 		OfficialSeriesID:   c.OfficialSeriesID,
 		OfficialTitleRules: c.OfficialTitleRules,
 		BackupUPMID:        backupMID,

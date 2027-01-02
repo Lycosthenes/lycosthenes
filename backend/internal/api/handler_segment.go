@@ -111,6 +111,7 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 				segs = append(segs, seg)
 			}
 		}
+		totalPages := len(video.Parts) // B 站真实页数，部分页面可能不在主时间轴上。
 		service.EnrichVideoTimeline(&video)
 		myVotes := s.loadMyVotesMap(pubUserID, segs)
 
@@ -286,7 +287,7 @@ func (s *Server) handleGetSegments(c *gin.Context) {
 			"registered":       true,
 			"session_id":       video.SessionID,
 			"offset_sec":       video.OffsetSec,
-			"total_pages":      len(video.Parts),
+			"total_pages":      totalPages,
 			"total_duration":   math.Round(totalDuration),
 			"parts":            lightParts,
 			"segments":         segs,
@@ -365,7 +366,6 @@ func projectSegmentToVideoParts(parts []model.VideoPart, offsetSec, segStart, se
 	}
 	vStart := segStart - offsetSec
 	vEnd := segEnd - offsetSec
-	firstStart := float64(parts[0].StartOffset)
 
 	for _, p := range parts {
 		if p.Duration <= 0 {
@@ -383,7 +383,7 @@ func projectSegmentToVideoParts(parts []model.VideoPart, offsetSec, segStart, se
 			startPage = p.Page
 			startCID = p.CID
 			startLocal = math.Max(0, math.Round(iStart-pStart))
-			if vStart < firstStart-1 {
+			if vStart < pStart-1 {
 				clippedStart = true
 			}
 		}

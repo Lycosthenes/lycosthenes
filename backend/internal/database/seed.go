@@ -58,7 +58,11 @@ func seedDefaultCategories(db *gorm.DB) error {
 func seedNonSteamPopularGames(db *gorm.DB) error {
 	ensureGame := func(spec model.Game) (model.Game, error) {
 		var existing model.Game
-		err := db.Where("name = ?", spec.Name).First(&existing).Error
+		query := db.Where("name = ?", spec.Name)
+		if spec.Name == "Minecraft" {
+			query = minecraftRoots(db)
+		}
+		err := query.First(&existing).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			err = db.Create(&spec).Error
 			return spec, err
@@ -128,7 +132,7 @@ func seedNonSteamPopularGames(db *gorm.DB) error {
 			Type:        model.GameTypeNonSteam,
 			Name:        "Minecraft",
 			NameEN:      "Minecraft",
-			Aliases:     "MC,mc,我的世界,麦块,整合包,我的世界整合包",
+			Aliases:     "MC,我的世界,麦块,我的世界整合包",
 			Genres:      "沙盒,生存,联机",
 			Platforms:   "PC,Switch,PS5,PS4,Xbox,PSV,手游",
 			QuickTags:   "原版生存,多人联机,整合包开荒,小游戏/服务器,建筑",

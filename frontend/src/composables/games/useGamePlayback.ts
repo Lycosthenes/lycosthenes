@@ -1,10 +1,9 @@
 import { computed, onScopeDispose, ref, watch, type ComputedRef } from 'vue'
 import type { GameAppearance, GameItem } from '../../api/client'
-import { reportReplay } from '../../api/visit'
+import { reportReplay, type ReplayAction } from '../../api/visit'
 import {
   getEffectiveExactProgress,
   getGameWatchRecord,
-  getPreferredSource,
   markEarlierSessionsWatched,
   recordWatchPlay,
   restoreGameWatchSnapshot,
@@ -13,7 +12,7 @@ import {
 } from '../../utils/watchHistory'
 import {
   makeSourceHref,
-  orderSourcesByPref,
+  orderSources,
   type NextEpisodeTarget,
   type PlaybackSource,
   type SessionTimelineNode,
@@ -22,8 +21,8 @@ import {
 export function useGamePlayback(
   props: { game: GameItem; appearances: GameAppearance[] },
   allNodes: ComputedRef<SessionTimelineNode[]>,
+  mode: 'page' | 'modal' = 'page',
 ) {
-  const preferredSource = computed(getPreferredSource)
   const watchRecord = computed<GameWatchRecord | null>(() => getGameWatchRecord(props.game.id))
   const effectiveExact = computed(() => getEffectiveExactProgress(watchRecord.value))
 
@@ -59,7 +58,7 @@ export function useGamePlayback(
     if (!ap) return null
     const rec = watchRecord.value
     const matched = rec?.last_bvid ? (ap.sources || []).find((s) => s.bvid === rec.last_bvid) : undefined
-    return matched || orderSourcesByPref(ap.sources, preferredSource.value)[0] || null
+    return matched || orderSources(ap.sources)[0] || null
   })
 
   const resumeHref = computed(() => {
@@ -102,7 +101,7 @@ export function useGamePlayback(
       hit = flat.find((x) => !set.has(x.seg.segment_uuid) && x.seg.segment_uuid !== rec.last_segment_uuid)
     }
     if (!hit) return null
-    const src = orderSourcesByPref(hit.seg.sources, preferredSource.value)[0]
+    const src = orderSources(hit.seg.sources)[0]
     if (!src) return null
     return {
       epNo: hit.node.epNo,
@@ -113,8 +112,15 @@ export function useGamePlayback(
     }
   })
 
-  function onPlaySource(ap: GameAppearance, src: PlaybackSource, kind: 'replay_open' | 'version_select' = 'replay_open') {
-    reportReplay(kind, ap.session_id, src)
+  function onPlaySource(ap: GameAppearance, src: PlaybackSource, action: ReplayAction = 'default') {
+    // 仅按实际跳转链接调整统计位置，保留观看记录中的原始切片起点。
+    const useProgress = action === 'resume' || (action === 'select' && ap.segment_uuid === watchRecord.value?.last_segment_uuid)
+    const exact = useProgress ? effectiveExact.value : null
+    const target = exact && exact.bvid === src.bvid
+      ? { ...src, page: action === 'resume' ? exact.page : src.page, local_start: exact.sec }
+      : src
+    reportReplay(action === 'select' ? 'version_select' : 'replay_open', ap.session_id, target,
+      mode === 'modal' ? 'game_modal' : 'game_page', props.game.id, action)
     recordWatchPlay({
       game: props.game,
       appearance: ap,
@@ -169,7 +175,7 @@ export function useGamePlayback(
   }
 
   return {
-    watchRecord, effectiveExact, preferredSource, watchedUuidSet, watchedNodeKeys,
+    watchRecord, effectiveExact, watchedUuidSet, watchedNodeKeys,
     watchedSessionsCount, lastWatchedNode, lastWatchedAppearance,
     resumePrimarySource, resumeHref, mobileNativeResumeHref, nextEpisodeTarget,
     onPlaySource, onToggleNodeWatched, onMarkEarlierWatched, undoNotice, applyUndoMarkEarlier,

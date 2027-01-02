@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FormModal from '../ui/FormModal.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   Edit3,
@@ -12,7 +13,6 @@ import {
   Sparkles,
   Trash2,
   Unlock,
-  X,
 } from 'lucide-vue-next'
 import { api, type AdminOverview, type AdminTrashSegment, type SegmentItem } from '../../api/client'
 import { formatTimestamp } from '../../utils/format'
@@ -484,12 +484,12 @@ async function purgeAllTrash() {
     </div>
 
     <!-- 切片编辑弹窗 -->
-    <div v-if="editingSeg" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="editingSeg = null">
-      <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-bold text-white">编辑切片 #{{ editingSeg.uuid.slice(0, 8) }}</h3>
-          <button @click="editingSeg = null" class="text-slate-400 hover:text-white cursor-pointer"><X class="w-4 h-4" /></button>
-        </div>
+    <FormModal
+      v-if="editingSeg"
+      :title="`编辑切片 #${editingSeg.uuid.slice(0, 8)}`"
+      @close="editingSeg = null"
+    >
+      <template #default>
         <div class="grid grid-cols-2 gap-3 text-xs">
           <label class="space-y-1">
             <span class="text-slate-400">开始秒数 (T_stream)</span>
@@ -512,11 +512,11 @@ async function purgeAllTrash() {
             <input v-model="segEditForm.note" type="text" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
           </label>
         </div>
-        <div class="flex justify-end gap-2">
-          <button @click="editingSeg = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
-          <button @click="saveSegmentEdit" class="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer">保存</button>
-        </div>
-      </div>
-    </div>
+      </template>
+      <template #footer>
+        <button @click="editingSeg = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
+        <button @click="saveSegmentEdit" class="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer">保存</button>
+      </template>
+    </FormModal>
   </div>
 </template>

@@ -49,9 +49,10 @@ type randomModePool struct {
 }
 
 type randomClipPoolSnapshot struct {
-	builtAt time.Time
-	games   map[uint]gameGalleryCard
-	modes   map[string]*randomModePool
+	builtAt      time.Time
+	draftsExpire time.Time
+	games        map[uint]gameGalleryCard
+	modes        map[string]*randomModePool
 }
 
 func normalizeRandomMode(raw string) string {
@@ -65,7 +66,7 @@ func normalizeRandomMode(raw string) string {
 	}
 }
 
-func buildRandomClipPool(db *gorm.DB) (*randomClipPoolSnapshot, error) {
+func (s *Server) buildRandomClipPool(db *gorm.DB) (*randomClipPoolSnapshot, error) {
 	var allGames []model.Game
 	if err := db.Preload("Parent").Find(&allGames).Error; err != nil {
 		return nil, err
@@ -141,11 +142,11 @@ func buildRandomClipPool(db *gorm.DB) (*randomClipPoolSnapshot, error) {
 		})
 	}
 
-	pendingAIDrafts, _, err := service.LoadGalleryAIDrafts(db, allGames)
+	drafts, err := s.galleryDrafts.get(func() (*galleryDraftSnapshot, error) { return buildGalleryDrafts(db) })
 	if err != nil {
 		return nil, err
 	}
-	for _, entry := range pendingAIDrafts {
+	for _, entry := range drafts.pending {
 		if aiDraftOverlapsHuman(entry.Draft.StartTime, entry.Draft.EndTime, humanBySession[entry.SessionID]) {
 			continue
 		}
@@ -236,8 +237,9 @@ func buildRandomClipPool(db *gorm.DB) (*randomClipPoolSnapshot, error) {
 	}
 
 	return &randomClipPoolSnapshot{
-		builtAt: time.Now(),
-		games:   gameCards,
+		builtAt:      time.Now(),
+		draftsExpire: drafts.expiresAt,
+		games:        gameCards,
 		modes: map[string]*randomModePool{
 			"all":     allPool,
 			"rare":    rarePool,
@@ -332,7 +334,7 @@ func materializeRandomClips(db *gorm.DB, cands []randomClipCandidate, snap *rand
 	}
 
 	var sessions []model.StreamSession
-	if err := db.Preload("Videos.Parts").Where("id IN ?", sessIDs).Find(&sessions).Error; err != nil {
+	if err := db.Select("id,stream_date,title").Preload("Videos.Parts", jumpPartFields).Where("id IN ?", sessIDs).Find(&sessions).Error; err != nil {
 		return nil, err
 	}
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
@@ -369,7 +371,7 @@ func materializeRandomClips(db *gorm.DB, cands []randomClipCandidate, snap *rand
 			if primaryBV == "" {
 				primaryBV = vid.BVID
 			}
-			if proj, ok := service.ProjectSegmentToVideo(pseudoSeg, vid); ok {
+			if proj, ok := service.ProjectSegmentOnTimeline(pseudoSeg, vid); ok {
 				proj.JumpURL = fmt.Sprintf("https://www.bilibili.com/video/%s/?p=%d&t=%d", proj.BVID, proj.Page, proj.LocalStart)
 				sources = append(sources, *proj)
 			}
@@ -498,5 +500,5 @@ func (s *Server) handleRandomGameDeck(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	s.respCache.SetAndServeJSON(c, cacheKey, payload, randomDeckCacheTTL)
+	s.respCache.SetAndServeJSON(c, cacheKey, payload, min(randomDeckCacheTTL, time.Until(snap.draftsExpire)))
 }

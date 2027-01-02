@@ -1,6 +1,29 @@
 @import "tailwindcss";
 
 @layer base {
+  :root {
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+  }
+  #app {
+    padding-inline: var(--safe-left) var(--safe-right);
+  }
+  /* 手机场次页由封面和吸顶栏处理顶部，其他页面为系统状态栏留出空间。 */
+  .safe-page {
+    padding-block: var(--safe-top) var(--safe-bottom);
+  }
+  .safe-page::before {
+    content: '';
+    position: fixed;
+    inset: 0 0 auto;
+    height: var(--safe-top);
+    background: inherit;
+    pointer-events: none;
+    z-index: 31;
+  }
+
   ::-webkit-scrollbar {
     width: 8px;
     height: 8px;
@@ -23,4 +46,24 @@
 }
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* 最后一个弹窗关闭后自动恢复原有滚动样式，包括 KeepAlive 页面切换。 */
+body:has(dialog[open]) {
+  overflow: hidden;
+}
+
+@layer components {
+  .base-modal {
+    @apply fixed inset-0 m-0 h-full w-full max-h-none max-w-none border-0 bg-black/75 text-slate-100 overflow-y-auto overscroll-contain justify-center;
+    padding: max(1rem, var(--safe-top)) max(1rem, var(--safe-right))
+      max(1rem, var(--safe-bottom)) max(1rem, var(--safe-left));
+    align-items: safe center;
+  }
+  .base-modal[open] {
+    display: flex;
+  }
+  .base-modal::backdrop {
+    background: transparent;
+  }
 }

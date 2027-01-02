@@ -175,7 +175,7 @@ func inferViewItemDate(item *bilibili.VideoViewData) string {
 	titleDate := InferStreamDateFromTitle(item.Title, pubTime)
 	if len(item.Pages) > 0 {
 		baseYear := inferBaseYearForVideo(titleDate, pubTime)
-		if recT, _, ok := ParseRecorderPartMetaWithBaseYear(item.Pages[0].Part, baseYear); ok {
+		if recT, _, ok := firstRecordingClock(item.Pages[0].Part, baseYear); ok {
 			return recT.Format("2006-01-02")
 		}
 	}
@@ -229,7 +229,7 @@ func sessionBroadcastDate(sess *model.StreamSession) string {
 		var firstClock time.Time
 		var hasClock bool
 		if len(v.Parts) > 0 {
-			firstClock, _, hasClock = ParseRecorderPartMetaWithBaseYear(v.Parts[0].PartTitle, inferBaseYearForVideo(v.StreamDate, v.PubDate))
+			firstClock, _, hasClock = firstRecordingClock(v.Parts[0].PartTitle, inferBaseYearForVideo(v.StreamDate, v.PubDate))
 		}
 		targetDate = NormalizeBroadcastDate(sess.StreamDate, v.Title, firstClock, hasClock)
 		if targetDate == sess.StreamDate {

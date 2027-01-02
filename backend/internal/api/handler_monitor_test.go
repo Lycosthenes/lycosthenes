@@ -189,7 +189,7 @@ func TestMonitorLifecycleAndCallLink(t *testing.T) {
 		active := monitorRead[struct {
 			Items []observability.InFlight
 			Total int
-		}](t, admin, "active")
+		}](t, admin, "active?traffic=admin")
 		if len(active.Items) != 1 || active.Total != 1 || active.Items[0].Listener != "admin" {
 			t.Fatal(active)
 		}
@@ -216,7 +216,7 @@ func TestMonitorLifecycleAndCallLink(t *testing.T) {
 			t.Fatal(path, w.Code)
 		}
 	}
-	p := monitorRead[observability.Page[observability.RequestRecord]](t, admin, "requests?kind=error")
+	p := monitorRead[observability.Page[observability.RequestRecord]](t, admin, "requests?kind=error&traffic=admin")
 	if len(p.Items) != 3 {
 		t.Fatal(p)
 	}
@@ -227,8 +227,8 @@ func TestMonitorLifecycleAndCallLink(t *testing.T) {
 	if byError["internal"] == "" || byError["storage"] == "" || byError["rate_limit"] == "" {
 		t.Fatal(byError)
 	}
-	calls := monitorRead[observability.Page[observability.OutboundCall]](t, admin, "calls?q="+byError["rate_limit"]+"&status=503")
-	if len(calls.Items) != 1 || calls.Items[0].Operation != "cover" || calls.Items[0].ParentRequestID != byError["rate_limit"] || calls.Items[0].Traffic != "viewer" {
+	calls := monitorRead[observability.Page[observability.OutboundCall]](t, admin, "calls?traffic=admin&q="+byError["rate_limit"]+"&status=503")
+	if len(calls.Items) != 1 || calls.Items[0].Operation != "cover" || calls.Items[0].ParentRequestID != byError["rate_limit"] || calls.Items[0].Traffic != observability.TrafficAdmin {
 		t.Fatal(calls)
 	}
 	if active, n := s.monitor.Active("", 100); n != 0 || len(active) != 0 {
@@ -293,14 +293,19 @@ func TestMonitorExceptionArchiveFiltersAndCursor(t *testing.T) {
 func TestMonitorSharedRouteClassification(t *testing.T) {
 	s := monitoringServer(t)
 	admin, public := s.RouterWithMode(true), s.RouterWithMode(false)
+	s.cfg.AdminPort = ""
+	shared := s.Router()
 	for _, tc := range []struct {
 		router        *gin.Engine
 		client, token string
 		want          observability.Traffic
 	}{
 		{admin, "admin", testMonitorToken, observability.TrafficAdmin},
-		{admin, "web", testMonitorToken, observability.TrafficViewer},
-		{admin, "admin", "", observability.TrafficViewer},
+		{admin, "web", testMonitorToken, observability.TrafficAdmin},
+		{admin, "admin", "", observability.TrafficAdmin},
+		{shared, "admin", testMonitorToken, observability.TrafficAdmin},
+		{shared, "admin", "", observability.TrafficViewer},
+		{shared, "web", "", observability.TrafficViewer},
 		{public, "admin", testMonitorToken, observability.TrafficViewer},
 		{public, "fake-secret-example", "", observability.TrafficViewer},
 	} {

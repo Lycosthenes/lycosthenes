@@ -13,10 +13,14 @@ import (
 	"gorm.io/gorm"
 )
 
-func sessionOffsetChanges(vids []model.Video) map[uint]float64 {
+// SessionOffsetChanges 同步、合并和手动重算共用同一套偏移与锁定规则。
+func SessionOffsetChanges(vids []model.Video) map[uint]float64 {
 	updates := RecomputeMultiOfficialOffsets(vids)
-	if len(updates) == 0 {
-		updates = RecomputeMultiThirdPartyOffsets(vids)
+	if updates == nil {
+		updates = make(map[uint]float64)
+	}
+	for id, offset := range RecomputeMultiThirdPartyOffsets(vids) {
+		updates[id] = offset
 	}
 	for _, v := range vids {
 		if v.SyncStatus == model.VideoSyncLocked {
@@ -32,7 +36,7 @@ func recomputeSessionOfficialOffsets(tx *gorm.DB, sessionID uint) (int, error) {
 	if err := tx.Preload("Parts", timelineParts).Where("session_id = ?", sessionID).Find(&vids).Error; err != nil {
 		return 0, err
 	}
-	updates := sessionOffsetChanges(vids)
+	updates := SessionOffsetChanges(vids)
 	for vidID, offset := range updates {
 		res := tx.Model(&model.Video{}).Where("id = ? AND session_id = ? AND (sync_status IS NULL OR sync_status <> ?)", vidID, sessionID, model.VideoSyncLocked).Update("offset_sec", offset)
 		if res.Error != nil {
@@ -73,7 +77,7 @@ func updateSessionDate(tx *gorm.DB, sess *model.StreamSession, date string) erro
 
 func (s *StreamSyncService) repairSessionTimeline(sess *model.StreamSession, date string) (int, error) {
 	// 全库扫描已预载分 P，排除无需修复的场次，只有需要写入时才在事务中重读。
-	if sess.StreamDate == date && len(sessionOffsetChanges(sess.Videos)) == 0 {
+	if sess.StreamDate == date && len(SessionOffsetChanges(sess.Videos)) == 0 {
 		return 0, nil
 	}
 	var updated int
@@ -310,7 +314,7 @@ datesLoop:
 			allVideos = append(allVideos, src.Videos...)
 		}
 		// 预先算好合并后每个官方视频的 offset_sec，方便如果 src 上有人工切片时做时间平移
-		plannedOffsets := RecomputeMultiOfficialOffsets(allVideos)
+		plannedOffsets := SessionOffsetChanges(allVideos)
 
 		var conflictingResults bool
 		txErr := s.db.Transaction(func(tx *gorm.DB) error {

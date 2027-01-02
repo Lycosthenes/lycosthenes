@@ -171,3 +171,53 @@ func TestDiffAndSyncExistingVideoPreservesSessionAndVideoshot(t *testing.T) {
 		t.Fatalf("expected locked video to be skipped: %+v, %v", change, err)
 	}
 }
+
+func TestGrowthMarkerOnlyAdvancesOnNewRecordingContent(t *testing.T) {
+	svc, db := setupReconcileTestService(t)
+	now := time.Now().In(cstLocation)
+	// 用最近的分 P 时钟覆盖跨午夜入库。
+	pub := now.Add(-15 * time.Minute)
+	view := makeTestView("BVgrowth", "录像", pub, []struct {
+		CID      int64
+		Page     int
+		Part     string
+		Duration int
+	}{
+		{9901, 1, pub.Format("060102_150405") + "_000_直播", 600},
+	})
+	save := func() model.StreamSession {
+		t.Helper()
+		v, err := svc.UpsertVideoFromView(context.Background(), view, UpsertVideoOpts{SourceType: model.SourceThirdParty})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s model.StreamSession
+		if err := db.First(&s, v.SessionID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if s.LastRecordingGrowthAt == nil || v.SyncStatus != model.VideoSyncUpdating {
+			t.Fatalf("missing growth: %+v, %s", s, v.SyncStatus)
+		}
+		return s
+	}
+	first := save()
+	view.Title = "更正标题"
+	same := save()
+	if !sameRecordingGrowth(&first, &same) {
+		t.Fatal("routine refresh triggered reanalysis")
+	}
+	view.Duration += 31
+	view.Pages[0].Duration += 31
+	next := save()
+	if !next.LastRecordingGrowthAt.After(*same.LastRecordingGrowthAt) {
+		t.Fatal("duration growth missed")
+	}
+	part := view.Pages[0]
+	part.Page, part.CID = 2, 9902
+	view.Pages = append(view.Pages, part)
+	view.Videos++
+	parts := save()
+	if !parts.LastRecordingGrowthAt.After(*next.LastRecordingGrowthAt) {
+		t.Fatal("new part missed")
+	}
+}

@@ -128,3 +128,33 @@ func TestHandleSearchGamesRecencyAndRelevance(t *testing.T) {
 		t.Fatalf("tie-break recency search got %+v, want [3, 2]", resp3.Local)
 	}
 }
+
+type unavailableGameSource struct{}
+
+func (unavailableGameSource) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrHandlerTimeout
+}
+
+func TestHandleSearchGamesPartialResults(t *testing.T) {
+	srv, db := setupGameSearchTestServer(t)
+	if err := db.Create(&model.Game{ID: 1, Name: "Example", Type: model.GameTypeNonSteam}).Error; err != nil {
+		t.Fatal(err)
+	}
+	previous := http.DefaultTransport
+	http.DefaultTransport = unavailableGameSource{}
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	r := gin.New()
+	r.GET("/search", srv.handleSearchGames)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/search?q=Example&steam=false", nil))
+	var body struct {
+		Local   []model.Game
+		Sources []string `json:"degraded_sources"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || len(body.Local) != 1 || len(body.Sources) != 2 || body.Sources[0] != "Bangumi" || body.Sources[1] != "Modrinth" {
+		t.Fatalf("unexpected response %d %s", w.Code, w.Body.String())
+	}
+}

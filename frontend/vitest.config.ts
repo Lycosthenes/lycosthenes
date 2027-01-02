@@ -5,6 +5,7 @@ export default defineConfig({
   plugins: [vue()],
   test: {
     environment: 'happy-dom',
+    environmentOptions: { happyDOM: { url: 'https://viewer.example.test/' } },
     include: ['src/**/*.spec.ts'],
     clearMocks: true,
     restoreMocks: true,

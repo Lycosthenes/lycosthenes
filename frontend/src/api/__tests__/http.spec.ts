@@ -1,7 +1,8 @@
+import { IDBFactory } from 'fake-indexeddb'
+import { createIdentity, identityForRequest, refreshIdentity } from '../../lib/identity'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { invalidateCacheByPrefix, peekCache, setCacheValue } from '../../lib/clientCache'
 import {
-  getOrCreatePrivateUserID,
   getTrustLabel,
   getVoteWeight,
   invalidateCachesAfterMutation,
@@ -10,9 +11,12 @@ import {
 } from '../http'
 
 describe('api/http', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory())
+    vi.stubGlobal('confirm', vi.fn(() => true))
     localStorage.clear()
     sessionStorage.clear()
+    await refreshIdentity()
     invalidateCacheByPrefix('games:', 'game_detail:', 'sessions:', 'unconfirmed:', 'video_sess:')
   })
 
@@ -20,19 +24,22 @@ describe('api/http', () => {
     expect(getTrustLabel(0)).toContain('Lv.0')
     expect(getTrustLabel(1)).toContain('Lv.1')
     expect(getTrustLabel(2)).toContain('Lv.2')
-    expect(getTrustLabel(3)).toBe('管理员')
+    expect(getTrustLabel(3)).toBe('Lv.3 观众管理者')
+    expect(getTrustLabel(4)).toBe('Lv.4 站长管理员')
     expect(getTrustLabel(0, true)).toBe('管理员')
 
     expect(getVoteWeight(0)).toBe(1)
     expect(getVoteWeight(1)).toBe(2)
     expect(getVoteWeight(2)).toBe(6)
-    expect(getVoteWeight(3)).toBe(10)
+    expect(getVoteWeight(3)).toBe(6)
+    expect(getVoteWeight(4)).toBe(10)
     expect(getVoteWeight(0, true)).toBe(10)
   })
 
-  it('creates and persists a 40-char hex private user ID', () => {
-    const id1 = getOrCreatePrivateUserID()
-    const id2 = getOrCreatePrivateUserID()
+  it('creates and persists a 40-char hex private user ID', async () => {
+    expect(await identityForRequest()).toBe('')
+    const id1 = await createIdentity()
+    const id2 = await identityForRequest()
     expect(id1).toMatch(/^[0-9a-f]{40}$/)
     expect(id2).toBe(id1)
   })
@@ -53,6 +60,7 @@ describe('api/http', () => {
   })
 
   it('injects identity/admin headers and invalidates caches on non-GET mutations', async () => {
+    await createIdentity()
     setAdminToken('secret-admin-token')
     setCacheValue('sessions:p1', ['s1'])
 
@@ -102,4 +110,19 @@ describe('api/http', () => {
     )
     await expect(request('/api/v1/admin/test')).rejects.toThrow('无管理员权限')
   })
+})
+
+it('keeps the admin credential out of the web moderation scope', async () => {
+  localStorage.setItem('biliup_admin_token', 'admin-test')
+  const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) })
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    await request('/api/v1/moderation/tasks', { headers: { 'X-Moderation-Session': 'temporary' } })
+    const headers = fetchMock.mock.calls[0]![1].headers as Headers
+    expect(headers.has('X-Admin-Token')).toBe(false)
+    expect(headers.get('X-Moderation-Session')).toBe('temporary')
+  } finally {
+    localStorage.removeItem('biliup_admin_token')
+    vi.unstubAllGlobals()
+  }
 })

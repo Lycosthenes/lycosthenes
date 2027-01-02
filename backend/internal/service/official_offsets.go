@@ -20,7 +20,7 @@ func extractThirdPartyRecordingBlocks(videos []model.Video) []recorderBlock {
 	var bestVideo *model.Video
 	for i := range videos {
 		v := &videos[i]
-		if v.SourceType != model.SourceThirdParty || len(v.Parts) == 0 {
+		if v.SourceType != model.SourceThirdParty || len(v.Parts) == 0 || IsCrossDayCompilation(*v, v.StreamDate) {
 			continue
 		}
 		if bestVideo == nil || len(v.Parts) > len(bestVideo.Parts) {
@@ -32,14 +32,13 @@ func extractThirdPartyRecordingBlocks(videos []model.Video) []recorderBlock {
 	}
 
 	cp := *bestVideo
-	cp.Parts = append([]model.VideoPart(nil), bestVideo.Parts...)
 	EnrichVideoTimeline(&cp)
 
 	baseYear := inferBaseYearForVideo(cp.StreamDate, cp.PubDate)
 	var blocks []recorderBlock
 	curIdx := -1
 	for i, p := range cp.Parts {
-		recT, _, hasT := ParseRecorderPartMetaWithBaseYear(p.PartTitle, baseYear)
+		recT, _, hasT := recorderClock(p, baseYear)
 		if i == 0 || p.GapBeforeSec >= 20 {
 			blocks = append(blocks, recorderBlock{
 				startOffset: p.StartOffset,
@@ -65,7 +64,7 @@ func findSingleLateOfficialOffset(off model.Video, videos []model.Video) (float6
 	var bestTP *model.Video
 	for i := range videos {
 		v := &videos[i]
-		if v.SourceType != model.SourceThirdParty || len(v.Parts) == 0 {
+		if v.SourceType != model.SourceThirdParty || len(v.Parts) == 0 || IsCrossDayCompilation(*v, v.StreamDate) {
 			continue
 		}
 		if bestTP == nil || v.Duration > bestTP.Duration || (v.Duration == bestTP.Duration && len(v.Parts) > len(bestTP.Parts)) {
@@ -77,9 +76,8 @@ func findSingleLateOfficialOffset(off model.Video, videos []model.Video) (float6
 	}
 
 	cp := *bestTP
-	cp.Parts = append([]model.VideoPart(nil), bestTP.Parts...)
 	firstWall := EnrichVideoTimeline(&cp)
-	if firstWall == nil || firstWall.IsZero() {
+	if firstWall == nil || firstWall.IsZero() || len(cp.Parts) == 0 {
 		return 0, false
 	}
 	// 仅在官方标题小时明确晚于第三方开播 >= 30 分钟，且第三方总时长明显长于官方 >= 30 分钟时介入
@@ -99,7 +97,7 @@ func findSingleLateOfficialOffset(off model.Video, videos []model.Video) (float6
 	found := false
 
 	for _, p := range cp.Parts {
-		recT, _, ok := ParseRecorderPartMetaWithBaseYear(p.PartTitle, baseYear)
+		recT, _, ok := recorderClock(p, baseYear)
 		if !ok {
 			continue
 		}
@@ -219,7 +217,8 @@ func RecomputeMultiOfficialOffsets(videos []model.Video) map[uint]float64 {
 			bestScore := 0.0
 			for bi := lastBlockIdx + 1; bi < len(blocks); bi++ {
 				blk := blocks[bi]
-				if float64(blk.startOffset) < assignedOffsets[k-1]+60 {
+				// 同一时段内可能有多次小断流。续段不能回到上一段中间。
+				if float64(blk.startOffset) < assignedOffsets[k-1]+60 || float64(blk.startOffset) < cumPrev-120 {
 					continue
 				}
 				score := 0.0
@@ -249,13 +248,14 @@ func RecomputeMultiOfficialOffsets(videos []model.Video) map[uint]float64 {
 				computed = float64(blocks[bestIdx].startOffset)
 				lastBlockIdx = bestIdx
 			} else if hasOffT && hasFirstApprox {
-				hourDelta := offT.Sub(firstApprox).Seconds()
-				if hourDelta > cumPrev+1800 {
-					computed = hourDelta
-				}
+				computed = estimateContinuation(off, offT, firstApprox, cumPrev, blocks, k == len(officials)-1)
 			}
 		}
 
+		if off.SyncStatus == model.VideoSyncLocked {
+			assignedOffsets[k] = off.OffsetSec
+			continue
+		}
 		assignedOffsets[k] = computed
 		if math.Abs(off.OffsetSec-computed) > 1 {
 			updates[off.ID] = computed
@@ -263,4 +263,30 @@ func RecomputeMultiOfficialOffsets(videos []model.Video) map[uint]float64 {
 	}
 
 	return updates
+}
+
+// 官方标题只精确到小时。前段结束已经落在该小时内时，不能再按两个
+// 整点之差硬插空档。没有断流证据时保留能由前段或录制终点印证的旧偏移。
+func estimateContinuation(off model.Video, hour, firstHour time.Time, prevEnd float64, blocks []recorderBlock, final bool) float64 {
+	if len(blocks) > 0 && blocks[0].hasWall {
+		last := blocks[len(blocks)-1]
+		tail := float64(last.startOffset + last.duration - off.Duration)
+		if off.OffsetSec > 0 && off.OffsetSec >= prevEnd-120 &&
+			(math.Abs(off.OffsetSec-prevEnd) <= 120 || (final && math.Abs(off.OffsetSec-tail) <= 120)) {
+			return off.OffsetSec
+		}
+		at := blocks[0].wallTime.Add(time.Duration(prevEnd) * time.Second)
+		if !at.Before(hour) && at.Before(hour.Add(time.Hour)) {
+			// 末段原起点也在该小时内，且更贴近独立录制的终点，保留这段间隔。
+			original := blocks[0].wallTime.Add(time.Duration(off.OffsetSec) * time.Second)
+			if final && off.OffsetSec > prevEnd && original.Before(hour.Add(time.Hour)) && math.Abs(off.OffsetSec-tail) < math.Abs(prevEnd-tail) {
+				return off.OffsetSec
+			}
+			return prevEnd
+		}
+	}
+	if delta := hour.Sub(firstHour).Seconds(); delta > prevEnd+1800 {
+		return delta
+	}
+	return prevEnd
 }

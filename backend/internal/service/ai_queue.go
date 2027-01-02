@@ -17,6 +17,7 @@ const (
 	AIJobStatusQueued   = "queued"
 	AIJobStatusCanceled = "canceled"
 	AIErrorDuplicate    = "duplicate"
+	AIErrorDeferred     = "auto_deferred"
 )
 
 // AIQueueState 返回 AI 任务队列的实时调度状态
@@ -52,8 +53,8 @@ type BatchEnqueueResult struct {
 
 const queuePauseKey = "ai_queue_paused"
 
-// 迁移时合并的重复队列项只用于审计，不覆盖原任务的执行结果。
-const attemptFilter = "COALESCE(error_kind, '') <> '" + AIErrorDuplicate + "'"
+// 合并的重复项和因录像变化而暂缓的自动任务只保留审计记录，不遮挡上一次结果。
+const attemptFilter = "COALESCE(error_kind, '') NOT IN ('" + AIErrorDuplicate + "', '" + AIErrorDeferred + "')"
 const latestAttemptIDs = "SELECT MAX(id) FROM ai_analysis_jobs WHERE " + attemptFilter + " GROUP BY session_id"
 
 // LatestAIAttempts 按场次筛选最新的有效尝试，保留被合并记录供查询历史。
@@ -310,17 +311,8 @@ func (a *AIAutoTagService) EnqueueBatch(req BatchEnqueueRequest) (*BatchEnqueueR
 			if len(ss.Videos) == 0 || taggedSet[ss.ID] {
 				continue
 			}
-			if req.OnlySettled {
-				updating := false
-				for _, v := range ss.Videos {
-					if v.SyncStatus == model.VideoSyncUpdating {
-						updating = true
-						break
-					}
-				}
-				if updating {
-					continue
-				}
+			if req.OnlySettled && !sourcesSettled(&ss) {
+				continue
 			}
 			targetSessions = append(targetSessions, ss)
 		}
@@ -328,7 +320,7 @@ func (a *AIAutoTagService) EnqueueBatch(req BatchEnqueueRequest) (*BatchEnqueueR
 
 	res := &BatchEnqueueResult{JobIDs: make([]uint, 0)}
 	for _, ss := range targetSessions {
-		if len(ss.Videos) == 0 {
+		if len(ss.Videos) == 0 || (req.OnlySettled && !sourcesSettled(&ss)) {
 			res.Skipped++
 			continue
 		}
@@ -562,6 +554,22 @@ func (a *AIAutoTagService) dispatchNext() bool {
 		return result.Error == nil
 	}
 
+	if isAuto {
+		// 排队期间可能出现补传或人工打标，出队时复核。
+		ready, err := canStartAutoAnalysis(a.db, &sess)
+		if err != nil {
+			log.Printf("[AIQueue] 复核自动任务失败: %v", err)
+			return false
+		}
+		if !ready || !aiCfg.AutoTagEnabled || next.Provider != aiCfg.Provider {
+			result := queued.Updates(deferredAnalysis())
+			if result.Error == nil && result.RowsAffected > 0 {
+				a.changes.Publish(AIStatusChanged)
+			}
+			return result.Error == nil
+		}
+		next.BVID = "" // 补传后最完整的源可能已经变化。
+	}
 	chosenVideo := pickBestAnalysisVideo(sess.Videos, next.BVID)
 	now := time.Now().UTC()
 	// 在同一次条件更新内复核全局并发和暂停状态，多个服务实例同时唤醒时也只能领走一次。

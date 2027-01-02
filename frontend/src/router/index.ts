@@ -1,6 +1,7 @@
+import { reportPageView } from '../api/visit'
 import { createRouter, createWebHistory } from 'vue-router'
 import GamesGalleryView from '../views/GamesGalleryView.vue'
-import { useSiteStore } from '../stores/appStore'
+import { useIdentityStore, useSiteStore } from '../stores/appStore'
 import { isMobileViewport } from '../utils/biliLink'
 
 export const router = createRouter({
@@ -52,6 +53,16 @@ export const router = createRouter({
       },
     },
     {
+      path: '/moderation',
+      name: 'moderation',
+      component: () => import('../views/ModerationView.vue'),
+      beforeEnter: async () => {
+        const { loadIdentity, can } = useIdentityStore()
+        await loadIdentity(true)
+        return can('feedback.review') || { path: '/identify' }
+      },
+    },
+    {
       path: '/admin',
       name: 'admin',
       component: () => import('../views/AdminView.vue'),
@@ -65,4 +76,9 @@ export const router = createRouter({
       },
     },
   ],
+})
+
+// 只记录成功的公开页面导航，切换查询条件、锚点或预取组件均不计数。
+router.afterEach((to, from, failure) => {
+  if (!failure && (to.name !== from.name || to.path !== from.path)) reportPageView(to.name)
 })

@@ -63,6 +63,10 @@ type CacheStats struct {
 	SessionBuildFailures    uint64   `json:"session_build_failures"`
 	RandomPoolBuilds        uint64   `json:"random_pool_builds"`
 	RandomPoolBuildFailures uint64   `json:"random_pool_build_failures"`
+	DraftBuilds             uint64   `json:"draft_builds"`
+	DraftBuildFailures      uint64   `json:"draft_build_failures"`
+	DraftWaitCount          uint64   `json:"draft_wait_count"`
+	DraftWaitMS             int64    `json:"draft_wait_ms"`
 }
 
 func (s *Server) CacheStats() CacheStats {
@@ -83,6 +87,10 @@ func (s *Server) CacheStats() CacheStats {
 	}
 	if c := s.randomPool; c != nil {
 		stats.RandomPoolBuilds, stats.RandomPoolBuildFailures = c.builds.Load(), c.failures.Load()
+	}
+	if c := s.galleryDrafts; c != nil {
+		stats.DraftBuilds, stats.DraftBuildFailures = c.builds.Load(), c.failures.Load()
+		stats.DraftWaitCount, stats.DraftWaitMS = c.waits.Load(), time.Duration(c.waitNS.Load()).Milliseconds()
 	}
 	return stats
 }

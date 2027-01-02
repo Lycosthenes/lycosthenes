@@ -167,3 +167,30 @@ func TestAdminVisionTasksSequentialThirdPartyChain(t *testing.T) {
 		t.Fatalf("unexpected part 2: %+v", task.Parts[2])
 	}
 }
+
+func TestVisionPendingSkipsActiveSourcesBeforeLimit(t *testing.T) {
+	srv, db := setupDataAuditTestServer(t)
+	srv.adminToken = "local-test"
+	for _, s := range []model.StreamSession{
+		{StreamDate: "2020-01-03", Videos: []model.Video{{BVID: "BVactive", SourceType: model.SourceOfficial, SyncStatus: "updating"}}},
+		{StreamDate: "2020-01-02", CompletenessOverride: "force_updating", Videos: []model.Video{{BVID: "BVforced", SourceType: model.SourceOfficial}}},
+		{StreamDate: "2020-01-01", Videos: []model.Video{{BVID: "BVready", SourceType: model.SourceOfficial}}},
+	} {
+		if err := db.Create(&s).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	router := srv.RouterWithMode(true)
+	for query, want := range map[string]string{"mode=pending&limit=1": "BVready", "mode=pending&limit=1&include_tagged=true": "BVready", "sessions=1": "BVactive"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/vision/tasks?"+query, nil)
+		req.Header.Set("X-Admin-Token", srv.adminToken)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		var got struct {
+			Tasks []visionTaskItem `json:"tasks"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 || len(got.Tasks) != 1 || got.Tasks[0].BVID != want {
+			t.Fatalf("%s: %s %v", query, w.Body.String(), err)
+		}
+	}
+}

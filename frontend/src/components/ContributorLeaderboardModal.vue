@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import BaseModal from './ui/BaseModal.vue'
+import { computed, ref, watch } from 'vue'
 import { Trophy, X, ShieldCheck, Lock, Sparkles, Loader2, RefreshCw } from 'lucide-vue-next'
 import { api, type ContributorLeaderboardItem } from '../api/client'
 
@@ -30,34 +31,12 @@ async function fetchLeaderboard(force = false) {
   }
 }
 
-function onKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && props.open) {
-    emit('close')
+watch(() => props.open, open => {
+  if (open) {
+    period.value = props.initialPeriod || 'all'
+    void fetchLeaderboard()
   }
-}
-
-watch(
-  () => props.open,
-  (val) => {
-    if (typeof document !== 'undefined') {
-      document.body.style.overflow = val ? 'hidden' : ''
-    }
-    if (val) {
-      period.value = props.initialPeriod || 'all'
-      fetchLeaderboard(false)
-      window.addEventListener('keydown', onKeydown)
-    } else {
-      window.removeEventListener('keydown', onKeydown)
-    }
-  }
-)
-
-onUnmounted(() => {
-  window.removeEventListener('keydown', onKeydown)
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = ''
-  }
-})
+}, { immediate: true })
 
 interface RankedContrib extends ContributorLeaderboardItem {
   displaySegments: number
@@ -101,7 +80,8 @@ function avatarBg(idx: number): string {
 }
 
 function trustBadgeInfo(lv: number): { label: string; cls: string } {
-  if (lv >= 3) return { label: 'Lv.3 管理员', cls: 'bg-amber-500/15 text-amber-200 border-amber-400/50' }
+  if (lv === 3) return { label: 'Lv.3 观众管理者', cls: 'bg-teal-500/15 text-teal-200 border-teal-400/50' }
+  if (lv === 4) return { label: 'Lv.4 站长管理员', cls: 'bg-amber-500/15 text-amber-200 border-amber-400/50' }
   if (lv === 2) return { label: 'Lv.2 认证', cls: 'bg-purple-500/15 text-purple-200 border-purple-400/50' }
   if (lv === 1) return { label: 'Lv.1 常规', cls: 'bg-sky-500/15 text-sky-200 border-sky-400/45' }
   return { label: 'Lv.0 新手', cls: 'bg-slate-700/40 text-slate-300 border-slate-600/60' }
@@ -110,10 +90,11 @@ function trustBadgeInfo(lv: number): { label: string; cls: string } {
 
 <template>
   <Teleport to="body">
-    <div
+    <BaseModal
       v-if="open"
-      class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
-      @click.self="emit('close')"
+      label="社区协作者荣誉榜"
+      class="bg-slate-950/80 backdrop-blur-xs p-3 sm:p-4"
+      @close="emit('close')"
     >
       <div class="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-2xl bg-slate-900 border border-sky-500/35 shadow-2xl overflow-hidden">
         <!-- 头部 -->
@@ -306,6 +287,6 @@ function trustBadgeInfo(lv: number): { label: string; cls: string } {
           </template>
         </div>
       </div>
-    </div>
+    </BaseModal>
   </Teleport>
 </template>

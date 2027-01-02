@@ -9,7 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 场次列表和随机切片池共用单次构建、TTL 及失效规则。构建时不持有读写锁，
+// 场次列表、图库草稿和随机切片池共用单次构建、TTL 及失效规则。构建时不持有读写锁，
 // 写请求无需等待查询结束；失效前已开始的构建不能覆盖新版本。
 type snapshotCache[T any] struct {
 	mu       sync.RWMutex
@@ -19,6 +19,8 @@ type snapshotCache[T any] struct {
 	fresh    func(*T) bool
 	builds   atomic.Uint64
 	failures atomic.Uint64
+	waits    atomic.Uint64
+	waitNS   atomic.Int64
 }
 
 func (c *snapshotCache[T]) Invalidate() {
@@ -47,7 +49,12 @@ func (c *snapshotCache[T]) get(build func() (*T, error)) (*T, error) {
 	if snap, _ := c.current(); snap != nil {
 		return snap, nil
 	}
-	c.buildMu.Lock()
+	if !c.buildMu.TryLock() {
+		start := time.Now()
+		c.waits.Add(1)
+		c.buildMu.Lock()
+		c.waitNS.Add(time.Since(start).Nanoseconds())
+	}
 	defer c.buildMu.Unlock()
 	snap, revision := c.current()
 	if snap != nil {
@@ -93,12 +100,12 @@ type randomClipPoolCache = snapshotCache[randomClipPoolSnapshot]
 
 func newRandomClipPoolCache() *randomClipPoolCache {
 	return &randomClipPoolCache{fresh: func(snap *randomClipPoolSnapshot) bool {
-		return time.Since(snap.builtAt) < randomClipPoolTTL
+		return time.Since(snap.builtAt) < randomClipPoolTTL && time.Now().Before(snap.draftsExpire)
 	}}
 }
 
 func (s *Server) getRandomClipPool(c *gin.Context) (*randomClipPoolSnapshot, error) {
 	return s.randomPool.forRequest(c, func() (*randomClipPoolSnapshot, error) {
-		return buildRandomClipPool(s.db.WithContext(c.Request.Context()))
+		return s.buildRandomClipPool(s.db.WithContext(c.Request.Context()))
 	})
 }

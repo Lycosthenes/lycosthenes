@@ -76,10 +76,10 @@ func toPublicFeedbackDTO(r model.FeedbackReport) PublicFeedbackDTO {
 }
 
 // loadPublicFeedbacksBySegments 批量读取多条切片对应的公开反馈（自动排除 ignored 与已被 Shadowban 用户的记录）
-func (s *Server) loadPublicFeedbacksBySegments(segUUIDs []string) map[string][]PublicFeedbackDTO {
+func loadPublicFeedbacksBySegments(db *gorm.DB, segUUIDs []string) (map[string][]PublicFeedbackDTO, error) {
 	res := make(map[string][]PublicFeedbackDTO)
 	if len(segUUIDs) == 0 {
-		return res
+		return res, nil
 	}
 	uniq := make([]string, 0, len(segUUIDs))
 	seen := make(map[string]bool, len(segUUIDs))
@@ -91,15 +91,17 @@ func (s *Server) loadPublicFeedbacksBySegments(segUUIDs []string) map[string][]P
 		}
 	}
 	if len(uniq) == 0 {
-		return res
+		return res, nil
 	}
 
 	var rows []model.FeedbackReport
-	s.db.Where("segment_uuid IN ? AND status IN ?", uniq, []string{"open", "resolved"}).
+	if err := db.Where("segment_uuid IN ? AND status IN ?", uniq, []string{"open", "resolved"}).
 		Order("CASE WHEN status = 'open' THEN 0 ELSE 1 END, agree_count DESC, id DESC").
-		Find(&rows)
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
 	if len(rows) == 0 {
-		return res
+		return res, nil
 	}
 
 	// 批量排查被 Shadowban 的提交者，被影封用户的反馈立即从公网隐身
@@ -114,9 +116,11 @@ func (s *Server) loadPublicFeedbacksBySegments(segUUIDs []string) map[string][]P
 	bannedSet := make(map[string]bool)
 	if len(subIDs) > 0 {
 		var banned []string
-		s.db.Model(&model.Contributor{}).
+		if err := db.Model(&model.Contributor{}).
 			Where("user_id IN ? AND shadowbanned = ?", subIDs, true).
-			Pluck("user_id", &banned)
+			Pluck("user_id", &banned).Error; err != nil {
+			return nil, err
+		}
 		for _, uid := range banned {
 			bannedSet[uid] = true
 		}
@@ -133,7 +137,7 @@ func (s *Server) loadPublicFeedbacksBySegments(segUUIDs []string) map[string][]P
 		}
 		res[r.SegmentUUID] = append(list, toPublicFeedbackDTO(r))
 	}
-	return res
+	return res, nil
 }
 
 // loadPublicFeedbacksForSession 读取单场直播下的全部公开纠错反馈（含人工切片、AI 草稿与场次级反馈，排除 ignored 与 Shadowban）
@@ -673,7 +677,7 @@ func (s *Server) handleAdminListFeedback(c *gin.Context) {
 	}
 
 	var items []model.FeedbackReport
-	tx.Order("CASE WHEN status = 'open' THEN 0 ELSE 1 END, agree_count DESC, id DESC").Limit(limit).Find(&items)
+	tx.Order("CASE WHEN status = 'open' AND COALESCE(escalation, '') <> '' THEN 0 WHEN status = 'open' THEN 1 ELSE 2 END, agree_count DESC, id DESC").Limit(limit).Find(&items)
 
 	// 附带关联场次日期/标题、原切片游戏名与起止时间，便于管理员一键精准定位到工作台对应片段
 	sessIDs := make([]uint, 0, len(items))
@@ -758,18 +762,19 @@ func (s *Server) handleAdminListFeedback(c *gin.Context) {
 
 	type feedbackDTO struct {
 		model.FeedbackReport
-		SessionDate  string   `json:"session_date,omitempty"`
-		SessionTitle string   `json:"session_title,omitempty"`
-		GameName     string   `json:"game_name,omitempty"`
-		StartTime    *float64 `json:"start_time,omitempty"`
-		EndTime      *float64 `json:"end_time,omitempty"`
+		EscalationNote string   `json:"escalation_note,omitempty"`
+		SessionDate    string   `json:"session_date,omitempty"`
+		SessionTitle   string   `json:"session_title,omitempty"`
+		GameName       string   `json:"game_name,omitempty"`
+		StartTime      *float64 `json:"start_time,omitempty"`
+		EndTime        *float64 `json:"end_time,omitempty"`
 	}
 	out := make([]feedbackDTO, 0, len(items))
 	for _, it := range items {
 		if it.BVID == "" {
 			it.BVID = sessPrimaryBV[it.SessionID]
 		}
-		row := feedbackDTO{FeedbackReport: it}
+		row := feedbackDTO{FeedbackReport: it, EscalationNote: it.Escalation}
 		if sess, ok := sessMap[it.SessionID]; ok {
 			row.SessionDate = sess.StreamDate
 			row.SessionTitle = sess.Title

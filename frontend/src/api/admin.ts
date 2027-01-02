@@ -1,5 +1,6 @@
 import { invalidateCacheByPrefix } from '../lib/clientCache'
-import { getAdminToken, getOrCreatePrivateUserID, request } from './http'
+import { identityForRequest } from '../lib/identity'
+import { getAdminToken, request } from './http'
 import { monitorApi } from './monitor'
 import type { AIDraftSegment, AdminUnconfirmedRequestItem, FeedbackItem, SegmentItem } from './collab'
 import type { GameItem } from './games'
@@ -150,6 +151,7 @@ export interface AdminBackupSourceConfig {
   mid: number
   name: string
   short_name: string
+  remark?: string
   list_type: number
   biz_id: number
   title_include: string
@@ -167,6 +169,7 @@ export interface AdminBackupSourceConfig {
 export interface AdminSourcesConfig {
   target_up_mid: number
   target_up_name: string
+  official_remark?: string
   official_series_id: number
   official_title_rules?: AdminTitleRulesConfig
   backup_sources: AdminBackupSourceConfig[]
@@ -542,6 +545,8 @@ export interface AdminMergePreview {
 }
 
 export interface AdminEnrichSuggestion {
+  origins?: Record<string, string>
+  bound_ids?: Record<string, string>
   game_id: number
   game_name: string
   source: 'steam' | 'bangumi_id' | 'bangumi_exact' | string
@@ -591,6 +596,14 @@ export interface AdminContributor {
   last_ip_hash?: string
   created_at: string
   updated_at: string
+}
+
+export interface ContributorMergePlan {
+  source_id: string
+  target_id: string
+  counts: Record<string, number>
+  reputation: number
+  revision: string
 }
 
 export interface AdminIPClustersPayload {
@@ -714,7 +727,8 @@ export const adminApi = {
   downloadSQLiteBackup: async () => {
     const headers = new Headers()
     headers.set('X-Lyco-Client', 'admin')
-    headers.set('X-Private-User-ID', getOrCreatePrivateUserID())
+    const privateID = await identityForRequest()
+    if (privateID) headers.set('X-Private-User-ID', privateID)
     const token = getAdminToken()
     if (token) headers.set('X-Admin-Token', token)
     const res = await fetch('/api/v1/admin/backup/sqlite', { headers })
@@ -909,6 +923,16 @@ export const adminApi = {
     if (q) sp.set('q', q)
     return request<{ items: AdminContributor[] }>(`/api/v1/admin/contributors?${sp.toString()}`)
   },
+
+  previewContributorMerge: (source_id: string, target_id: string) =>
+    request<ContributorMergePlan>('/api/v1/admin/contributors/merge/preview', {
+      method: 'POST', body: JSON.stringify({ source_id, target_id }),
+    }),
+
+  mergeContributors: ({ source_id, target_id, revision }: ContributorMergePlan) =>
+    request<ContributorMergePlan>('/api/v1/admin/contributors/merge', {
+      method: 'POST', body: JSON.stringify({ source_id, target_id, revision, confirm: true }),
+    }),
 
   patchContributor: (
     userId: string,
@@ -1106,6 +1130,7 @@ export const adminApi = {
   },
 
   createGame: (payload: {
+    modrinth_id?: string
     type?: 'steam' | 'non_steam' | 'category'
     name?: string
     name_en?: string
@@ -1140,6 +1165,9 @@ export const adminApi = {
       color?: string
       parent_id?: number
       clear_parent?: boolean
+      locked_fields?: string[]
+      extra_sources?: Array<{ source: string; external_id: string }>
+      modrinth_id?: string
       sub_kind?: string
       quick_tags?: string
       steam_appid?: number
@@ -1222,13 +1250,13 @@ export const adminApi = {
     }),
 
   previewEnrichGames: (gameIds?: number[], limit = 20) =>
-    request<{ scanned: number; suggestions: AdminEnrichSuggestion[] }>('/api/v1/admin/games/enrich/preview', {
+    request<{ scanned: number; suggestions: AdminEnrichSuggestion[]; warnings?: string[] }>('/api/v1/admin/games/enrich/preview', {
       method: 'POST',
       body: JSON.stringify({ game_ids: gameIds || [], limit }),
     }),
 
   applyEnrichGames: (
-    items: Array<{ game_id: number; proposed: Record<string, string>; bangumi_id?: number; overwrite?: boolean }>
+    items: Array<{ game_id: number; proposed: Record<string, string>; bound_ids?: Record<string, string>; bangumi_id?: number; overwrite?: boolean }>
   ) =>
     request<{ ok: boolean; updated: number }>('/api/v1/admin/games/enrich/apply', {
       method: 'POST',

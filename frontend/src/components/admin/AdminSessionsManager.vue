@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import FormModal from '../ui/FormModal.vue'
+import Pagination from '../ui/Pagination.vue'
+import { usePagination } from '../../composables/usePagination'
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   Bot,
@@ -10,10 +13,9 @@ import {
   RefreshCw,
   Scissors,
   Sparkles,
-  X,
 } from 'lucide-vue-next'
 import { api, type StreamSession, type VideoItem } from '../../api/client'
-import { formatTimestamp, proxiedBiliImage } from '../../utils/format'
+import { formatTimestamp, formatUpdatingSession, proxiedBiliImage } from '../../utils/format'
 
 const props = defineProps<{
   reloadNonce: number
@@ -29,7 +31,6 @@ const sessionQuery = ref('')
 const sessionFilter = ref<
   'all' | 'live_updating' | 'official_only' | 'third_party_only' | 'historical_archive' | 'dur_diff' | 'has_offset'
 >('all')
-const sessionPage = ref(1)
 const SESSION_PAGE_SIZE = 30
 const mergeSourceSessionId = ref<number | ''>('')
 const mergeTargetSessionId = ref<number | ''>('')
@@ -62,10 +63,6 @@ const videoEditForm = ref({
   sync_status: 'settled' as 'updating' | 'settled' | 'locked',
   session_id: 0,
   title: '',
-})
-
-watch([sessionQuery, sessionFilter], () => {
-  sessionPage.value = 1
 })
 
 async function loadSessions() {
@@ -109,10 +106,10 @@ function formatVariantLabel(v: VideoItem): string {
   return v.variant === 'clean' ? '纯净流' : '弹幕版'
 }
 
-function formatCompletenessBadge(status?: string): { text: string; cls: string } {
-  switch (status) {
+function formatCompletenessBadge(sess: StreamSession): { text: string; cls: string } {
+  switch (sess.completeness_status) {
     case 'live_updating':
-      return { text: '连载追更中', cls: 'bg-sky-500/20 border-sky-500/40 text-sky-200' }
+      return { text: formatUpdatingSession(sess), cls: 'bg-sky-500/20 border-sky-500/40 text-sky-200' }
     case 'waiting_official':
       return { text: '待官方发布', cls: 'bg-amber-500/20 border-amber-500/40 text-amber-200' }
     case 'historical_archive':
@@ -154,15 +151,9 @@ const filteredSessions = computed(() => {
   })
 })
 
-const sessionTotalPages = computed(() =>
-  Math.max(1, Math.ceil(filteredSessions.value.length / SESSION_PAGE_SIZE))
+const { page: sessionPage, totalPages: sessionTotalPages, pagedItems: pagedSessions } = usePagination(
+  filteredSessions, SESSION_PAGE_SIZE, [sessionQuery, sessionFilter]
 )
-
-const pagedSessions = computed(() => {
-  const safePage = Math.min(sessionPage.value, sessionTotalPages.value)
-  const start = (safePage - 1) * SESSION_PAGE_SIZE
-  return filteredSessions.value.slice(start, start + SESSION_PAGE_SIZE)
-})
 
 const sessionFilterCounts = computed(() => {
   let liveUpdating = 0
@@ -466,21 +457,7 @@ async function saveVideoEdit() {
 
       <div class="flex items-center gap-2 text-slate-400">
         <span>匹配 <strong class="text-slate-200">{{ filteredSessions.length }}</strong> 场</span>
-        <button
-          @click="sessionPage = Math.max(1, sessionPage - 1)"
-          :disabled="sessionPage <= 1"
-          class="px-2 py-1 rounded bg-slate-900 border border-slate-800 disabled:opacity-40 hover:bg-slate-800 text-slate-200 cursor-pointer"
-        >
-          上一页
-        </button>
-        <span class="font-mono text-slate-300">{{ sessionPage }} / {{ sessionTotalPages }}</span>
-        <button
-          @click="sessionPage = Math.min(sessionTotalPages, sessionPage + 1)"
-          :disabled="sessionPage >= sessionTotalPages"
-          class="px-2 py-1 rounded bg-slate-900 border border-slate-800 disabled:opacity-40 hover:bg-slate-800 text-slate-200 cursor-pointer"
-        >
-          下一页
-        </button>
+        <Pagination v-model:page="sessionPage" :total-pages="sessionTotalPages" />
       </div>
     </div>
 
@@ -498,10 +475,10 @@ async function saveVideoEdit() {
             <span
               v-if="ss.completeness_status"
               class="px-1.5 py-0.5 rounded border text-[10px] font-semibold"
-              :class="formatCompletenessBadge(ss.completeness_status).cls"
+              :class="formatCompletenessBadge(ss).cls"
               :title="ss.completeness_detail || ''"
             >
-              {{ formatCompletenessBadge(ss.completeness_status).text }}
+              {{ formatCompletenessBadge(ss).text }}
             </span>
             <span class="text-slate-200 font-medium truncate max-w-lg">{{ ss.title }}</span>
             <span
@@ -680,31 +657,23 @@ async function saveVideoEdit() {
     </div>
 
     <!-- 底部分页 -->
-    <div v-if="sessionTotalPages > 1" class="flex items-center justify-center gap-3 pt-2 text-xs text-slate-400">
-      <button
-        @click="sessionPage = Math.max(1, sessionPage - 1)"
-        :disabled="sessionPage <= 1"
-        class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 hover:bg-slate-800 text-slate-200 cursor-pointer"
-      >
-        上一页
-      </button>
-      <span class="font-mono text-slate-300">第 {{ sessionPage }} / {{ sessionTotalPages }} 页（共 {{ filteredSessions.length }} 场）</span>
-      <button
-        @click="sessionPage = Math.min(sessionTotalPages, sessionPage + 1)"
-        :disabled="sessionPage >= sessionTotalPages"
-        class="px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 hover:bg-slate-800 text-slate-200 cursor-pointer"
-      >
-        下一页
-      </button>
-    </div>
+    <Pagination
+      v-if="sessionTotalPages > 1"
+      v-model:page="sessionPage"
+      :total-pages="sessionTotalPages"
+      large
+      class="justify-center pt-2 text-xs text-slate-400"
+    >
+      第 {{ sessionPage }} / {{ sessionTotalPages }} 页（共 {{ filteredSessions.length }} 场）
+    </Pagination>
 
     <!-- 场次编辑弹窗 -->
-    <div v-if="editingSession" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="editingSession = null">
-      <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-bold text-white">编辑场次 #{{ editingSession.id }}</h3>
-          <button @click="editingSession = null" class="text-slate-400 hover:text-white cursor-pointer"><X class="w-4 h-4" /></button>
-        </div>
+    <FormModal
+      v-if="editingSession"
+      :title="`编辑场次 #${editingSession.id}`"
+      @close="editingSession = null"
+    >
+      <template #default>
         <div class="space-y-3 text-xs">
           <label class="block space-y-1">
             <span class="text-slate-400">直播日期（YYYY-MM-DD，将同步更新本场所有视频日期）</span>
@@ -728,23 +697,21 @@ async function saveVideoEdit() {
             <input v-model="sessionEditForm.completeness_note" placeholder="例如：当场官方未开录，仅第三方纯净/弹幕双流留档" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
           </label>
         </div>
-        <div class="flex justify-end gap-2">
-          <button @click="editingSession = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
-          <button @click="saveSessionEdit" class="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer">保存修改</button>
-        </div>
-      </div>
-    </div>
+      </template>
+      <template #footer>
+        <button @click="editingSession = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
+        <button @click="saveSessionEdit" class="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer">保存修改</button>
+      </template>
+    </FormModal>
 
     <!-- 绑定/补录 BV 到指定场次弹窗 -->
-    <div v-if="bindingSession" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="bindingSession = null">
-      <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-bold text-white inline-flex items-center gap-1.5">
-            <Link2 class="w-4 h-4 text-emerald-400" />
-            <span>绑定 BV 到场次 #{{ bindingSession.id }} ({{ bindingSession.stream_date }})</span>
-          </h3>
-          <button @click="bindingSession = null" class="text-slate-400 hover:text-white cursor-pointer"><X class="w-4 h-4" /></button>
-        </div>
+    <FormModal
+      v-if="bindingSession"
+      :title="`绑定 BV 到场次 #${bindingSession.id} (${bindingSession.stream_date})`"
+      @close="bindingSession = null"
+    >
+      <template #icon><Link2 class="w-4 h-4 text-emerald-400" /></template>
+      <template #default>
         <p class="text-[11px] text-slate-400 leading-relaxed">
           粘贴任意 BV 号或 B站链接：若该 BV 已在库中，将直接改绑到本场；若尚未入库，本机后台会直接拉取该 BV 信息并绑定到本场。
         </p>
@@ -775,22 +742,22 @@ async function saveVideoEdit() {
             <input v-model="bindVideoForm.offset_sec" type="number" placeholder="0" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
           </label>
         </div>
-        <div class="flex justify-end gap-2">
-          <button @click="bindingSession = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
-          <button @click="submitBindVideo" :disabled="bindVideoSaving" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer">
-            {{ bindVideoSaving ? '绑定中...' : '确认绑定' }}
-          </button>
-        </div>
-      </div>
-    </div>
+      </template>
+      <template #footer>
+        <button @click="bindingSession = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
+        <button @click="submitBindVideo" :disabled="bindVideoSaving" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white cursor-pointer">
+          {{ bindVideoSaving ? '绑定中...' : '确认绑定' }}
+        </button>
+      </template>
+    </FormModal>
 
     <!-- 视频精细编辑弹窗（偏移 / 来源 / 版本 / 换绑目标场次 / 标题） -->
-    <div v-if="editingVideo" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="editingVideo = null">
-      <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-bold text-white">编辑视频 {{ editingVideo.bvid }}</h3>
-          <button @click="editingVideo = null" class="text-slate-400 hover:text-white cursor-pointer"><X class="w-4 h-4" /></button>
-        </div>
+    <FormModal
+      v-if="editingVideo"
+      :title="`编辑视频 ${editingVideo.bvid}`"
+      @close="editingVideo = null"
+    >
+      <template #default>
         <div class="grid grid-cols-2 gap-3 text-xs">
           <label class="space-y-1">
             <span class="text-slate-400">时间偏移 offset_sec（秒）</span>
@@ -819,7 +786,7 @@ async function saveVideoEdit() {
             <span class="text-slate-400">分P连载同步状态（sync_status）</span>
             <select v-model="videoEditForm.sync_status" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white">
               <option value="updating">updating（连载追更中 · 定时复查分P增长）</option>
-              <option value="settled">settled（已封口稳态 · 停止自动轮询）</option>
+              <option value="settled">settled（已封口 · 仍会复查近期补传）</option>
               <option value="locked">locked（人工锁定 · 跳过自动复查与状态改写）</option>
             </select>
           </label>
@@ -828,11 +795,11 @@ async function saveVideoEdit() {
             <input v-model="videoEditForm.title" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
           </label>
         </div>
-        <div class="flex justify-end gap-2">
-          <button @click="editingVideo = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
-          <button @click="saveVideoEdit" class="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer">保存修改</button>
-        </div>
-      </div>
-    </div>
+      </template>
+      <template #footer>
+        <button @click="editingVideo = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
+        <button @click="saveVideoEdit" class="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer">保存修改</button>
+      </template>
+    </FormModal>
   </div>
 </template>

@@ -128,6 +128,10 @@ func recalcSegmentVotes(tx *gorm.DB, seg *model.Segment) error {
 
 	seg.Upvotes = upCnt
 	seg.Downvotes = downCnt
+	// 单个身份的一张重权反对票不能独自触发自动隐藏。沿用上方去重结果。
+	if downCnt < 2 && score <= service.HideScoreThreshold {
+		score = service.HideScoreThreshold + 1
+	}
 	seg.Score = score
 	return tx.Save(seg).Error
 }
@@ -221,6 +225,7 @@ func (s *Server) handleIdentityMe(c *gin.Context) {
 	if pubUserID == "" {
 		c.JSON(http.StatusOK, gin.H{
 			"public_user_id": "",
+			"capabilities":   []string{},
 			"trust_level":    0,
 			"is_admin":       admin,
 		})
@@ -228,7 +233,14 @@ func (s *Server) handleIdentityMe(c *gin.Context) {
 	}
 	var contrib model.Contributor
 	if err := s.db.Where("user_id = ?", pubUserID).First(&contrib).Error; err != nil {
+		retired, lookupErr := s.retiredContributor(pubUserID)
+		if lookupErr != nil || !errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(503, gin.H{"error": "暂时无法读取身份"})
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{
+			"retired":        retired,
+			"capabilities":   []string{},
 			"public_user_id": pubUserID,
 			"nickname":       "",
 			"trust_level":    0,
@@ -242,6 +254,7 @@ func (s *Server) handleIdentityMe(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"public_user_id": contrib.UserID,
+		"capabilities":   moderationCapabilities(contrib),
 		"nickname":       contrib.Nickname,
 		"trust_level":    contrib.TrustLevel,
 		"reputation":     contrib.Reputation,

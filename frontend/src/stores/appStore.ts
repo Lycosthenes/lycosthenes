@@ -2,12 +2,12 @@ import { computed, ref } from 'vue'
 import {
   api,
   getNickname,
-  getOrCreatePrivateUserID,
   setNickname,
   type BiliAuthStatus,
   type IdentityProfile,
   type SiteInfo,
 } from '../api/client'
+import { listenForIdentityChanges } from '../lib/identity'
 import { getBiliBridge } from '../lib/biliBridge'
 
 const SITE_INFO_CACHE_KEY = 'biliup_site_info_cache_v1'
@@ -110,6 +110,7 @@ const identityLoaded = ref(false)
 const biliAuth = ref<BiliAuthStatus | null>(null)
 const bridgeConnected = ref(false)
 const bridgeVersion = ref('')
+let identityVersion = 0
 let identityInflight: Promise<IdentityProfile | null> | null = null
 
 function refreshBridgeStatus(): boolean {
@@ -126,10 +127,11 @@ async function loadIdentity(force = false): Promise<IdentityProfile | null> {
   if (identityInflight) {
     return identityInflight
   }
-  getOrCreatePrivateUserID()
+  const version = identityVersion
   identityInflight = api
     .getIdentityMe()
     .then((me) => {
+      if (version !== identityVersion) return identity.value
       identity.value = me
       identityLoaded.value = true
       if (me.nickname && !getNickname()) {
@@ -139,7 +141,7 @@ async function loadIdentity(force = false): Promise<IdentityProfile | null> {
     })
     .catch(() => identity.value)
     .finally(() => {
-      identityInflight = null
+      if (version === identityVersion) identityInflight = null
     })
   return identityInflight
 }
@@ -158,6 +160,7 @@ let listenersBound = false
 function ensureGlobalListeners() {
   if (listenersBound || typeof window === 'undefined') return
   listenersBound = true
+  listenForIdentityChanges()
   refreshBridgeStatus()
 
   window.addEventListener('biliup:bridge-ready', () => {
@@ -170,6 +173,10 @@ function ensureGlobalListeners() {
     void refreshSiteInfo()
   })
   window.addEventListener('biliup:identity-changed', () => {
+    identityVersion++
+    identityInflight = null
+    identityLoaded.value = false
+    identity.value = null
     void loadIdentity(true).then((me) => {
       if (me?.is_admin && !siteInfo.value?.pure_data_mode) {
         void loadBiliAuth()
@@ -197,6 +204,7 @@ export function useIdentityStore() {
   return {
     identity,
     identityLoaded,
+    can: (action: string) => Boolean(identity.value?.capabilities?.includes(action)),
     isAdmin: computed(() => Boolean(identity.value?.is_admin)),
     biliAuth,
     bridgeConnected,

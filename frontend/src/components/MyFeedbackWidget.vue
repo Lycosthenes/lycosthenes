@@ -1,6 +1,9 @@
 <script setup lang="ts">
+import BaseModal from './ui/BaseModal.vue'
+import FeedbackBadge from './feedback/FeedbackBadge.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useGameSessions } from '../composables/games/useGameSessions'
+import GameSessionsModal from './games/GameSessionsModal.vue'
 import {
   ArrowRight,
   Bell,
@@ -17,7 +20,7 @@ import { api, type MyFeedbackItem } from '../api/client'
 const SEEN_STORAGE_KEY = 'biliup_my_feedback_seen_v1'
 const TOASTED_STORAGE_KEY = 'biliup_my_feedback_toasted_v1'
 
-const router = useRouter()
+const { sessionModal, openGameSessions } = useGameSessions()
 
 const items = ref<MyFeedbackItem[]>([])
 const loading = ref(false)
@@ -56,6 +59,10 @@ const unreadHandledItems = computed(() =>
     (it) => it.status !== 'open' && seenMap.value[String(it.id)] !== versionKey(it)
   )
 )
+
+const feedbackTitle = computed(() => unreadHandledItems.value.length
+  ? `我的反馈，${unreadHandledItems.value.length} 条未读`
+  : `我的反馈，共 ${items.value.length} 条`)
 
 const newlyResolvedItems = computed(() =>
   items.value.filter(
@@ -98,7 +105,7 @@ function markAllHandledAsSeen() {
 async function fetchMyFeedback(silent = false) {
   if (!silent) loading.value = true
   try {
-    const res = await api.listMyFeedback()
+    const res = await api.listMyFeedback(silent)
     items.value = res.items || []
     if (!showModal.value && newlyResolvedItems.value.length > 0) {
       showToast.value = true
@@ -131,28 +138,7 @@ function goGame(gameId?: number) {
   showModal.value = false
   showToast.value = false
   markAllHandledAsSeen()
-  router.push(`/games/${gameId}`)
-}
-
-function categoryLabel(cat: string): string {
-  switch (cat) {
-    case 'too_early':
-      return '标早了'
-    case 'too_late':
-      return '标晚了'
-    case 'wrong_end':
-      return '结束不准'
-    case 'wrong_game':
-      return '游戏认错了'
-    case 'source_issue':
-      return '跳转/片源有误'
-    case 'wrong_time':
-      return '起止时间不准'
-    case 'split_session':
-      return '同场断播/合并'
-    default:
-      return '其他补充'
-  }
+  void openGameSessions(gameId)
 }
 
 function formatTime(iso?: string): string {
@@ -190,29 +176,19 @@ onUnmounted(() => {
   <button
     v-if="items.length > 0"
     type="button"
+    aria-label="我的反馈"
+    aria-haspopup="dialog"
+    :aria-expanded="showModal"
+    :title="feedbackTitle"
     @click="openModal"
-    class="relative px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 transition cursor-pointer"
+    class="inline-flex w-9 shrink-0 items-center justify-center rounded-lg border transition cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400"
     :class="
       unreadHandledItems.length > 0
-        ? 'border-emerald-500/45 bg-emerald-950/50 hover:bg-emerald-950/80 text-emerald-200'
-        : 'border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-300'
+        ? 'border-emerald-500/45 bg-emerald-950/50 hover:bg-emerald-950/80 text-emerald-400'
+        : 'border-slate-800 bg-slate-900 hover:bg-slate-800 text-slate-400'
     "
-    title="查看我提交的纠错反馈及站长处理进度"
   >
-    <Bell class="w-3.5 h-3.5" :class="unreadHandledItems.length > 0 ? 'text-emerald-400' : 'text-slate-400'" />
-    <span class="hidden sm:inline">我的反馈</span>
-    <span
-      v-if="unreadHandledItems.length > 0"
-      class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500 text-slate-950 leading-none"
-    >
-      {{ unreadHandledItems.length }}
-    </span>
-    <span
-      v-else
-      class="text-[10px] text-slate-500 font-mono"
-    >
-      {{ items.length }}
-    </span>
+    <Bell class="size-4" aria-hidden="true" />
   </button>
 
   <!-- 右下角非阻塞轻提示卡片：发现新的已修正反馈时自动浮出（每条仅提示一次） -->
@@ -281,10 +257,11 @@ onUnmounted(() => {
     </div>
 
     <!-- 「我的反馈回执」弹窗 -->
-    <div
+    <BaseModal
       v-if="showModal"
-      class="fixed inset-0 z-[90] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-      @click.self="showModal = false"
+      label="我的纠错反馈回执"
+      class="bg-black/70 backdrop-blur-sm"
+      @close="showModal = false"
     >
       <div class="w-full max-w-xl max-h-[85vh] flex flex-col rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl overflow-hidden">
         <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-3">
@@ -354,9 +331,7 @@ onUnmounted(() => {
                   <Clock class="w-3 h-3" /> 待站长核实
                 </span>
 
-                <span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
-                  {{ categoryLabel(fb.category) }}
-                </span>
+                <FeedbackBadge :category="fb.category" context="personal" />
                 <span v-if="fb.session_date" class="font-mono text-sky-300 text-[11px]">
                   {{ fb.session_date }}
                 </span>
@@ -414,7 +389,7 @@ onUnmounted(() => {
                   @click="goGame(fb.target_game_id)"
                   class="text-sky-400 hover:text-sky-300 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
                 >
-                  {{ fb.target_game_name ? `查看《${fb.target_game_name}》` : '查看游戏页' }}
+                  {{ fb.target_game_name ? `查看《${fb.target_game_name}》` : '查看场次' }}
                   <ArrowRight class="w-3 h-3" />
                 </button>
                 <RouterLink
@@ -430,6 +405,7 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-    </div>
+    </BaseModal>
   </Teleport>
+  <GameSessionsModal :request="sessionModal" @close="sessionModal = null" />
 </template>

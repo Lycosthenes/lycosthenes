@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '../ui/BaseModal.vue'
 import { computed, ref, watch } from 'vue'
 import {
   CheckCircle2,
@@ -112,10 +113,11 @@ function fmtDuration(sec?: number): string {
 
 <template>
   <Teleport to="body">
-    <div
+    <BaseModal
       v-if="open && target"
-      class="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4"
-      @click.self="emit('close')"
+      label="标题规则预览"
+      class="bg-slate-950/80 backdrop-blur-sm"
+      @close="emit('close')"
     >
       <div
         class="w-full max-w-4xl max-h-[88vh] rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl flex flex-col overflow-hidden"
@@ -344,6 +346,6 @@ function fmtDuration(sec?: number): string {
           </div>
         </div>
       </div>
-    </div>
+    </BaseModal>
   </Teleport>
 </template>

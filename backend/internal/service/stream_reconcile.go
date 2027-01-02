@@ -401,6 +401,26 @@ func (s *StreamSyncService) ReconcileStreams(ctx context.Context, opts Reconcile
 	return res, finishErr
 }
 
+// 同一版本的多个 BV 可能分别对应午场与晚场。只复查合计覆盖不足的版本。
+func shortRecordings(sess model.StreamSession, mismatchSec int) []model.Video {
+	videos := DailyRecordings(sess.Videos, sess.StreamDate)
+	if len(videos) < 2 {
+		return nil
+	}
+	durations := variantDurations(videos)
+	longest := 0
+	for _, seconds := range durations {
+		longest = max(longest, seconds)
+	}
+	var short []model.Video
+	for _, v := range videos {
+		if v.SyncStatus != model.VideoSyncLocked && longest-durations[recordingVariant(v)] >= mismatchSec {
+			short = append(short, v)
+		}
+	}
+	return short
+}
+
 // fixDurationMismatchAnomalies 定向自愈同场官方与第三方时长差超阈值的可疑未锁定视频（如历史直播中途截断快照）
 func (s *StreamSyncService) fixDurationMismatchAnomalies(
 	ctx context.Context,
@@ -416,7 +436,7 @@ func (s *StreamSyncService) fixDurationMismatchAnomalies(
 	}
 	cutoff := time.Now().In(cstLocation).AddDate(0, 0, -lookbackDays).Format("2006-01-02")
 	var sessions []model.StreamSession
-	if err := s.db.WithContext(ctx).Preload("Videos").
+	if err := s.db.WithContext(ctx).Preload("Videos.Parts", PreloadTimelineParts).
 		Where("stream_date >= ?", cutoff).
 		Order("stream_date DESC, id DESC").
 		Find(&sessions).Error; err != nil {
@@ -427,28 +447,10 @@ func (s *StreamSyncService) fixDurationMismatchAnomalies(
 	mismatchSec := mismatchMinutes * 60
 	var candidates []model.Video
 	for _, sess := range sessions {
-		if len(sess.Videos) < 2 {
-			continue
-		}
-		maxDur := 0
-		for _, v := range sess.Videos {
-			if v.Duration > maxDur {
-				maxDur = v.Duration
-			}
-		}
-		if maxDur < mismatchSec {
-			continue
-		}
-		for _, v := range sess.Videos {
-			if v.SyncStatus == model.VideoSyncLocked {
-				continue
-			}
-			// 仅对明显短于同场最长源的单个视频触发定向复查
-			if maxDur-v.Duration >= mismatchSec {
-				candidates = append(candidates, v)
-				if len(candidates) >= maxFixes {
-					break
-				}
+		for _, v := range shortRecordings(sess, mismatchSec) {
+			candidates = append(candidates, v)
+			if len(candidates) >= maxFixes {
+				break
 			}
 		}
 		if len(candidates) >= maxFixes {

@@ -28,6 +28,10 @@ func enrichVideoPartsOffset(v *model.Video) {
 }
 
 func enrichSessionSummary(sess *model.StreamSession, segCnt int64) {
+	summarizeSession(sess, segCnt, true)
+}
+
+func summarizeSession(sess *model.StreamSession, segCnt int64, enrichParts bool) {
 	sess.SegmentCnt = segCnt
 	maxEnd := 0
 	// 官方源排在前面（多段官方回放严格按播放时间先后升序排列：offset_sec -> 开播时刻 -> pub_date，避免晚开播的场次排到早开播前面）；
@@ -60,9 +64,14 @@ func enrichSessionSummary(sess *model.StreamSession, segCnt int64) {
 		return sess.Videos[i].ID < sess.Videos[j].ID
 	})
 	for i := range sess.Videos {
-		enrichVideoPartsOffset(&sess.Videos[i])
+		if enrichParts {
+			enrichVideoPartsOffset(&sess.Videos[i])
+		}
 		if sess.Videos[i].PartsCount == 0 && len(sess.Videos[i].Parts) > 0 {
 			sess.Videos[i].PartsCount = len(sess.Videos[i].Parts)
+		}
+		if service.IsCrossDayCompilation(sess.Videos[i], sess.StreamDate) {
+			continue
 		}
 		if sess.Videos[i].SourceType == model.SourceOfficial {
 			sess.HasOfficial = true
@@ -277,7 +286,13 @@ func normalizeDirectBiliCDN(raw string) string {
 
 const sessionsSnapshotTTL = 60 * time.Second
 
+type listedSession struct {
+	model.StreamSession
+	Report *replayReport `json:"report,omitempty"`
+}
+
 type cachedSessionItem struct {
+	report         replayReport
 	sess           model.StreamSession
 	searchHaystack string
 }
@@ -294,35 +309,11 @@ func (s *Server) buildSessionsSnapshot(db *gorm.DB) (*sessionsSnapshot, error) {
 		policy = s.syncSvc.GetPolicy()
 	}
 
-	// 列表页无需序列化全量 VideoPart 对象，改为只加载 Videos + 聚合 parts_count；
-	// 全量聚合结果缓存在内存中间快照中，翻页与关键字检索直接走 O(N) 内存切片（~1ms）
+	// 与详情页使用相同的有效分 P 和时长，快照中不保留分 P 及雪碧图。
 	var sessions []model.StreamSession
-	if err := db.Preload("Videos").Order("stream_date DESC, id DESC").Find(&sessions).Error; err != nil {
+	if err := db.Preload("Videos.Parts", service.PreloadTimelineParts).Order("stream_date DESC, id DESC").Find(&sessions).Error; err != nil {
 		return nil, err
 	}
-
-	type partCountRow struct {
-		VideoID uint
-		Cnt     int
-	}
-	var partRows []partCountRow
-	if err := db.Model(&model.VideoPart{}).Select("video_id, count(*) as cnt").Group("video_id").Scan(&partRows).Error; err != nil {
-		return nil, err
-	}
-	partCntMap := make(map[uint]int, len(partRows))
-	for _, r := range partRows {
-		partCntMap[r.VideoID] = r.Cnt
-	}
-	for i := range sessions {
-		for j := range sessions[i].Videos {
-			if pc := partCntMap[sessions[i].Videos[j].ID]; pc > 0 {
-				sessions[i].Videos[j].PartsCount = pc
-			} else {
-				sessions[i].Videos[j].PartsCount = 1
-			}
-		}
-	}
-
 	tags, err := service.LoadSessionTags(db, nil)
 	if err != nil {
 		return nil, err
@@ -332,7 +323,7 @@ func (s *Server) buildSessionsSnapshot(db *gorm.DB) (*sessionsSnapshot, error) {
 		return nil, err
 	}
 	var allGames []model.Game
-	if err := db.Select("id, type, name, name_en, aliases, color").Find(&allGames).Error; err != nil {
+	if err := db.Select("id, type, name, name_en, aliases, color, header_image").Find(&allGames).Error; err != nil {
 		return nil, err
 	}
 	gameByID := make(map[uint]model.Game, len(allGames))
@@ -350,8 +341,21 @@ func (s *Server) buildSessionsSnapshot(db *gorm.DB) (*sessionsSnapshot, error) {
 			continue
 		}
 		tag := tags[sess.ID]
-		enrichSessionSummary(sess, tag.Segments)
+		holes := make(map[string][][2]int)
+		for j := range sess.Videos {
+			v := &sess.Videos[j]
+			if gaps := replayNumbering(*v); len(gaps) > 0 {
+				holes[v.BVID] = gaps
+			}
+			service.EnrichVideoTimeline(v)
+			v.PartsCount = max(1, len(v.Parts))
+		}
+		summarizeSession(sess, tag.Segments, false)
 		sess.CompletenessStatus, sess.CompletenessDetail = service.ComputeSessionCompleteness(sess, now, policy)
+		report := compareReplays(sess, holes)
+		for j := range sess.Videos {
+			sess.Videos[j].Parts = nil
+		}
 		sess.AIJobStatus = status[sess.ID]
 		sess.AIDraftCount = tag.Pending
 
@@ -361,9 +365,10 @@ func (s *Server) buildSessionsSnapshot(db *gorm.DB) (*sessionsSnapshot, error) {
 			for _, gid := range gids {
 				if g, ok := gameByID[gid]; ok && g.Type != model.GameTypeCategory {
 					chips = append(chips, model.SessionGameChip{
-						ID:    g.ID,
-						Name:  g.Name,
-						Color: g.Color,
+						ID:          g.ID,
+						Name:        g.Name,
+						Color:       g.Color,
+						HeaderImage: g.HeaderImage,
 					})
 				}
 			}
@@ -391,6 +396,7 @@ func (s *Server) buildSessionsSnapshot(db *gorm.DB) (*sessionsSnapshot, error) {
 
 		items = append(items, cachedSessionItem{
 			sess:           *sess,
+			report:         report,
 			searchHaystack: sb.String(),
 		})
 	}
@@ -443,7 +449,14 @@ func (s *Server) handleListSessions(c *gin.Context) {
 		limit = min(limit, pageSize)
 	}
 	total := 0
-	outItems := make([]model.StreamSession, 0, limit)
+	withReport := c.Query("replay") == "1"
+	issue, variant := c.Query("issue"), c.Query("variant")
+	seconds, _ := strconv.Atoi(c.Query("min_gap"))
+	if seconds != 60 && seconds != 300 {
+		seconds = 1500
+	}
+	counts := make(map[string]int)
+	outItems := make([]listedSession, 0, limit)
 	for i := range snap.items {
 		it := &snap.items[i]
 		sess := &it.sess
@@ -480,8 +493,15 @@ func (s *Server) handleListSessions(c *gin.Context) {
 			continue
 		}
 
+		if withReport && !it.report.matches(issue, variant, seconds, counts) {
+			continue
+		}
 		if total >= start && len(outItems) < limit {
-			outItems = append(outItems, *sess)
+			row := listedSession{StreamSession: *sess}
+			if withReport {
+				row.Report = &it.report
+			}
+			outItems = append(outItems, row)
 		}
 		total++
 	}
@@ -493,6 +513,9 @@ func (s *Server) handleListSessions(c *gin.Context) {
 		"page":      page,
 		"page_size": pageSize,
 		"has_more":  hasMore,
+	}
+	if withReport {
+		payload["issue_counts"] = counts
 	}
 	if raw, err := marshalMonitored(c, payload); err == nil {
 		s.respCache.SetAndServeJSON(c, cacheKey, raw, 30*time.Second)

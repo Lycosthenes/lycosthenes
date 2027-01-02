@@ -289,7 +289,12 @@ func (s *Server) handleAdminPatchContributor(c *gin.Context) {
 	if req.Nickname != nil {
 		contrib.Nickname = strings.TrimSpace(*req.Nickname)
 	}
-	if req.TrustLevel != nil && *req.TrustLevel >= 0 && *req.TrustLevel <= 3 {
+	oldLevel, oldBan := contrib.TrustLevel, contrib.Shadowbanned
+	if req.TrustLevel != nil {
+		if *req.TrustLevel < model.TrustNewbie || *req.TrustLevel > model.TrustAdmin {
+			c.JSON(400, gin.H{"error": "信任等级必须在 0 至 4 之间"})
+			return
+		}
 		contrib.TrustLevel = *req.TrustLevel
 	}
 	if req.Reputation != nil {
@@ -298,11 +303,30 @@ func (s *Server) handleAdminPatchContributor(c *gin.Context) {
 	if req.Shadowbanned != nil {
 		contrib.Shadowbanned = *req.Shadowbanned
 	}
-	if err := s.db.Save(&contrib).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	changedAccess := contrib.TrustLevel != oldLevel || contrib.Shadowbanned != oldBan
+	actor := s.extractPublicUserID(c)
+	if actor == "" {
+		actor = "admin-token"
+	}
+	detail := fmt.Sprintf("trust=%d->%d rep=%d shadowbanned=%v->%v", oldLevel, contrib.TrustLevel, contrib.Reputation, oldBan, contrib.Shadowbanned)
+	err := s.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&contrib).Error; err != nil {
+			return err
+		}
+		if changedAccess && oldLevel >= model.TrustModerator {
+			if err := releaseModeratorTasks(tx, uid); err != nil {
+				return err
+			}
+		}
+		return tx.Create(&model.AuditLog{ActorID: actor, Action: "patch_contributor", TargetType: "contributor", TargetID: uid, Detail: detail}).Error
+	})
+	if err != nil {
+		c.JSON(500, gin.H{"error": "权限更新未保存，请重试"})
 		return
 	}
-	s.writeAuditLog(c, "patch_contributor", "contributor", uid, fmt.Sprintf("trust=%d rep=%d shadowbanned=%v", contrib.TrustLevel, contrib.Reputation, contrib.Shadowbanned))
+	if changedAccess {
+		s.revokeModeration(uid)
+	}
 	c.JSON(http.StatusOK, contrib)
 }
 
@@ -320,6 +344,11 @@ func (s *Server) handleAdminNukeContributor(c *gin.Context) {
 	var hiddenVotes int64
 
 	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if contrib.TrustLevel >= model.TrustModerator {
+			if err := releaseModeratorTasks(tx, uid); err != nil {
+				return err
+			}
+		}
 		contrib.Shadowbanned = true
 		contrib.TrustLevel = model.TrustNewbie
 		if err := tx.Save(&contrib).Error; err != nil {
@@ -361,6 +390,7 @@ func (s *Server) handleAdminNukeContributor(c *gin.Context) {
 	for sid := range affectedSessions {
 		s.consensus.InvalidateSession(sid)
 	}
+	s.revokeModeration(uid)
 	s.writeAuditLog(c, "nuke_contributor", "contributor", uid, fmt.Sprintf("shadowbanned=true hidden_segs=%d hidden_votes=%d", hiddenSegs, hiddenVotes))
 	c.JSON(http.StatusOK, gin.H{
 		"ok":           true,
@@ -524,21 +554,21 @@ func (s *Server) handleAdminRecomputeSessionOffsets(c *gin.Context) {
 		return
 	}
 	var vids []model.Video
-	s.db.Preload("Parts", func(db *gorm.DB) *gorm.DB {
-		return db.Order("page ASC")
-	}).Where("session_id = ?", sess.ID).Find(&vids)
-
-	updates := service.RecomputeMultiOfficialOffsets(vids)
-	if len(updates) == 0 {
-		updates = service.RecomputeMultiThirdPartyOffsets(vids)
+	if queryFailed(c, s.db.Preload("Parts", service.PreloadTimelineParts).Where("session_id = ?", sess.ID).Find(&vids).Error) {
+		return
 	}
+	updates := service.SessionOffsetChanges(vids)
 	updatedList := make([]gin.H, 0, len(updates))
 	vidByID := make(map[uint]model.Video, len(vids))
 	for _, v := range vids {
 		vidByID[v.ID] = v
 	}
 	for vidID, newOff := range updates {
-		if err := s.db.Model(&model.Video{}).Where("id = ?", vidID).Update("offset_sec", newOff).Error; err == nil {
+		res := s.db.Model(&model.Video{}).Where("id = ? AND session_id = ? AND offset_sec = ? AND (sync_status IS NULL OR sync_status <> ?)", vidID, sess.ID, vidByID[vidID].OffsetSec, model.VideoSyncLocked).Update("offset_sec", newOff)
+		if queryFailed(c, res.Error) {
+			return
+		}
+		if res.RowsAffected == 1 {
 			v := vidByID[vidID]
 			updatedList = append(updatedList, gin.H{
 				"bvid":       v.BVID,

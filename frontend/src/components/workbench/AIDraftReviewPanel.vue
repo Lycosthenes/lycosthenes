@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import LoadingButton from '../ui/LoadingButton.vue'
 import { Bot, Check, CheckCheck, Loader2, Wand2, X } from 'lucide-vue-next'
 import type { AIAnalysisJob, AIDraftSegment, AIStatusInfo } from '../../api/client'
+import { confidenceBadgeClass, isDraftUnconfirmed } from '../../composables/workbench/timelineComposer'
 import { formatTimestamp } from '../../utils/format'
 
 const props = defineProps<{
@@ -21,19 +23,6 @@ const emit = defineEmits<{
   (e: 'rerun-ai'): void
   (e: 'close'): void
 }>()
-
-function isDraftUnconfirmed(d: AIDraftSegment): boolean {
-  if (d.matched_game_id && d.matched_game_id > 0) return false
-  if (d.match_source === 'unconfirmed') return true
-  const nm = (d.suggested_name || d.game_name || '').toLowerCase()
-  return nm.includes('待确认') || nm.startsWith('未知游戏') || nm.startsWith('未知片段')
-}
-
-function confidenceBadgeClass(conf: number): string {
-  if (conf >= 80) return 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-  if (conf >= 60) return 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-  return 'bg-rose-500/15 border-rose-500/40 text-rose-300'
-}
 </script>
 
 <template>
@@ -51,16 +40,16 @@ function confidenceBadgeClass(conf: number): string {
 
       <div class="flex flex-wrap items-center gap-2">
         <template v-if="props.adminEnabled">
-          <button
+          <LoadingButton
             v-if="props.pendingDrafts.length > 0"
             @click="emit('adopt')"
-            :disabled="props.adoptingAI"
-            class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
+            :loading="props.adoptingAI"
+            :icon="CheckCheck"
+            loading-text="入库中..."
+            class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white gap-1.5"
           >
-            <Loader2 v-if="props.adoptingAI" class="w-3.5 h-3.5 animate-spin" />
-            <CheckCheck v-else class="w-3.5 h-3.5" />
-            <span>{{ props.adoptingAI ? '入库中...' : `采纳全部 (${props.pendingDrafts.length})` }}</span>
-          </button>
+            采纳全部 ({{ props.pendingDrafts.length }})
+          </LoadingButton>
 
           <button
             v-if="

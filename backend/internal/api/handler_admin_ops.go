@@ -862,6 +862,9 @@ func (s *Server) handleAdminRevertClaim(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true, "already_reverted": true})
 		return
 	}
+	if req.ShadowbanUser && claim.SubmitterID != "" {
+		s.revokeModeration(claim.SubmitterID)
+	}
 	s.consensus.InvalidateSession(claim.SessionID)
 	s.writeAuditLog(c, "revert_claim", "claim", strconv.FormatUint(id64, 10), fmt.Sprintf("session=%d draft=%s shadowban=%v", claim.SessionID, claim.DraftID, req.ShadowbanUser))
 	c.JSON(http.StatusOK, gin.H{"ok": true, "claim": claim})

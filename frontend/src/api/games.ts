@@ -4,10 +4,12 @@ import type { VideoJumpSource } from './sessions'
 import type { PublicFeedbackItem } from './collab'
 
 export interface GameChildBrief {
+  platforms?: string
+  aliases?: string
   id: number
   name: string
   name_en?: string
-  sub_kind?: 'modpack' | 'spinoff' | 'event' | string
+  sub_kind?: string
   header_image?: string
   color: string
   total_duration_sec: number
@@ -84,12 +86,26 @@ export interface AnnualReportData {
   marathons: ReportMarathonItem[]
 }
 
+export interface GameSource {
+  source: string
+  external_id: string
+  match_method: string
+  verified: boolean
+  last_synced_at?: string
+}
+
 export interface GameItem {
+  sources?: GameSource[]
+  channels?: string[]
+  entity_type?: string
+  locked_fields?: string
+  catalog_key?: string
+  modrinth_id?: string
   id: number
   type: 'steam' | 'non_steam' | 'category'
   parent_id?: number
   parent?: GameItem
-  sub_kind?: 'modpack' | 'spinoff' | 'event' | string
+  sub_kind?: string
   quick_tags?: string
   platforms?: string
   steam_appid?: number
@@ -189,8 +205,26 @@ export interface RandomGameDeckResponse {
   items: RandomClipDeckItem[]
 }
 
+interface GameDetailResponse {
+  game: GameItem
+  redirected_from?: number
+  children: GameChildBrief[]
+  sub_tags: Array<{ tag: string; count: number }>
+  appearances: GameAppearance[]
+}
+
+interface GameSearchResult {
+  local: GameItem[]
+  parents: GameItem[]
+  recent_ids?: number[]
+  steam: SteamCandidate[]
+  bangumi: BangumiCandidate[]
+  modrinth: ModrinthCandidate[]
+  degraded_sources?: string[]
+}
+
 export const gamesApi = {
-  peekGamesCatalogCache: () => peekCache<{ items: GameItem[] }>('games:', 'local', 30 * 60_000),
+  peekGamesCatalogCache: () => peekCache<{ items: GameItem[] }>('games:catalog4:', 'local', 30 * 60_000),
 
   listGames: (
     params?: { q?: string; genre?: string; platform?: string; only_played?: boolean },
@@ -202,7 +236,7 @@ export const gamesApi = {
     if (params?.platform) sp.set('platform', params.platform)
     if (params?.only_played) sp.set('only_played', 'true')
     const qs = sp.toString()
-    const key = `games:${qs}`
+    const key = `games:catalog4:${qs}`
     if (options?.signal) {
       if (!options.force) {
         const hit = peekCache<{ items: GameItem[] }>(key, 'local', 3 * 60_000)
@@ -225,22 +259,17 @@ export const gamesApi = {
   },
 
   peekGameDetailCache: (id: number) =>
-    peekCache<{
-      game: GameItem
-      children: GameChildBrief[]
-      sub_tags: Array<{ tag: string; count: number }>
-      appearances: GameAppearance[]
-    }>(`game_detail:${id}`, 'memory', 15 * 60_000),
+    peekCache<GameDetailResponse>(`game_detail:${id}`, 'memory', 15 * 60_000),
 
   peekAnnualReportCache: () =>
-    peekCache<AnnualReportData>('annual_report:v1', 'local', 30 * 60_000),
+    peekCache<AnnualReportData>('annual_report:v2', 'local', 30 * 60_000),
 
   getAnnualReport: (options?: {
     force?: boolean
     onRevalidated?: (data: AnnualReportData) => void
   }) =>
     cachedFetch<AnnualReportData>({
-      key: 'annual_report:v1',
+      key: 'annual_report:v2',
       storage: 'local',
       ttlMs: 2 * 60_000,
       maxStaleMs: 30 * 60_000,
@@ -252,28 +281,19 @@ export const gamesApi = {
   getGameDetail: (
     id: number,
     options?: {
+      prefetch?: boolean
       force?: boolean
-      onRevalidated?: (data: {
-        game: GameItem
-        children: GameChildBrief[]
-        sub_tags: Array<{ tag: string; count: number }>
-        appearances: GameAppearance[]
-      }) => void
+      onRevalidated?: (data: GameDetailResponse) => void
     }
   ) =>
-    cachedFetch<{
-      game: GameItem
-      children: GameChildBrief[]
-      sub_tags: Array<{ tag: string; count: number }>
-      appearances: GameAppearance[]
-    }>({
+    cachedFetch<GameDetailResponse>({
       key: `game_detail:${id}`,
       storage: 'memory',
       ttlMs: 2 * 60_000,
       maxStaleMs: 15 * 60_000,
       force: options?.force,
       onRevalidated: options?.onRevalidated,
-      fetcher: () => request(`/api/v1/games/${id}`),
+      fetcher: () => request(`/api/v1/games/${id}`, options?.prefetch ? { headers: { 'X-Lyco-Purpose': 'prefetch' } } : undefined),
     }),
 
   searchGamesForTagging: (
@@ -282,7 +302,7 @@ export const gamesApi = {
     parentId?: number,
     platform?: string,
     includeExternal = true,
-    options?: { limit?: number; signal?: AbortSignal }
+    options?: { limit?: number; fullCatalog?: boolean; signal?: AbortSignal }
   ) => {
     const sp = new URLSearchParams()
     sp.set('q', q)
@@ -291,28 +311,15 @@ export const gamesApi = {
     if (parentId) sp.set('parent_id', String(parentId))
     if (platform) sp.set('platform', platform)
     if (options?.limit) sp.set('limit', String(options.limit))
+    if (options?.fullCatalog) sp.set('full_catalog', 'true')
     const qs = sp.toString()
-    const key = `game_search:${qs}`
-    const cached = peekCache<{
-      local: GameItem[]
-      parents: GameItem[]
-      recent_ids?: number[]
-      steam: SteamCandidate[]
-      bangumi: BangumiCandidate[]
-      modrinth: ModrinthCandidate[]
-    }>(key, 'session', 10 * 60_000)
+    const key = `game_search:catalog4:${qs}`
+    const cached = peekCache<GameSearchResult>(key, 'session', 10 * 60_000)
     if (cached) {
       return Promise.resolve(cached)
     }
-    return request<{
-      local: GameItem[]
-      parents: GameItem[]
-      recent_ids?: number[]
-      steam: SteamCandidate[]
-      bangumi: BangumiCandidate[]
-      modrinth: ModrinthCandidate[]
-    }>(`/api/v1/games/search?${qs}`, { signal: options?.signal }).then((res) => {
-      if (q.trim().length > 0 || (res.local && res.local.length > 0)) {
+    return request<GameSearchResult>(`/api/v1/games/search?${qs}`, { signal: options?.signal }).then((res) => {
+      if (!res.degraded_sources?.length && (q.trim() || res.local?.length)) {
         setCacheValue(key, res, 'session')
       }
       return res
@@ -337,6 +344,7 @@ export const gamesApi = {
     }),
 
   createCustomGame: (payload: {
+    modrinth_id?: string
     name: string
     name_en?: string
     aliases?: string
@@ -346,7 +354,7 @@ export const gamesApi = {
     release_date?: string
     header_image?: string
     parent_id?: number
-    sub_kind?: 'modpack' | 'spinoff' | 'event' | string
+    sub_kind?: string
     quick_tags?: string
     color?: string
   }) =>
@@ -365,11 +373,11 @@ export const gamesApi = {
   },
 
   // 🃏 分桶随机盲盒牌堆（走 CDN 边缘缓存，一次发 16 张互不重复游戏的切片，前端洗牌 0ms 连抽）
-  getRandomGameDeck: (mode: RandomClipMode = 'all', bucket?: number) => {
+  getRandomGameDeck: (mode: RandomClipMode = 'all', bucket?: number, prefetch = false) => {
     const sp = new URLSearchParams()
     sp.set('mode', mode)
     const b = typeof bucket === 'number' ? bucket : Math.floor(Math.random() * 32)
     sp.set('bucket', String(b))
-    return request<RandomGameDeckResponse>(`/api/v1/games/random-deck?${sp.toString()}`)
+    return request<RandomGameDeckResponse>(`/api/v1/games/random-deck?${sp.toString()}`, prefetch ? { headers: { 'X-Lyco-Purpose': 'prefetch' } } : undefined)
   },
 }

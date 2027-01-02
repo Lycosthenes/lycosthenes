@@ -1,3 +1,4 @@
+import type { ReplayCounts, ReplayFilters, ReplayReport } from './replay'
 import { cachedFetch, idbDelete, idbGet, idbSet } from '../lib/clientCache'
 import { request, TIMELINE_IDB_TTL_MS } from './http'
 
@@ -93,12 +94,14 @@ export interface VideoItem {
 }
 
 export interface SessionGameBadge {
+  header_image?: string
   id: number
   name: string
   color: string
 }
 
 export interface StreamSession {
+  report?: ReplayReport
   id: number
   stream_date: string
   title: string
@@ -286,12 +289,21 @@ export interface VideoJumpSource {
   jump_url: string
 }
 
+export interface SessionPage {
+  items: StreamSession[]
+  total?: number
+  page?: number
+  page_size?: number
+  has_more?: boolean
+  issue_counts?: ReplayCounts
+}
+
 export const sessionsApi = {
   listSessions: (
-    params?: { q?: string; mode?: string; tag_status?: string; completeness?: string; page?: number; page_size?: number },
+    params?: { replay?: ReplayFilters; q?: string; mode?: string; tag_status?: string; completeness?: string; page?: number; page_size?: number },
     options?: {
       force?: boolean
-      onRevalidated?: (data: { items: StreamSession[]; total?: number; page?: number; page_size?: number; has_more?: boolean }) => void
+      onRevalidated?: (data: SessionPage) => void
     }
   ) => {
     const sp = new URLSearchParams()
@@ -299,16 +311,17 @@ export const sessionsApi = {
     if (params?.mode) sp.set('mode', params.mode)
     if (params?.tag_status) sp.set('tag_status', params.tag_status)
     if (params?.completeness) sp.set('completeness', params.completeness)
+    if (params?.replay) {
+      const { issue, variant, seconds } = params.replay
+      sp.set('replay', '1')
+      if (issue) sp.set('issue', issue)
+      if (variant) sp.set('variant', variant)
+      sp.set('min_gap', String(seconds))
+    }
     if (params?.page) sp.set('page', String(params.page))
     if (params?.page_size) sp.set('page_size', String(params.page_size))
     const qs = sp.toString()
-    return cachedFetch<{
-      items: StreamSession[]
-      total?: number
-      page?: number
-      page_size?: number
-      has_more?: boolean
-    }>({
+    return cachedFetch<SessionPage>({
       key: `sessions:${qs}`,
       storage: 'session',
       ttlMs: 60_000,
@@ -373,7 +386,7 @@ export const sessionsApi = {
       body: JSON.stringify(payload || {}),
     }),
 
-  getSyncStatus: () => request<SyncStatus>('/api/v1/sync/status'),
+  getSyncStatus: () => request<SyncStatus>('/api/v1/sync/status', { headers: { 'X-Lyco-Purpose': 'poll' } }),
 
   syncDualAccounts: (payload?: {
     mode?: 'latest' | 'older' | 'catchup_backup'

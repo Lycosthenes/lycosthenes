@@ -3,9 +3,8 @@ import { computed } from 'vue'
 import { Check, Flag, Sparkles } from 'lucide-vue-next'
 import type { GameAppearance } from '../../api/client'
 import { workbenchRouteForNode, type PlaybackSource, type SessionTimelineNode } from '../../composables/games/gameTimeline'
-import { isMobileDevice } from '../../utils/biliLink'
 import { formatHours, formatTimestamp } from '../../utils/format'
-import type { ExactWatchProgress, SourcePreference } from '../../utils/watchHistory'
+import type { ExactWatchProgress } from '../../utils/watchHistory'
 import AppearanceFeedbackPanel from './AppearanceFeedbackPanel.vue'
 import GamePlaybackSources from './GamePlaybackSources.vue'
 
@@ -18,7 +17,6 @@ const props = defineProps<{
   watchedUuidSet: Set<string>
   lastUuid?: string
   effectiveExact: ExactWatchProgress | null
-  preferredSource: SourcePreference
   feedbackOpen: boolean
 }>()
 
@@ -29,7 +27,6 @@ const emit = defineEmits<{
   play: [appearance: GameAppearance, source: PlaybackSource]
 }>()
 
-const isMobile = isMobileDevice()
 const isAnchor = computed(() => Boolean(
   props.lastUuid && props.node.segments.some((seg) => seg.segment_uuid === props.lastUuid)
 ))
@@ -48,12 +45,9 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
 </script>
 
 <template>
-  <div
-    class="grid items-stretch"
-    :class="isMobile ? 'grid-cols-[18px_minmax(0,1fr)] gap-x-2' : 'grid-cols-[72px_24px_minmax(0,1fr)] gap-x-2'"
-  >
+  <div class="grid grid-cols-[72px_24px_minmax(0,1fr)] items-stretch gap-x-2">
     <!-- 桌面左侧日期刻度 -->
-    <div v-if="!isMobile" class="text-right pt-3 pr-1 font-mono select-none">
+    <div class="text-right pt-3 pr-1 font-mono select-none">
       <div
         class="text-xs font-bold leading-tight"
         :class="
@@ -112,14 +106,14 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
       <div class="flex flex-wrap items-center justify-between gap-1.5">
         <div class="flex flex-wrap items-center gap-1.5 min-w-0">
           <span
-            v-if="isMobile || showDate"
+            v-if="showDate"
             class="font-mono text-[11px] font-bold px-1.5 py-0.5 rounded bg-slate-800/90"
             :class="isAnchor ? 'text-sky-300' : 'text-slate-400'"
           >
             #{{ node.epNo }}
           </span>
           <span
-            v-if="isMobile || showDate"
+            v-if="showDate"
             class="font-mono text-xs font-bold"
             :class="watchState === 'watched' && !isAnchor ? 'text-slate-400' : 'text-slate-100'"
           >
@@ -197,9 +191,8 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
           <button
             type="button"
             @click="emit('toggle-watched', node)"
-            class="px-2 rounded-md text-[11px] inline-flex items-center gap-1 transition cursor-pointer border"
+            class="h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 transition cursor-pointer border"
             :class="[
-              isMobile ? 'h-7' : 'h-6',
               watchState === 'watched'
                 ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300 font-semibold'
                 : watchState === 'watching'
@@ -227,8 +220,7 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
           <button
             type="button"
             @click="emit('mark-earlier', node)"
-            class="px-1.5 rounded-md text-[11px] text-slate-500 hover:text-sky-200 hover:bg-slate-800/80 transition cursor-pointer"
-            :class="isMobile ? 'h-7' : 'h-6'"
+            class="h-6 px-1.5 rounded-md text-[11px] text-slate-500 hover:text-sky-200 hover:bg-slate-800/80 transition cursor-pointer"
             :title="`将 #1 ~ #${node.epNo} 全部标为已看（补档一键追进度）`"
           >
             已看至此
@@ -237,9 +229,8 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
           <button
             type="button"
             @click="emit('toggle-feedback', node.key)"
-            class="px-1.5 rounded-md text-[11px] inline-flex items-center gap-0.5 transition cursor-pointer border"
+            class="h-6 px-1.5 rounded-md text-[11px] inline-flex items-center gap-0.5 transition cursor-pointer border"
             :class="[
-              isMobile ? 'h-7' : 'h-6',
               openFeedbackCount > 0
                 ? 'bg-amber-500/15 border-amber-500/35 text-amber-200 font-semibold'
                 : 'border-transparent text-slate-500 hover:text-amber-200 hover:bg-slate-800/80',
@@ -251,7 +242,7 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
           </button>
 
           <RouterLink
-            v-if="node.segments[0]?.primary_bvid && !isMobile"
+            v-if="node.segments[0]?.primary_bvid"
             :to="workbenchRouteForNode(node)"
             class="hidden md:inline-flex items-center h-6 px-1.5 rounded-md text-[11px] text-slate-500 hover:text-sky-400 hover:bg-slate-800/70 transition"
             :title="openFeedbackCount > 0 ? '带着纠错上下文直达工作台对应片段' : '直达工作台对应片段'"
@@ -264,7 +255,6 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
       <GamePlaybackSources
         v-if="node.segments.length === 1"
         :appearance="node.segments[0]"
-        :preferred-source="preferredSource"
         :exact="isAnchor ? effectiveExact : null"
         @play="onPlaySource"
       />
@@ -316,7 +306,6 @@ function onPlaySource(appearance: GameAppearance, source: PlaybackSource) {
           <GamePlaybackSources
             compact
             :appearance="seg"
-            :preferred-source="preferredSource"
             :exact="lastUuid === seg.segment_uuid ? effectiveExact : null"
             @play="onPlaySource"
           />

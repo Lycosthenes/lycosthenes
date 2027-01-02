@@ -141,7 +141,9 @@ func (c *Client) lookupBangumiEnglishTitles(ctx context.Context, cnTerm string) 
 		return nil
 	}
 	defer resp.Body.Close()
-
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 	if err != nil {
 		return nil
@@ -179,17 +181,24 @@ func (c *Client) lookupBangumiEnglishTitles(ctx context.Context, cnTerm string) 
 // SearchBangumiGames 从 Bangumi v0 开放游戏库检索多平台主机/掌机/非 Steam 游戏（支持 Switch / PSV / Xbox / PS5 / PS4 / PSP / 3DS / GBA / 手游）
 // 当 term 为空但指定了 platformFilter 时，自动按热度返回该平台热门游戏库供直接浏览选标！
 func (c *Client) SearchBangumiGames(ctx context.Context, term, platformFilter string) []BangumiGameCandidate {
+	items, _ := c.SearchBangumiGamesWithStatus(ctx, term, platformFilter)
+	return items
+}
+
+// SearchBangumiGamesWithStatus reports whether all queries completed. Helpers
+// return nil on failure and a non-nil empty slice for a successful miss.
+func (c *Client) SearchBangumiGamesWithStatus(ctx context.Context, term, platformFilter string) ([]BangumiGameCandidate, bool) {
 	term = strings.TrimSpace(term)
 	platformFilter = strings.TrimSpace(platformFilter)
 	metaTags := platformFilterToBgmMetaTags(platformFilter)
 
 	if term == "" && len(metaTags) == 0 {
-		return nil
+		return nil, true
 	}
 
 	cacheKey := strings.ToLower(platformFilter) + "::" + strings.ToLower(term)
 	if items, ok := c.bgmCache.Get(cacheKey); ok {
-		return items
+		return items, true
 	}
 
 	limit := 8
@@ -197,6 +206,7 @@ func (c *Client) SearchBangumiGames(ctx context.Context, term, platformFilter st
 		limit = 12
 	}
 
+	complete := true
 	var out []BangumiGameCandidate
 	if len(metaTags) <= 1 {
 		var singleTag []string
@@ -204,6 +214,7 @@ func (c *Client) SearchBangumiGames(ctx context.Context, term, platformFilter st
 			singleTag = metaTags
 		}
 		out = c.queryBangumiV0(ctx, term, singleTag, limit)
+		complete = out != nil
 	} else {
 		// 如 Xbox (XSX + XboxOne) 或 任天堂掌机 (3DS + NDS + GBA)，并行查多个子平台并按 BangumiID 去重合并
 		var mu sync.Mutex
@@ -220,6 +231,7 @@ func (c *Client) SearchBangumiGames(ctx context.Context, term, platformFilter st
 				defer wg.Done()
 				res := c.queryBangumiV0(ctx, term, []string{mt}, perLimit)
 				mu.Lock()
+				complete = complete && res != nil
 				buckets[i] = res
 				mu.Unlock()
 			}()
@@ -247,16 +259,17 @@ func (c *Client) SearchBangumiGames(ctx context.Context, term, platformFilter st
 	// 若 v0 无结果且有关键词（未指定严格主机平台过滤），回退旧版 Bangumi 搜索兜底
 	if len(out) == 0 && term != "" && len(metaTags) == 0 {
 		out = c.searchBangumiLegacy(ctx, term)
+		complete = complete && out != nil
 	}
 
-	if len(out) > 0 {
+	if complete && len(out) > 0 {
 		ttl := 3 * time.Minute
 		if term == "" {
 			ttl = 15 * time.Minute
 		}
 		c.bgmCache.Set(cacheKey, out, ttl)
 	}
-	return out
+	return out, complete
 }
 
 func (c *Client) queryBangumiV0(ctx context.Context, term string, metaTags []string, limit int) []BangumiGameCandidate {
@@ -325,6 +338,10 @@ func (c *Client) queryBangumiV0(ctx context.Context, term string, metaTags []str
 		return nil
 	}
 
+	if parsed.Data == nil {
+		observability.MarkProviderError(resp)
+		return nil
+	}
 	out := make([]BangumiGameCandidate, 0, len(parsed.Data))
 	for _, it := range parsed.Data {
 		display := strings.TrimSpace(it.NameCN)
@@ -562,7 +579,9 @@ func (c *Client) searchBangumiLegacy(ctx context.Context, term string) []Bangumi
 		return nil
 	}
 	defer resp.Body.Close()
-
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 	if err != nil {
 		return nil

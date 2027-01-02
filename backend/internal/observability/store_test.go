@@ -24,7 +24,7 @@ func newHistoryDB(t *testing.T) *gorm.DB {
 	}
 	conn.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = conn.Close() })
-	if err := db.AutoMigrate(&HTTPBucket{}, &HTTPException{}, &VisitEvent{}); err != nil {
+	if err := db.AutoMigrate(&HTTPBucket{}, &HTTPException{}, &VisitEvent{}, &VisitDaily{}); err != nil {
 		t.Fatal(err)
 	}
 	return db

@@ -469,9 +469,6 @@ func (a *AIAutoTagService) PrepareContactSheets(
 	}
 	for i := range analysisVideos {
 		EnrichVideoTimeline(&analysisVideos[i])
-		sort.Slice(analysisVideos[i].Parts, func(aIdx, bIdx int) bool {
-			return analysisVideos[i].Parts[aIdx].Page < analysisVideos[i].Parts[bIdx].Page
-		})
 	}
 	targetVideo := analysisVideos[0]
 

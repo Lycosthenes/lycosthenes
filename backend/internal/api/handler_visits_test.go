@@ -148,6 +148,69 @@ func TestVisitReportAndAdminOverview(t *testing.T) {
 	}
 }
 
+func TestManagementTrafficExcludedFromAudience(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, peer string
+		listener         observability.Listener
+		viewer           bool
+	}{
+		{"dedicated", "admin.example.test", "127.0.0.1:5000", observability.ListenerAdmin, false},
+		{"direct IPv4", "127.0.0.1:8080", "127.0.0.1:5000", observability.ListenerPublic, false},
+		{"direct IPv6", "[::1]:8080", "[::1]:5000", observability.ListenerPublic, false},
+		{"local name", "Localhost.", "[::1]:5000", observability.ListenerShared, false},
+		{"tunnel", "viewer.example.test", "127.0.0.1:5000", observability.ListenerPublic, true},
+		{"shared tunnel", "viewer.example.test", "[::1]:5000", observability.ListenerShared, true},
+		{"remote local host header", "127.0.0.1", "192.0.2.1:5000", observability.ListenerPublic, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := visitTestServer(t)
+			if tc.listener == observability.ListenerShared {
+				s.cfg.AdminPort = ""
+			}
+			router := s.RouterWithMode(tc.listener != observability.ListenerPublic)
+			admin := s.RouterWithMode(true)
+			send := func(method, path, body string, status int) {
+				t.Helper()
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req.Host, req.RemoteAddr = tc.host, tc.peer
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Lyco-Client", "web")
+				req.Header.Set("X-Private-User-ID", "private-secret-example")
+				req.Header.Set("X-Forwarded-For", "127.0.0.1")
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, req)
+				if w.Code != status || (status == 204 && (w.Body.Len() != 0 || w.Header().Get("Cache-Control") != "private, no-store")) {
+					t.Fatalf("%s: %d %v", path, w.Code, w.Header())
+				}
+			}
+			want, prefStatus := 0, 204
+			if tc.viewer {
+				want, prefStatus = 1, 200
+			}
+			send("GET", "/api/v1/sessions", "", 200)
+			send("POST", testVisitPath, testGameVisit, 204)
+			send("POST", "/api/v1/telemetry/ui-preference", `{"client_id":"unique-client","choice":"rail","device":"desktop"}`, prefStatus)
+			for _, table := range []any{&observability.VisitEvent{}, &observability.VisitDaily{}, &model.UIPreferenceStat{}} {
+				var n int64
+				if err := s.db.Model(table).Count(&n).Error; err != nil || n != int64(want) {
+					t.Fatalf("%T: got %d, want %d, err %v", table, n, want, err)
+				}
+			}
+			for path, count := range map[string]int{"requests": want, "requests?traffic=telemetry": 2 * want, "requests?traffic=admin": 3 * (1 - want)} {
+				page := monitorRead[observability.Page[observability.RequestRecord]](t, admin, path)
+				if len(page.Items) != count {
+					t.Fatalf("%s: got %d, want %d", path, len(page.Items), count)
+				}
+				for _, record := range page.Items {
+					if record.Listener != tc.listener || (!tc.viewer && record.ClientTag != "") {
+						t.Fatalf("unexpected record: %+v", record)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestVisitMonitorIsolation(t *testing.T) {
 	s := monitoringServer(t)
 	public, admin := s.RouterWithMode(false), s.RouterWithMode(true)
@@ -226,9 +289,15 @@ func TestVisitRejectsInvalidEvents(t *testing.T) {
 
 func TestVisitRateLimitIsIndependent(t *testing.T) {
 	s := visitTestServer(t)
+	s.monitor = nil // 过滤不依赖监控采集器。
 	s.visitLimiter = newIPRateLimiter(1, time.Minute)
 	s.limiter = newIPRateLimiter(1, time.Minute)
-	public := s.RouterWithMode(false)
+	public, admin := s.RouterWithMode(false), s.RouterWithMode(true)
+	// 与下方观众请求使用相同的对端地址，管理端上报不占用任一配额。
+	postVisit(t, admin, testGameVisit, nil, 204)
+	if w := monitorHTTP(admin, "POST", "/api/v1/telemetry/ui-preference", "", false); w.Code != 204 {
+		t.Fatalf("management preference: %d", w.Code)
+	}
 	postVisit(t, public, testGameVisit, map[string]string{"DNT": "1"}, 204)
 	postVisit(t, public, testGameVisit, map[string]string{"Sec-GPC": "1"}, 204)
 	postVisit(t, public, testGameVisit, nil, 204)

@@ -25,7 +25,7 @@ import (
 
 // StandardGamePlatforms 与 StandardGameGenres 定义后台推荐的标准词表（兼容自定义输入，仅做同义词归一与脏词清洗）
 var StandardGamePlatforms = []string{
-	"Steam", "PC", "Switch", "Switch 2", "PS5", "PS4", "PS3", "Xbox", "PSP", "PSV", "3DS", "NDS", "GBA", "手游",
+	"PC", "Web", "Android", "iOS", "Switch", "Switch 2", "PS5", "PS4", "PS3", "Xbox", "PSP", "PSV", "3DS", "NDS", "GBA", "手游",
 }
 
 var StandardGameGenres = []string{
@@ -249,20 +249,20 @@ func (s *Server) collectAdminGameUsage(games []model.Game) (map[uint]*gameUsageA
 }
 
 type adminGameSummary struct {
-	Total             int `json:"total"`
-	Steam             int `json:"steam"`
-	NonSteam          int `json:"non_steam"`
-	Category          int `json:"category"`
-	NoCover           int `json:"no_cover"`
-	PortraitOrLowRes  int `json:"portrait_or_low_res"`
-	MissingPlatforms  int `json:"missing_platforms"`
-	MissingGenres     int `json:"missing_genres"`
-	MissingRelease    int `json:"missing_release"`
-	MissingNameEN     int `json:"missing_name_en"`
-	MissingExtID      int `json:"missing_ext_id"`
-	EnglishOnlyName   int `json:"english_only_name"`
-	Orphans           int `json:"orphans"`
-	HasParent         int `json:"has_parent"`
+	Total            int `json:"total"`
+	Steam            int `json:"steam"`
+	NonSteam         int `json:"non_steam"`
+	Category         int `json:"category"`
+	NoCover          int `json:"no_cover"`
+	PortraitOrLowRes int `json:"portrait_or_low_res"`
+	MissingPlatforms int `json:"missing_platforms"`
+	MissingGenres    int `json:"missing_genres"`
+	MissingRelease   int `json:"missing_release"`
+	MissingNameEN    int `json:"missing_name_en"`
+	MissingExtID     int `json:"missing_ext_id"`
+	EnglishOnlyName  int `json:"english_only_name"`
+	Orphans          int `json:"orphans"`
+	HasParent        int `json:"has_parent"`
 }
 
 type adminGameRow struct {
@@ -298,7 +298,7 @@ func computeGameMissingFlags(g model.Game, cm CoverMeta) []string {
 	if strings.TrimSpace(g.NameEN) == "" {
 		flags = append(flags, "no_name_en")
 	}
-	if g.SteamAppID == nil && g.BangumiID == nil && g.ParentID == nil {
+	if len(g.Sources) == 0 && g.SteamAppID == nil && g.BangumiID == nil && g.ParentID == nil {
 		flags = append(flags, "no_ext_id")
 	}
 	if isASCIIOnly(g.Name) {
@@ -310,7 +310,9 @@ func computeGameMissingFlags(g model.Game, cm CoverMeta) []string {
 // GET /api/v1/admin/games — 全量游戏字典 + AI/人工全维引用计数 + 封面几何检测 + 健康度摘要
 func (s *Server) handleAdminListGames(c *gin.Context) {
 	var games []model.Game
-	s.db.Preload("Parent").Order("id DESC").Find(&games)
+	if queryFailed(c, s.db.Preload("Parent").Order("id DESC").Find(&games).Error) || queryFailed(c, model.LoadCatalog(s.db, games)) {
+		return
+	}
 
 	usage, usageErr := s.collectAdminGameUsage(games)
 	if queryFailed(c, usageErr) {
@@ -346,7 +348,7 @@ func (s *Server) handleAdminListGames(c *gin.Context) {
 
 		cm := s.inspectLocalCover(g.HeaderImage)
 		flags := computeGameMissingFlags(g, cm)
-		isOrphan := g.Type != model.GameTypeCategory && segCnt == 0 && aiCnt == 0 && childCnt == 0
+		isOrphan := g.CatalogKey == nil && g.Type != model.GameTypeCategory && segCnt == 0 && aiCnt == 0 && childCnt == 0
 
 		if g.Type != model.GameTypeCategory {
 			for _, f := range flags {
@@ -382,6 +384,9 @@ func (s *Server) handleAdminListGames(c *gin.Context) {
 			if g.BangumiID != nil {
 				hay += fmt.Sprintf(" %d", *g.BangumiID)
 			}
+			for _, src := range g.Sources {
+				hay += " " + src.Source + " " + strings.ToLower(src.ExternalID)
+			}
 			if !strings.Contains(hay, q) {
 				continue
 			}
@@ -410,20 +415,21 @@ func (s *Server) handleAdminListGames(c *gin.Context) {
 // POST /api/v1/admin/games — 管理员直接新建游戏（支持 Steam AppID / Bangumi ID / 自定义 / 子整合包）
 func (s *Server) handleAdminCreateGame(c *gin.Context) {
 	var req struct {
-		Type        string `json:"type"`
-		Name        string `json:"name"`
-		NameEN      string `json:"name_en"`
-		Aliases     string `json:"aliases"`
-		SteamAppID  *int64 `json:"steam_appid"`
-		BangumiID   *int   `json:"bangumi_id"`
-		Platforms   string `json:"platforms"`
-		Genres      string `json:"genres"`
-		ReleaseDate string `json:"release_date"`
-		HeaderImage string `json:"header_image"`
-		QuickTags   string `json:"quick_tags"`
-		SubKind     string `json:"sub_kind"`
-		Color       string `json:"color"`
-		ParentID    *uint  `json:"parent_id"`
+		Type        string  `json:"type"`
+		Name        string  `json:"name"`
+		NameEN      string  `json:"name_en"`
+		Aliases     string  `json:"aliases"`
+		SteamAppID  *int64  `json:"steam_appid"`
+		BangumiID   *int    `json:"bangumi_id"`
+		ModrinthID  *string `json:"modrinth_id"`
+		Platforms   string  `json:"platforms"`
+		Genres      string  `json:"genres"`
+		ReleaseDate string  `json:"release_date"`
+		HeaderImage string  `json:"header_image"`
+		QuickTags   string  `json:"quick_tags"`
+		SubKind     string  `json:"sub_kind"`
+		Color       string  `json:"color"`
+		ParentID    *uint   `json:"parent_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -467,7 +473,7 @@ func (s *Server) handleAdminCreateGame(c *gin.Context) {
 		if headerImg == "" {
 			headerImg = steam.HeaderURL(appID)
 		}
-		platforms = mergePlatformsCSV("Steam", platforms)
+		platforms = mergePlatformsCSV("PC", platforms)
 	}
 
 	// 2. Bangumi ID 自动拉取与查重
@@ -512,53 +518,44 @@ func (s *Server) handleAdminCreateGame(c *gin.Context) {
 		}
 	}
 
-	var parentGame *model.Game
-	if req.ParentID != nil && *req.ParentID > 0 {
-		var p model.Game
-		if err := s.db.First(&p, *req.ParentID).Error; err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "指定的父游戏不存在"})
-			return
-		}
-		parentGame = &p
-		if headerImg == "" && p.HeaderImage != "" {
-			headerImg = p.HeaderImage
-		}
-		if platforms == "" && p.Platforms != "" {
-			platforms = p.Platforms
-		}
-	}
-
-	color := strings.TrimSpace(req.Color)
-	if color == "" {
-		if parentGame != nil && parentGame.Color != "" {
-			color = parentGame.Color
-		} else {
-			color = pickColorByPlatform(platforms)
-		}
-	}
-
-	subKind := strings.TrimSpace(req.SubKind)
-	if parentGame != nil && subKind == "" {
-		subKind = model.SubKindModpack
-	}
-
 	game := model.Game{
 		Type:        gameType,
 		ParentID:    req.ParentID,
-		SubKind:     subKind,
+		SubKind:     req.SubKind,
 		QuickTags:   strings.TrimSpace(req.QuickTags),
 		Platforms:   platforms,
 		SteamAppID:  req.SteamAppID,
 		BangumiID:   req.BangumiID,
+		ModrinthID:  req.ModrinthID,
 		Name:        name,
 		NameEN:      nameEN,
 		Aliases:     mergeAliasesCSV(req.Aliases),
 		HeaderImage: headerImg,
 		Genres:      genres,
 		ReleaseDate: releaseDate,
-		Color:       color,
+		Color:       strings.TrimSpace(req.Color),
 	}
-	if err := s.db.Create(&game).Error; err != nil {
+	parent, err := service.PrepareGameCategory(s.db, &game)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if game.Color == "" && parent != nil {
+		game.Color = parent.Color
+	}
+	if game.Color == "" {
+		game.Color = pickColorByPlatform(game.Platforms)
+	}
+	if game.CatalogKey != nil || game.ParentID != nil {
+		if existing, err := service.FindCatalogGame(s.db, game); err != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		} else if existing != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "该目录已有此游戏", "existing": existing})
+			return
+		}
+	}
+	if err := s.db.Set("catalog_method", "manual").Create(&game).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -587,23 +584,26 @@ func (s *Server) handleAdminPatchGame(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Type           *string `json:"type"`
-		Name           *string `json:"name"`
-		NameEN         *string `json:"name_en"`
-		Aliases        *string `json:"aliases"`
-		Platforms      *string `json:"platforms"`
-		Genres         *string `json:"genres"`
-		ReleaseDate    *string `json:"release_date"`
-		QuickTags      *string `json:"quick_tags"`
-		SubKind        *string `json:"sub_kind"`
-		HeaderImage    *string `json:"header_image"`
-		Color          *string `json:"color"`
-		ParentID       *uint   `json:"parent_id"`
-		ClearParent    bool    `json:"clear_parent"`
-		SteamAppID     *int64  `json:"steam_appid"`
-		ClearSteamID   bool    `json:"clear_steam_appid"`
-		BangumiID      *int    `json:"bangumi_id"`
-		ClearBangumiID bool    `json:"clear_bangumi_id"`
+		Type           *string             `json:"type"`
+		Name           *string             `json:"name"`
+		NameEN         *string             `json:"name_en"`
+		Aliases        *string             `json:"aliases"`
+		Platforms      *string             `json:"platforms"`
+		Genres         *string             `json:"genres"`
+		ReleaseDate    *string             `json:"release_date"`
+		QuickTags      *string             `json:"quick_tags"`
+		SubKind        *string             `json:"sub_kind"`
+		HeaderImage    *string             `json:"header_image"`
+		Color          *string             `json:"color"`
+		ParentID       *uint               `json:"parent_id"`
+		LockedFields   *[]string           `json:"locked_fields"`
+		ExtraSources   *[]model.GameSource `json:"extra_sources"`
+		ClearParent    bool                `json:"clear_parent"`
+		SteamAppID     *int64              `json:"steam_appid"`
+		ClearSteamID   bool                `json:"clear_steam_appid"`
+		BangumiID      *int                `json:"bangumi_id"`
+		ClearBangumiID bool                `json:"clear_bangumi_id"`
+		ModrinthID     *string             `json:"modrinth_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -628,7 +628,7 @@ func (s *Server) handleAdminPatchGame(c *gin.Context) {
 	if req.Platforms != nil {
 		game.Platforms = normalizePlatformsCSV(*req.Platforms)
 	}
-	if req.Genres != nil {
+	if req.Genres != nil && *req.Genres != game.Genres {
 		game.Genres = normalizeGenresCSV(*req.Genres)
 	}
 	if req.ReleaseDate != nil {
@@ -638,31 +638,24 @@ func (s *Server) handleAdminPatchGame(c *gin.Context) {
 		game.QuickTags = strings.TrimSpace(*req.QuickTags)
 	}
 	if req.SubKind != nil {
-		sk := strings.TrimSpace(*req.SubKind)
-		if sk == "" || sk == model.SubKindModpack || sk == model.SubKindSpinoff || sk == model.SubKindEvent {
-			game.SubKind = sk
-		}
+		game.SubKind = strings.TrimSpace(*req.SubKind)
 	}
-	if req.ClearSteamID {
+	if req.ClearSteamID || (req.SteamAppID != nil && *req.SteamAppID <= 0) {
 		game.SteamAppID = nil
-		if game.Type == model.GameTypeSteam {
-			game.Type = model.GameTypeNonSteam
-		}
 	} else if req.SteamAppID != nil {
-		if *req.SteamAppID <= 0 {
-			game.SteamAppID = nil
+		var conflict model.Game
+		if err := s.db.Where("steam_app_id = ? AND id != ?", *req.SteamAppID, game.ID).First(&conflict).Error; err == nil {
+			c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("Steam AppID %d 已被 #%d %s 占用，请核对绑定", *req.SteamAppID, conflict.ID, conflict.Name)})
+			return
+		}
+		game.SteamAppID = req.SteamAppID
+		game.Platforms = mergePlatformsCSV(game.Platforms, "PC")
+	}
+	if game.Type != model.GameTypeCategory {
+		if game.SteamAppID != nil {
+			game.Type = model.GameTypeSteam
 		} else {
-			var conflict model.Game
-			if err := s.db.Where("steam_app_id = ? AND id != ?", *req.SteamAppID, game.ID).First(&conflict).Error; err == nil {
-				c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("Steam AppID %d 已被 #%d %s 占用，请考虑合并游戏", *req.SteamAppID, conflict.ID, conflict.Name)})
-				return
-			}
-			v := *req.SteamAppID
-			game.SteamAppID = &v
-			if game.Type != model.GameTypeCategory {
-				game.Type = model.GameTypeSteam
-			}
-			game.Platforms = mergePlatformsCSV(game.Platforms, "Steam")
+			game.Type = model.GameTypeNonSteam
 		}
 	}
 	if req.ClearBangumiID {
@@ -685,15 +678,47 @@ func (s *Server) handleAdminPatchGame(c *gin.Context) {
 	if req.Color != nil && strings.TrimSpace(*req.Color) != "" {
 		game.Color = strings.TrimSpace(*req.Color)
 	}
+	if req.ModrinthID != nil {
+		game.ModrinthID = req.ModrinthID
+		if strings.TrimSpace(*req.ModrinthID) == "" {
+			game.ModrinthID = nil
+		}
+	}
+	if req.LockedFields != nil {
+		locks, err := validateGameLocks(*req.LockedFields)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		game.LockedFields = locks
+	}
 	if req.ClearParent {
 		game.ParentID = nil
-	} else if req.ParentID != nil && *req.ParentID > 0 && *req.ParentID != game.ID {
+		game.SubKind = ""
+	} else if req.ParentID != nil {
 		pid := *req.ParentID
 		game.ParentID = &pid
 	}
 
-	if err := s.db.Save(&game).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	if _, err := service.PrepareGameCategory(s.db, &game); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if game.CatalogKey != nil || game.ModrinthID != nil || game.ParentID != nil {
+		if conflict, err := service.FindCatalogGame(s.db, game); err != nil || conflict != nil {
+			c.JSON(http.StatusConflict, gin.H{"error": "目录内存在同名游戏或相同项目 ID，请核对后再保存"})
+			return
+		}
+	}
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		if req.ExtraSources != nil {
+			if err := model.ReplaceExtraSources(tx, game.ID, *req.ExtraSources); err != nil {
+				return err
+			}
+		}
+		return tx.Set("catalog_method", "manual").Save(&game).Error
+	}); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
 	s.db.Preload("Parent").First(&game, game.ID)
@@ -808,8 +833,8 @@ func (s *Server) handleAdminDeleteGame(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "游戏不存在"})
 		return
 	}
-	if game.Type == model.GameTypeCategory {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "系统内置直播环节分类不可删除"})
+	if game.Type == model.GameTypeCategory || game.CatalogKey != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "系统内置目录和直播环节不可删除"})
 		return
 	}
 
@@ -935,6 +960,28 @@ func (s *Server) copyLocalCoverForTarget(srcHeader string, dstID uint) string {
 	return saved
 }
 
+// 统一处理批量归类与合并父游戏时的子项迁移，防止绕过单项编辑的查重和层级限制。
+func moveCatalogGame(tx *gorm.DB, g model.Game, parentID *uint, subKind string) error {
+	g.ParentID = parentID
+	if parentID == nil {
+		g.SubKind = ""
+	} else if subKind != "" {
+		g.SubKind = subKind
+	}
+	if _, err := service.PrepareGameCategory(tx, &g); err != nil {
+		return err
+	}
+	if conflict, err := service.FindCatalogGame(tx, g); err != nil {
+		return err
+	} else if conflict != nil {
+		return fmt.Errorf("无法移动「%s」，目标目录已有「%s」(#%d)", g.Name, conflict.Name, conflict.ID)
+	}
+	return tx.Model(&g).Updates(map[string]any{
+		"parent_id": g.ParentID, "sub_kind": g.SubKind, "catalog_key": g.CatalogKey,
+		"genres": g.Genres, "platforms": g.Platforms, "aliases": g.Aliases,
+	}).Error
+}
+
 // POST /api/v1/admin/games/merge — 全链路事务级安全合并（segments + 子游戏 + ai_analysis_jobs.drafts_json + 字段互补 + game_id_redirects）
 func (s *Server) handleAdminMergeGames(c *gin.Context) {
 	var req struct {
@@ -954,8 +1001,22 @@ func (s *Server) handleAdminMergeGames(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "目标游戏不存在"})
 		return
 	}
-	if src.Type == model.GameTypeCategory {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "不能把内置直播环节分类作为源游戏合并删除"})
+	if src.CatalogKey != nil || src.Type == model.GameTypeCategory || dst.Type == model.GameTypeCategory {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "不能合并直播环节或移除内置父游戏"})
+		return
+	}
+	if dst.ParentID != nil {
+		var n int64
+		if queryFailed(c, s.db.Model(&model.Game{}).Where("parent_id = ?", src.ID).Count(&n).Error) {
+			return
+		}
+		if n > 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "含子项的游戏只能合并至顶级游戏"})
+			return
+		}
+	}
+	if src.ModrinthID != nil && (dst.ParentID == nil || src.ParentID == nil || *src.ParentID != *dst.ParentID || dst.SubKind != model.SubKindModpack || dst.ModrinthID != nil) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "不能合并到其他目录或覆盖 Modrinth 项目标识"})
 		return
 	}
 
@@ -977,15 +1038,17 @@ func (s *Server) handleAdminMergeGames(c *gin.Context) {
 		}
 		movedSegs = resSeg.RowsAffected
 
-		// 2. 迁移子游戏（若子游戏本身就是 dst 则清 parent_id 避免成环）
-		if err := tx.Model(&model.Game{}).Where("id = ? AND parent_id = ?", dst.ID, src.ID).Update("parent_id", nil).Error; err != nil {
+		// 2. 逐项校验。目标目录已存在同名子项时，撤销整个合并。
+		var children []model.Game
+		if err := tx.Where("parent_id = ?", src.ID).Find(&children).Error; err != nil {
 			return err
 		}
-		resChild := tx.Model(&model.Game{}).Where("parent_id = ?", src.ID).Update("parent_id", dst.ID)
-		if resChild.Error != nil {
-			return resChild.Error
+		for _, child := range children {
+			if err := moveCatalogGame(tx, child, &dst.ID, ""); err != nil {
+				return err
+			}
+			movedChildren++
 		}
-		movedChildren = resChild.RowsAffected
 
 		// 3. 同步改写所有 ai_analysis_jobs.drafts_json 中指向 src 的草稿
 		var jobs []model.AIAnalysisJob
@@ -1002,7 +1065,7 @@ func (s *Server) handleAdminMergeGames(c *gin.Context) {
 			for i := range drafts {
 				d := &drafts[i]
 				if (d.MatchedGameID != nil && *d.MatchedGameID == src.ID) ||
-					(srcNameKey != "" && normalizeGameKey(d.GameName) == srcNameKey) {
+					(d.MatchedGameID == nil && src.ParentID == nil && d.SuggestedParentID == nil && srcNameKey != "" && normalizeGameKey(d.GameName) == srcNameKey) {
 					d.MatchedGameID = &dstIDCopy
 					d.GameName = dst.Name
 					if d.SuggestedName != "" && normalizeGameKey(d.SuggestedName) == srcNameKey {
@@ -1028,11 +1091,18 @@ func (s *Server) handleAdminMergeGames(c *gin.Context) {
 		}).Error
 
 		// 5. 先删源游戏释放唯一索引（如 steam_app_id），再保存字段互补后的目标游戏
+		if err := model.MoveGameSources(tx, src.ID, dst.ID); err != nil {
+			return err
+		}
+		dst.LockedFields = mergeAliasesCSV(dst.LockedFields, src.LockedFields)
 		if err := tx.Delete(&src).Error; err != nil {
 			return err
 		}
 
 		// 字段互补合并
+		if src.ModrinthID != nil {
+			dst.ModrinthID = src.ModrinthID
+		}
 		extraAliases := make([]string, 0, 3)
 		if src.Name != "" && src.Name != dst.Name {
 			extraAliases = append(extraAliases, src.Name)
@@ -1067,6 +1137,9 @@ func (s *Server) handleAdminMergeGames(c *gin.Context) {
 		}
 		if inheritedCover != "" {
 			dst.HeaderImage = inheritedCover
+		}
+		if _, err := service.PrepareGameCategory(tx, &dst); err != nil {
+			return err
 		}
 		if err := tx.Save(&dst).Error; err != nil {
 			return err
@@ -1111,16 +1184,16 @@ func (s *Server) handleAdminMergeGames(c *gin.Context) {
 }
 
 type duplicateGamePairV2 struct {
-	GameA       model.Game `json:"game_a"`
-	CountA      int64      `json:"count_a"`
-	AICountA    int64      `json:"ai_count_a"`
-	SessionsA   int        `json:"sessions_a"`
-	GameB       model.Game `json:"game_b"`
-	CountB      int64      `json:"count_b"`
-	AICountB    int64      `json:"ai_count_b"`
-	SessionsB   int        `json:"sessions_b"`
-	Reason      string     `json:"reason"`
-	Confidence  string     `json:"confidence"` // high | medium | low
+	GameA      model.Game `json:"game_a"`
+	CountA     int64      `json:"count_a"`
+	AICountA   int64      `json:"ai_count_a"`
+	SessionsA  int        `json:"sessions_a"`
+	GameB      model.Game `json:"game_b"`
+	CountB     int64      `json:"count_b"`
+	AICountB   int64      `json:"ai_count_b"`
+	SessionsB  int        `json:"sessions_b"`
+	Reason     string     `json:"reason"`
+	Confidence string     `json:"confidence"` // high | medium | low
 }
 
 // stripParentPrefix 去掉 "父游戏：子名" 或 "父游戏: 子名" 前缀，精准捕捉 "#20 Minecraft：亚特兰蒂斯" vs "#163 亚特兰蒂斯"
@@ -1282,11 +1355,11 @@ func (s *Server) handleAdminDetectDuplicateGames(c *gin.Context) {
 // POST /api/v1/admin/games/batch — 批量治理：追加/覆盖平台或类型、设父游戏、归一化词表、清理 0 引用孤儿
 func (s *Server) handleAdminBatchGames(c *gin.Context) {
 	var req struct {
-		Action    string `json:"action" binding:"required"` // add_platforms | set_platforms | add_genres | set_genres | set_parent | normalize_vocab | delete_orphans
-		GameIDs   []uint `json:"game_ids"`
-		Value     string `json:"value"`
-		ParentID  *uint  `json:"parent_id"`
-		SubKind   string `json:"sub_kind"`
+		Action   string `json:"action" binding:"required"` // add_platforms | set_platforms | add_genres | set_genres | set_parent | normalize_vocab | delete_orphans
+		GameIDs  []uint `json:"game_ids"`
+		Value    string `json:"value"`
+		ParentID *uint  `json:"parent_id"`
+		SubKind  string `json:"sub_kind"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -1374,16 +1447,7 @@ func (s *Server) handleAdminBatchGames(c *gin.Context) {
 	case "set_parent":
 		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
 			for _, g := range targets {
-				if req.ParentID != nil && *req.ParentID == g.ID {
-					continue
-				}
-				updates := map[string]any{"parent_id": req.ParentID}
-				if req.ParentID == nil {
-					updates["sub_kind"] = ""
-				} else if req.SubKind != "" {
-					updates["sub_kind"] = req.SubKind
-				}
-				if err := tx.Model(&g).Updates(updates).Error; err != nil {
+				if err := moveCatalogGame(tx, g, req.ParentID, req.SubKind); err != nil {
 					return err
 				}
 				affected++
@@ -1427,6 +1491,9 @@ func (s *Server) handleAdminBatchGames(c *gin.Context) {
 		}
 		batchErr = s.db.Transaction(func(tx *gorm.DB) error {
 			for _, g := range targets {
+				if g.CatalogKey != nil {
+					continue
+				}
 				st := usage[g.ID]
 				if st != nil && (st.SegmentCount > 0 || st.AIDraftCount > 0 || st.ChildCount > 0) {
 					continue
@@ -1445,7 +1512,11 @@ func (s *Server) handleAdminBatchGames(c *gin.Context) {
 		return
 	}
 	if batchErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "批量更新失败: " + batchErr.Error()})
+		status := http.StatusInternalServerError
+		if req.Action == "set_parent" {
+			status = http.StatusBadRequest
+		}
+		c.JSON(status, gin.H{"error": "批量更新失败: " + batchErr.Error()})
 		return
 	}
 	for _, gid := range deletedCoverGameIDs {
@@ -1462,6 +1533,9 @@ func (s *Server) handleAdminBatchGames(c *gin.Context) {
 }
 
 type enrichSuggestion struct {
+	Origins  map[string]string `json:"origins"`
+	BoundIDs map[string]string `json:"bound_ids"`
+
 	GameID      uint              `json:"game_id"`
 	GameName    string            `json:"game_name"`
 	Source      string            `json:"source"` // steam | bangumi_id | bangumi_exact
@@ -1498,194 +1572,4 @@ func (s *Server) findExactBangumiCandidate(ctx context.Context, name, nameEN str
 		}
 	}
 	return nil
-}
-
-// POST /api/v1/admin/games/enrich/preview — 预览元数据自动补全建议（仅返回空字段补全 diff，人工勾选确认后才落库）
-func (s *Server) handleAdminEnrichGamesPreview(c *gin.Context) {
-	var req struct {
-		GameIDs []uint `json:"game_ids"`
-		Limit   int    `json:"limit"`
-	}
-	_ = c.ShouldBindJSON(&req)
-	limit := req.Limit
-	if limit <= 0 || limit > 30 {
-		limit = 20
-	}
-
-	var games []model.Game
-	q := s.db.Where("type != ?", model.GameTypeCategory)
-	if len(req.GameIDs) > 0 {
-		q = q.Where("id IN ?", req.GameIDs)
-	} else {
-		q = q.Where("header_image = '' OR platforms = '' OR genres = '' OR release_date = '' OR name_en = ''")
-	}
-	q.Order("id DESC").Limit(limit).Find(&games)
-
-	suggestions := make([]enrichSuggestion, 0, len(games))
-	for _, g := range games {
-		cur := map[string]string{
-			"name_en":      g.NameEN,
-			"platforms":    g.Platforms,
-			"genres":       g.Genres,
-			"release_date": g.ReleaseDate,
-			"header_image": g.HeaderImage,
-		}
-		prop := map[string]string{}
-		source := ""
-		conf := "high"
-		var newBgmID *int
-
-		if g.SteamAppID != nil && *g.SteamAppID > 0 {
-			if d, err := s.steam.GetAppDetails(c.Request.Context(), *g.SteamAppID); err == nil && d != nil {
-				source = "steam"
-				if g.NameEN == "" && d.NameEN != "" {
-					prop["name_en"] = d.NameEN
-				}
-				if g.Genres == "" && len(d.Genres) > 0 {
-					if ng := normalizeGenresCSV(strings.Join(d.Genres, ",")); ng != "" {
-						prop["genres"] = ng
-					}
-				}
-				if g.ReleaseDate == "" && d.ReleaseDate != "" {
-					prop["release_date"] = d.ReleaseDate
-				}
-				if g.Platforms == "" {
-					prop["platforms"] = "Steam"
-				}
-				if g.HeaderImage == "" && d.HeaderImage != "" {
-					prop["header_image"] = d.HeaderImage
-				}
-			}
-		} else if g.BangumiID != nil && *g.BangumiID > 0 {
-			if cand, err := s.steam.GetBangumiSubject(c.Request.Context(), *g.BangumiID); err == nil && cand != nil {
-				source = "bangumi_id"
-				if g.NameEN == "" && cand.NameEN != "" {
-					prop["name_en"] = cand.NameEN
-				}
-				if g.Platforms == "" && len(cand.Platforms) > 0 {
-					prop["platforms"] = normalizePlatformsCSV(strings.Join(cand.Platforms, ","))
-				}
-				if g.Genres == "" && len(cand.Genres) > 0 {
-					if ng := normalizeGenresCSV(strings.Join(cand.Genres, ",")); ng != "" {
-						prop["genres"] = ng
-					}
-				}
-				if g.ReleaseDate == "" && cand.ReleaseDate != "" {
-					prop["release_date"] = cand.ReleaseDate
-				}
-				if g.HeaderImage == "" && cand.HeaderImage != "" {
-					prop["header_image"] = cand.HeaderImage
-				}
-			}
-		} else if g.ParentID == nil {
-			if cand := s.findExactBangumiCandidate(c.Request.Context(), g.Name, g.NameEN); cand != nil {
-				// 精确命中后再查 subject 详情拿到完整 infobox 平台/类型
-				full := cand
-				if detailed, err := s.steam.GetBangumiSubject(c.Request.Context(), cand.BangumiID); err == nil && detailed != nil {
-					full = detailed
-				}
-				source = "bangumi_exact"
-				conf = "medium"
-				bid := full.BangumiID
-				newBgmID = &bid
-				if g.NameEN == "" && full.NameEN != "" {
-					prop["name_en"] = full.NameEN
-				}
-				if g.Platforms == "" && len(full.Platforms) > 0 {
-					prop["platforms"] = normalizePlatformsCSV(strings.Join(full.Platforms, ","))
-				}
-				if g.Genres == "" && len(full.Genres) > 0 {
-					if ng := normalizeGenresCSV(strings.Join(full.Genres, ",")); ng != "" {
-						prop["genres"] = ng
-					}
-				}
-				if g.ReleaseDate == "" && full.ReleaseDate != "" {
-					prop["release_date"] = full.ReleaseDate
-				}
-				if g.HeaderImage == "" && full.HeaderImage != "" {
-					prop["header_image"] = full.HeaderImage
-				}
-			}
-		}
-
-		if len(prop) > 0 || newBgmID != nil {
-			suggestions = append(suggestions, enrichSuggestion{
-				GameID:      g.ID,
-				GameName:    g.Name,
-				Source:      source,
-				Confidence:  conf,
-				Current:     cur,
-				Proposed:    prop,
-				BangumiID:   newBgmID,
-				HeaderImage: prop["header_image"],
-			})
-		}
-		time.Sleep(120 * time.Millisecond)
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"scanned":     len(games),
-		"suggestions": suggestions,
-	})
-}
-
-// POST /api/v1/admin/games/enrich/apply — 应用人工确认勾选的元数据补全项（自动本地化封面）
-func (s *Server) handleAdminEnrichGamesApply(c *gin.Context) {
-	var req struct {
-		Items []struct {
-			GameID      uint              `json:"game_id"`
-			Proposed    map[string]string `json:"proposed"`
-			BangumiID   *int              `json:"bangumi_id"`
-			Overwrite   bool              `json:"overwrite"`
-		} `json:"items" binding:"required"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	updated := 0
-	for _, it := range req.Items {
-		var game model.Game
-		if err := s.db.First(&game, it.GameID).Error; err != nil {
-			continue
-		}
-		dirty := false
-		if it.BangumiID != nil && *it.BangumiID > 0 && (game.BangumiID == nil || it.Overwrite) {
-			bid := *it.BangumiID
-			game.BangumiID = &bid
-			dirty = true
-		}
-		if v := strings.TrimSpace(it.Proposed["name_en"]); v != "" && (game.NameEN == "" || it.Overwrite) {
-			game.NameEN = v
-			dirty = true
-		}
-		if v := normalizePlatformsCSV(it.Proposed["platforms"]); v != "" && (game.Platforms == "" || it.Overwrite) {
-			game.Platforms = mergePlatformsCSV(game.Platforms, v)
-			dirty = true
-		}
-		if v := normalizeGenresCSV(it.Proposed["genres"]); v != "" && (game.Genres == "" || it.Overwrite) {
-			game.Genres = mergeCSVUnique(game.Genres, v, normalizeGenresCSV)
-			dirty = true
-		}
-		if v := strings.TrimSpace(it.Proposed["release_date"]); v != "" && (game.ReleaseDate == "" || it.Overwrite) {
-			game.ReleaseDate = v
-			dirty = true
-		}
-		if v := strings.TrimSpace(it.Proposed["header_image"]); v != "" && (game.HeaderImage == "" || it.Overwrite) {
-			if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
-				v = s.localizeGameCover(c.Request.Context(), game.ID, v)
-			}
-			game.HeaderImage = v
-			dirty = true
-		}
-		if dirty {
-			if err := s.db.Save(&game).Error; err == nil {
-				updated++
-			}
-		}
-	}
-
-	s.writeAuditLog(c, "enrich_games_apply", "game", strconv.Itoa(updated), fmt.Sprintf("applied=%d/%d", updated, len(req.Items)))
-	c.JSON(http.StatusOK, gin.H{"ok": true, "updated": updated})
 }

@@ -55,7 +55,7 @@ describe('utils/watchHistory', () => {
 
   it('round-trips LYCO1 share codes with merge & replace modes', async () => {
     const mod = await import('../watchHistory')
-    mod.setPreferredSource('clean')
+    expect(localStorage.getItem('biliup_timeline_ab_v1')).toBeNull()
     mod.recordWatchPlay({
       game: { id: 1, name: '蔚蓝' },
       appearance: makeAppearance({ segment_uuid: 's-1' }),
@@ -104,16 +104,14 @@ describe('utils/watchHistory', () => {
     })
 
     it.each(['{"other":"demo"}', '{}', '{"version":1,"games":{}}', '{"1":null}', '{"version":2,"games":{}}'])(
-      'keeps saved history and preferences after rejecting %s',
+      'keeps saved history after rejecting %s',
       async (input) => {
         const mod = await import('../watchHistory')
-        mod.setPreferredSource('clean')
         addRecord(mod, 42)
         const original = localStorage.getItem(key)
         expect(() => mod.importWatchProgressText(input, 'replace')).toThrow()
         expect(mod.getGameWatchRecord(42)).not.toBeNull()
         expect(localStorage.getItem(key)).toBe(original)
-        expect(mod.getPreferredSource()).toBe('clean')
       },
     )
 
@@ -127,14 +125,13 @@ describe('utils/watchHistory', () => {
       expect(localStorage.getItem(key)).toBe(original)
     })
 
-    it('does not apply history or preferences if storage rejects the import', async () => {
+    it('does not apply history if storage rejects the import', async () => {
       const mod = await import('../watchHistory')
-      mod.setPreferredSource('danmaku')
       addRecord(mod, 42)
       const backup = mod.buildWatchExportPayload()
       const original = localStorage.getItem(key)
       const before = mod.getWatchHistoryMap()
-      const incoming = { ...backup, preferred_source: 'clean', games: { 43: { ...backup.games[42], game_id: 43 } } }
+      const incoming = { ...backup, games: { 43: { ...backup.games[42], game_id: 43 } } }
       const write = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => {
         throw new DOMException('Storage full', 'QuotaExceededError')
       })
@@ -142,24 +139,27 @@ describe('utils/watchHistory', () => {
         expect(() => mod.importWatchProgressText(JSON.stringify(incoming), 'replace')).toThrow('无法保存观看进度')
         expect(mod.getWatchHistoryMap()).toBe(before)
         expect(localStorage.getItem(key)).toBe(original)
-        expect(mod.getPreferredSource()).toBe('danmaku')
       } finally {
         write.mockRestore()
       }
     })
 
-    it('restores the history and playback preference before a replacement', async () => {
+    it('ignores legacy source preferences when importing and undoing a replacement', async () => {
+      const legacyKey = 'biliup_preferred_source_v1'
+      localStorage.setItem(legacyKey, 'danmaku')
       const mod = await import('../watchHistory')
-      mod.setPreferredSource('danmaku')
       addRecord(mod, 42)
       const backup = mod.buildWatchExportPayload()
+      expect(backup).not.toHaveProperty('preferred_source')
       const original = localStorage.getItem(key)
       const incoming = { ...backup, preferred_source: 'clean', games: { 43: { ...backup.games[42], game_id: 43 } } }
       mod.importWatchProgressText(JSON.stringify(incoming), 'replace')
       expect(mod.getGameWatchRecord(42)).toBeNull()
+      expect(mod.getGameWatchRecord(43)?.last_bvid).toBe('BV1TEST')
+      expect(localStorage.getItem(legacyKey)).toBe('danmaku')
       mod.restoreBeforeWatchImport(backup, mod.getWatchHistoryMap())
       expect(localStorage.getItem(key)).toBe(original)
-      expect(mod.getPreferredSource()).toBe('danmaku')
+      expect(localStorage.getItem(legacyKey)).toBe('danmaku')
     })
 
     it('does not undo a replacement after later viewing activity', async () => {

@@ -1,4 +1,9 @@
 <script setup lang="ts">
+import ToastMessage from '../components/ui/ToastMessage.vue'
+import { useToast } from '../composables/useToast'
+import BaseModal from '../components/ui/BaseModal.vue'
+import FeedbackBadge from '../components/feedback/FeedbackBadge.vue'
+import { makeSourceHref } from '../composables/games/gameTimeline'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   HelpCircle,
@@ -28,6 +33,7 @@ import {
 import {
   api,
   getNickname,
+  notifyUnconfirmedUpdated,
   type CollabTaskItem,
   type CollabTasksResponse,
   type ContributorLeaderboardItem,
@@ -43,6 +49,7 @@ import {
   isMobileViewport,
 } from '../utils/biliLink'
 import GamePickerModal from '../components/GamePickerModal.vue'
+import { useGamePicker } from '../composables/games/useGamePicker'
 import ContributorLeaderboardModal from '../components/ContributorLeaderboardModal.vue'
 
 type TabKey = 'all' | 'identify' | 'wrong_game' | 'time_fix' | 'source_issue'
@@ -63,14 +70,13 @@ const selectedMonth = ref('')
 const searchQuery = ref('')
 const onlyWithThumb = ref(false)
 
-const pickingTarget = ref<CollabTaskItem | null>(null)
-const pickingMode = ref<'identify' | 'propose_fix'>('identify')
+const { picker, openPicker, closePicker, selectGame } = useGamePicker()
 const submittingKey = ref('')
 const agreeingIds = ref<Record<number, boolean>>({})
 const agreedIds = ref<Record<number, boolean>>({})
 const confirmingIds = ref<Record<number, boolean>>({})
 
-const toastMsg = ref('')
+const { message: toastMsg, show: showToast } = useToast(5200)
 const errorMsg = ref('')
 const sessionDoneCount = ref(0)
 const lightboxUrl = ref('')
@@ -95,17 +101,6 @@ const biliTarget = getBiliLinkTarget()
 
 function updateWorkbenchAccess() {
   canOpenWorkbench.value = !isMobileViewport()
-}
-
-function sourceJumpHref(src: VideoJumpSource): string {
-  return buildBiliVideoLink({
-    bvid: src.bvid,
-    aid: src.aid,
-    cid: src.cid,
-    page: src.page,
-    startSec: src.local_start,
-    fallbackWebUrl: src.jump_url,
-  })
 }
 
 function sourceLabel(src: VideoJumpSource): string {
@@ -146,27 +141,6 @@ function fallbackBiliHref(it: CollabTaskItem): string {
     bvid,
     startSec: Math.round(it.start_time),
   })
-}
-
-function categoryBadgeText(cat: string): string {
-  switch (cat) {
-    case 'wrong_game':
-      return '游戏认错'
-    case 'too_early':
-      return '标早了'
-    case 'too_late':
-      return '标晚了'
-    case 'wrong_end':
-      return '结尾不准'
-    case 'wrong_time':
-      return '时间偏移'
-    case 'source_issue':
-      return '片源异常'
-    case 'split_session':
-      return '场次拆分'
-    default:
-      return '其他问题'
-  }
 }
 
 function taskTypeMeta(it: CollabTaskItem) {
@@ -212,16 +186,6 @@ const filteredItems = computed(() => {
   })
 })
 
-let toastTimer: number | undefined
-
-function showToast(msg: string) {
-  window.clearTimeout(toastTimer)
-  toastMsg.value = msg
-  toastTimer = window.setTimeout(() => {
-    toastMsg.value = ''
-  }, 5200)
-}
-
 async function loadTasks() {
   errorMsg.value = ''
   loading.value = true
@@ -252,27 +216,15 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('resize', updateWorkbenchAccess)
-  window.clearTimeout(toastTimer)
 })
 
-function openIdentifyPicker(it: CollabTaskItem) {
+type PickMode = 'identify' | 'propose_fix'
+function openTaskPicker(target: CollabTaskItem, mode: PickMode) {
   errorMsg.value = ''
-  pickingMode.value = 'identify'
-  pickingTarget.value = it
+  openPicker(game => submitGame(target, mode, game))
 }
 
-function openProposeFixPicker(it: CollabTaskItem) {
-  errorMsg.value = ''
-  pickingMode.value = 'propose_fix'
-  pickingTarget.value = it
-}
-
-async function handleSelectGame(game: GameItem) {
-  const target = pickingTarget.value
-  const mode = pickingMode.value
-  pickingTarget.value = null
-  if (!target) return
-
+async function submitGame(target: CollabTaskItem, mode: PickMode, game: GameItem) {
   submittingKey.value = target.task_key
   errorMsg.value = ''
   try {
@@ -301,7 +253,7 @@ async function handleSelectGame(game: GameItem) {
       await loadTasks()
     }
     loadLeaderboardPreview(true)
-    window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+    notifyUnconfirmedUpdated()
   } catch (e: any) {
     errorMsg.value = e?.message || '提交失败，请稍后重试'
   } finally {
@@ -342,7 +294,7 @@ async function handleConfirmResolved(it: CollabTaskItem) {
     showToast('✓ 已确认修正生效并结单，感谢核验！')
     await loadTasks()
     loadLeaderboardPreview(true)
-    window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+    notifyUnconfirmedUpdated()
   } catch (e: any) {
     errorMsg.value = e?.message || '确认结单失败'
   } finally {
@@ -502,13 +454,7 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
     </div>
 
     <!-- 提示条 -->
-    <div
-      v-if="toastMsg"
-      class="mb-4 px-4 py-3 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 text-xs sm:text-sm flex items-center gap-2"
-    >
-      <CheckCircle2 class="w-4 h-4 text-emerald-400 shrink-0" />
-      <span>{{ toastMsg }}</span>
-    </div>
+    <ToastMessage :message="toastMsg" variant="banner" />
 
     <div
       v-if="errorMsg"
@@ -665,13 +611,7 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
             <!-- 观众纠错原话列表 -->
             <div v-if="it.task_type !== 'identify'" class="space-y-1.5">
               <div v-if="it.categories && it.categories.length > 0" class="flex flex-wrap gap-1">
-                <span
-                  v-for="cat in it.categories"
-                  :key="cat"
-                  class="px-1.5 py-0.5 rounded bg-slate-800/90 text-[10px] text-slate-300"
-                >
-                  #{{ categoryBadgeText(cat) }}
-                </span>
+                <FeedbackBadge v-for="cat in it.categories" :key="cat" :category="cat" context="identify" />
               </div>
               <div
                 v-for="(msg, mIdx) in (it.messages || []).slice(0, 2)"
@@ -706,8 +646,8 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
               <a
                 v-for="src in it.sources.slice(0, 2)"
                 :key="`${src.bvid}-${src.page}`"
-                :href="sourceJumpHref(src)"
-                @click="reportReplay('version_select', it.session_id, src)"
+                :href="makeSourceHref(src)"
+                @click="reportReplay('version_select', it.session_id, src, 'identify')"
                 :target="biliTarget"
                 rel="noopener noreferrer"
                 referrerpolicy="no-referrer"
@@ -739,7 +679,7 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
           <!-- 类型 1：帮认游戏 -->
           <template v-if="it.task_type === 'identify'">
             <button
-              @click="openIdentifyPicker(it)"
+              @click="openTaskPicker(it, 'identify')"
               :disabled="submittingKey === it.task_key"
               class="flex-1 px-3 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-violet-600/20 transition"
             >
@@ -762,7 +702,7 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
           <template v-else-if="it.task_type === 'wrong_game'">
             <button
               v-if="!it.locked && it.primary_feedback_id"
-              @click="openProposeFixPicker(it)"
+              @click="openTaskPicker(it, 'propose_fix')"
               :disabled="submittingKey === it.task_key"
               class="flex-1 px-3 py-2 rounded-xl bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 text-xs font-bold text-white inline-flex items-center justify-center gap-1.5 cursor-pointer transition"
             >
@@ -826,10 +766,11 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
 
     <!-- 4 帧实景放大灯箱 -->
     <Teleport to="body">
-      <div
+      <BaseModal
         v-if="lightboxUrl"
-        @click="lightboxUrl = ''"
-        class="fixed inset-0 z-50 bg-black/85 backdrop-blur-xs flex items-center justify-center p-4"
+        label="放大预览"
+        class="bg-black/85 backdrop-blur-xs"
+        @close="lightboxUrl = ''"
       >
         <div class="relative max-w-4xl w-full" @click.stop>
           <button
@@ -840,14 +781,14 @@ const tabs = computed<Array<{ key: TabKey; label: string; count: number; accent:
           </button>
           <img :src="lightboxUrl" class="w-full rounded-2xl border border-slate-700 shadow-2xl" alt="放大预览" />
         </div>
-      </div>
+      </BaseModal>
     </Teleport>
 
     <!-- 游戏选择弹窗（复用于 帮认游戏 + 提议正确游戏） -->
     <GamePickerModal
-      :open="Boolean(pickingTarget)"
-      @close="pickingTarget = null"
-      @select="handleSelectGame"
+      :open="!!picker"
+      @close="closePicker"
+      @select="selectGame"
     />
 
     <!-- 社区协作者荣誉榜弹窗 -->

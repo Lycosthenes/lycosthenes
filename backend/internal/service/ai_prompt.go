@@ -57,7 +57,7 @@ func buildAutoTagSystemPrompt(upName string, customPrompt string, localGames []m
 4. 【杂谈 / 看视频 vs 游戏 OB/复盘】：
    - 浏览普通网页、聊天读弹幕、桌面闲聊、看游戏预告片或非同款游戏视频，标为 kind="category", game_name="杂谈 / 读评论" 或 "看视频 / 鉴赏"。
    - 若画面主体仍是同一款游戏的实机/比赛画面——包括观看队友或他人直播间 OB 观战（即使右上角多出对方摄像头或直播间弹幕框）、赛后录像复盘、或短暂切战术地图网页讲解——仍归入该款游戏，并在 sub_tag 中标注 "OB/复盘"。
-5. 【玩法模式与子项目】：若同一游戏游玩不同玩法模式（如英雄联盟的极地大乱斗 / 斗魂竞技场 / 峡谷排位 / 训练赛），在 sub_tag 中标明；若字典中存在更具体的子项目/整合包（如隶属某父游戏的 modpack / spinoff），画面特征吻合时优先对齐最具体的子项名称。
+5. 【玩法模式与子项目】：若同一游戏游玩不同玩法模式（如英雄联盟的极地大乱斗 / 斗魂竞技场 / 峡谷排位 / 训练赛），在 sub_tag 中标明；若字典中存在更具体的子项目/整合包（如隶属某父游戏的 modpack / mod / minigame / event / spinoff），画面特征吻合时优先对齐最具体的子项名称。
 6. 【发售日防穿越与易混区分】：请核对本场直播日期与字典中的游戏发售日，原则上禁止匹配发售日晚于直播日期超过 45 天的游戏（明确为试玩 Demo/测试版除外，需在 evidence 中说明）。对画风相近的游戏（如暗黑俯视角 ARPG、像素方块风、同系列续作），务必先在 evidence 中对照 HUD/UI 细节再定名。
 7. 【平台规范】：所属平台 platform 从以下值中选择最主要的一个：Steam、Switch、PSV、Xbox、PS5、PS4、PSP、3DS、NDS、GBA、PC、手游（category 常规环节填 ""）。
 8. 【严禁瞎编 + 统一未知占位名】：如果缩略图确实无法辨认具体冷门/未收录游戏，严禁猜测或编造，必须将 game_name 统一设为 "未知游戏（待确认）"（以便进入人工认领队列），confidence 设为 35~55，并在 note 与 evidence 中如实写明简短画面特征（如 "像素风俯视角肉鸽，底部三格血条"）。
@@ -70,7 +70,7 @@ func buildAutoTagSystemPrompt(upName string, customPrompt string, localGames []m
 	for _, g := range localGames {
 		line := fmt.Sprintf("- [%s] %s", g.Type, g.Name)
 		if g.Parent != nil {
-			line += fmt.Sprintf(" (隶属 %s)", g.Parent.Name)
+			line += fmt.Sprintf(" (隶属 %s，类型 %s)", g.Parent.Name, g.SubKind)
 		}
 		if g.ReleaseDate != "" {
 			line += fmt.Sprintf(" | 发售:%s", g.ReleaseDate)

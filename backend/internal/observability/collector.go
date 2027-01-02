@@ -49,6 +49,7 @@ type Collector struct {
 	requestDrops atomic.Uint64
 	callDrops    atomic.Uint64
 	flushFailed  atomic.Bool
+	proxyHealth  atomic.Pointer[ProxyHealth]
 }
 
 func NewCollector(db *gorm.DB) *Collector {
@@ -134,12 +135,14 @@ func (c *Collector) RecordCall(r OutboundCall) {
 func (c *Collector) Requests(cursor *Cursor, limit int, match func(*RequestRecord) bool) Page[RequestRecord] {
 	page := c.requests.read(c.bootID, Inbound, cursor, limit, match)
 	page.DroppedTotal = c.requestDrops.Load()
+	page.ProxyHealth = c.proxyHealth.Load()
 	return page
 }
 
 func (c *Collector) Calls(cursor *Cursor, limit int, match func(*OutboundCall) bool) Page[OutboundCall] {
 	page := c.calls.read(c.bootID, Outbound, cursor, limit, match)
 	page.DroppedTotal = c.callDrops.Load()
+	page.ProxyHealth = c.proxyHealth.Load()
 	return page
 }
 

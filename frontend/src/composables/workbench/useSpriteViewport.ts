@@ -16,6 +16,10 @@ interface ViewportAnchor {
 
 const FOCUS_PADDING_SEC = 180
 
+export function inFocusWindow(item: UnifiedTimelineItem, streamTs: number) {
+  return streamTs >= item.start_time - FOCUS_PADDING_SEC && streamTs <= item.end_time + FOCUS_PADDING_SEC
+}
+
 export function useSpriteViewport({ timeline, lockedItem, focusedItem }: SpriteViewportOptions) {
   // 全景粗筛步长（默认每 180 秒一张，覆盖全部分P）
   const sampleIntervalSec = ref<number>(180)
@@ -70,9 +74,8 @@ export function useSpriteViewport({ timeline, lockedItem, focusedItem }: SpriteV
   const visibleCoarseFrames = computed<UnifiedTimelineFrame[]>(() => {
     const base = coarseFrames.value
     if (!focusOnlySelected.value || !lockedItem.value) return base
-    const lo = lockedItem.value.start_time - FOCUS_PADDING_SEC
-    const hi = lockedItem.value.end_time + FOCUS_PADDING_SEC
-    const filtered = base.filter((f) => f.stream_ts >= lo && f.stream_ts <= hi)
+    const item = lockedItem.value
+    const filtered = base.filter(frame => inFocusWindow(item, frame.stream_ts))
     return filtered.length > 0 ? filtered : base
   })
 
@@ -90,12 +93,6 @@ export function useSpriteViewport({ timeline, lockedItem, focusedItem }: SpriteV
       name: item.game_name,
     }
   })
-
-  function isFrameInFocusedRange(idx: number): boolean {
-    const b = focusFrameBounds.value
-    if (!b) return false
-    return idx >= b.startIdx && idx <= b.endIdx
-  }
 
   function getActiveSpriteScroller(): HTMLElement | null {
     const el = spriteScrollRef.value
@@ -341,10 +338,7 @@ export function useSpriteViewport({ timeline, lockedItem, focusedItem }: SpriteV
     const nextVal = !focusOnlySelected.value
     focusOnlySelected.value = nextVal
     if (nextVal && lockedItem.value) {
-      const inside =
-        anchor &&
-        anchor.streamTs >= lockedItem.value.start_time - FOCUS_PADDING_SEC &&
-        anchor.streamTs <= lockedItem.value.end_time + FOCUS_PADDING_SEC
+      const inside = anchor && inFocusWindow(lockedItem.value, anchor.streamTs)
       const targetTs = inside && anchor ? anchor.streamTs : lockedItem.value.start_time
       if (inside && anchor) {
         pinnedZoomAnchor = anchor
@@ -511,7 +505,7 @@ export function useSpriteViewport({ timeline, lockedItem, focusedItem }: SpriteV
   return {
     sampleIntervalSec, quickMarkBarRef, spriteScrollRef, isSpritesScrolled, thumbGridRef,
     anchorFlashFrameIdx, viewportStreamTs, hoveredCardIdx, popoverStyle, focusOnlySelected,
-    coarseFrames, visibleCoarseFrames, focusFrameBounds, isFrameInFocusedRange,
+    coarseFrames, visibleCoarseFrames, focusFrameBounds,
     getActiveSpriteScroller, getEffectiveAnchor, restoreViewportAnchor, resetSpriteViewport,
     scrollSpritesToTop, scrollToTimestampFrame, switchSampleInterval, toggleFocusOnlySelected,
     scheduleUpdateViewportCursor, handleSpritePaneScroll, getFineNeighborhood, onCardMouseEnter,

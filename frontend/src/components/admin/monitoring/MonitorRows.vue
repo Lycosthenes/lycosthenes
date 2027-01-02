@@ -19,6 +19,22 @@ function showTrace(row: MonitorRow, trigger: EventTarget | null) {
   else if (row.operation_id) emit('trace', { operation_id: row.operation_id }, trigger)
 }
 
+const purposes = { init: '初始化', prefetch: '预取', poll: '轮询' }
+const routeNames: Record<string, string> = {
+  'site/info': '站点信息', 'identity/me': '身份状态', 'feedback/mine': '我的反馈',
+  games: '游戏列表', 'games/:id': '游戏详情', 'games/search': '搜索游戏',
+  'games/random-deck': '随机片库', 'games/random-clip': '随机切片',
+  sessions: '回放列表', 'sessions/:id': '直播场次', 'sessions/lookup': '按 BV 查询场次',
+  'sessions/tagged-index': '已标记场次', 'sessions/:id/ai-drafts': 'AI 草稿',
+  videos: '录像列表', 'videos/:bvid': '录像详情', 'videos/:bvid/timeline-shots': '时间轴预览',
+  segments: '切片标记', 'collab/tasks': '协作广场', 'sync/status': '同步状态',
+  'telemetry/visits': '访问上报', 'telemetry/ui-preference': '界面偏好',
+  'annual-report': '年度报告', guestbook: '留言板', 'contributors/leaderboard': '贡献排行',
+}
+function businessName(row: MonitorRow) {
+  return routeNames[row.operation.replace('/api/v1/', '')]
+}
+
 function statusColor(row: MonitorRow) {
   if (row.status_code === undefined) return 'text-sky-300'
   if (row.status_code === null || row.status_code >= 500) return 'text-rose-300'
@@ -64,6 +80,10 @@ function source(row: MonitorRow) {
               </button>
             </td>
             <td class="pr-4 font-mono text-slate-200">
+              <div v-if="businessName(row) || row.target_name || row.purpose" class="mb-1 max-w-md truncate font-sans" :title="row.target_name">
+                <span v-if="row.purpose" class="mr-2 rounded bg-sky-400/10 px-1.5 py-0.5 text-sky-300">{{ purposes[row.purpose] }}</span>
+                {{ businessName(row) }} <span class="text-teal-200">{{ row.target_name }}</span>
+              </div>
               <span class="mr-1.5 text-teal-300">{{ row.method }}</span>{{ row.operation }}
               <span v-if="row.session_id" class="text-slate-400"> · 场次 #{{ row.session_id }}</span>
               <span v-if="row.game_id" class="text-slate-400"> · 游戏 #{{ row.game_id }}</span>

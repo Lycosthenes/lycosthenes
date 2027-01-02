@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AIJobDraftList from './AIJobDraftList.vue'
+import { useAIJobDrafts } from '../../composables/admin/useAIJobDrafts'
 import AdminTaskDiagnostics from './AdminTaskDiagnostics.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
@@ -28,13 +30,11 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
-  type AIDraftSegment,
   type AdminTaskAIJobRow,
   type AdminTasksOverview,
   type SyncTaskRunItem,
   type SystemAlertItem,
 } from '../../api/client'
-import { formatTimestamp } from '../../utils/format'
 
 const props = defineProps<{
   initialSubTab?: 'ai_queue' | 'sync_runs' | 'alerts'
@@ -82,39 +82,7 @@ const syncBusyMode = ref('')
 const actionBusy = ref('')
 
 // 展开查看 AI 任务草稿明细与内部识别日志 (evidence)
-const expandedJobIds = ref<Record<number, boolean>>({})
-const jobDraftsMap = ref<Record<number, AIDraftSegment[]>>({})
-const jobDraftsLoading = ref<Record<number, boolean>>({})
-
-async function toggleJobDrafts(jobId: number) {
-  if (expandedJobIds.value[jobId]) {
-    expandedJobIds.value[jobId] = false
-    return
-  }
-  expandedJobIds.value[jobId] = true
-  if (jobDraftsMap.value[jobId]) return
-  jobDraftsLoading.value[jobId] = true
-  try {
-    const res = await api.admin.getAIJobDrafts(jobId)
-    jobDraftsMap.value[jobId] = res.drafts || []
-  } catch (e: any) {
-    emit('toast', { type: 'err', text: e?.message || '加载草稿日志失败' })
-    expandedJobIds.value[jobId] = false
-  } finally {
-    jobDraftsLoading.value[jobId] = false
-  }
-}
-
-function draftStatusLabel(status?: string): { text: string; cls: string } {
-  switch (status) {
-    case 'adopted':
-      return { text: '已采纳', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
-    case 'dismissed':
-      return { text: '已跳过', cls: 'bg-slate-800 text-slate-400 border-slate-700' }
-    default:
-      return { text: '草稿', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/30' }
-  }
-}
+const { jobLogs, toggleJobDrafts } = useAIJobDrafts(text => emit('toast', { type: 'err', text }))
 
 let pollTimer: number | null = null
 
@@ -956,7 +924,7 @@ onUnmounted(() => {
                 @click="toggleJobDrafts(job.id)"
                 class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center gap-1 cursor-pointer"
               >
-                <ChevronUp v-if="expandedJobIds[job.id]" class="w-3 h-3" />
+                <ChevronUp v-if="jobLogs[job.id]?.expanded" class="w-3 h-3" />
                 <ChevronDown v-else class="w-3 h-3" />
                 识别日志
               </button>
@@ -1031,7 +999,7 @@ onUnmounted(() => {
                       @click="toggleJobDrafts(h.id)"
                       class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center gap-0.5 cursor-pointer"
                     >
-                      <ChevronUp v-if="expandedJobIds[h.id]" class="w-2.5 h-2.5" />
+                      <ChevronUp v-if="jobLogs[h.id]?.expanded" class="w-2.5 h-2.5" />
                       <ChevronDown v-else class="w-2.5 h-2.5" />
                       日志
                     </button>
@@ -1045,62 +1013,20 @@ onUnmounted(() => {
                 </div>
                 <!-- 若展开了某次历史尝试的识别日志 -->
                 <div
-                  v-if="expandedJobIds[h.id]"
+                  v-if="jobLogs[h.id]?.expanded"
                   class="mt-1.5 rounded-lg bg-slate-950/90 border border-slate-800 p-2 space-y-1"
                 >
-                  <div v-if="jobDraftsLoading[h.id]" class="py-2 text-center text-[11px] text-slate-400">
-                    <Loader2 class="w-3 h-3 inline animate-spin mr-1" />加载草稿识别日志...
-                  </div>
-                  <div v-else-if="!jobDraftsMap[h.id] || jobDraftsMap[h.id].length === 0" class="py-1 text-center text-[11px] text-slate-500">
-                    暂无草稿明细
-                  </div>
-                  <div
-                    v-else
-                    v-for="d in jobDraftsMap[h.id]"
-                    :key="d.id"
-                    class="px-2 py-1 rounded bg-slate-900/80 border border-slate-800/70 space-y-0.5"
-                  >
-                    <div class="flex flex-wrap items-center gap-2">
-                      <span class="font-mono text-sky-300">{{ formatTimestamp(d.start_time) }} ~ {{ formatTimestamp(d.end_time) }}</span>
-                      <span class="font-semibold text-white">{{ d.matched_game?.name || d.suggested_name || d.game_name || '未命名' }}</span>
-                      <span v-if="d.confidence > 0" class="font-mono text-slate-400">{{ d.confidence }}%</span>
-                    </div>
-                    <div class="text-slate-400 font-mono break-all">{{ d.evidence || '（无）' }}</div>
-                  </div>
+                  <AIJobDraftList :drafts="jobLogs[h.id].drafts" compact />
                 </div>
               </div>
             </div>
 
             <!-- 展开的草稿明细与内部识别日志 -->
             <div
-              v-if="expandedJobIds[job.id]"
+              v-if="jobLogs[job.id]?.expanded"
               class="rounded-xl bg-slate-950/80 border border-slate-800/90 p-2.5 space-y-1.5"
             >
-              <div v-if="jobDraftsLoading[job.id]" class="py-3 text-center text-[11px] text-slate-400">
-                <Loader2 class="w-3.5 h-3.5 inline animate-spin mr-1" />加载草稿识别日志...
-              </div>
-              <div v-else-if="!jobDraftsMap[job.id] || jobDraftsMap[job.id].length === 0" class="py-2 text-center text-[11px] text-slate-500">
-                暂无草稿明细
-              </div>
-              <div
-                v-else
-                v-for="d in jobDraftsMap[job.id]"
-                :key="d.id"
-                class="px-2.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800/70 flex flex-col gap-1"
-              >
-                <div class="flex flex-wrap items-center gap-2 text-[11px]">
-                  <span class="font-mono text-sky-300">{{ formatTimestamp(d.start_time) }} ~ {{ formatTimestamp(d.end_time) }}</span>
-                  <span class="font-semibold text-white">{{ d.matched_game?.name || d.suggested_name || d.game_name || '未命名' }}</span>
-                  <span class="px-1.5 py-0.5 rounded border text-[10px]" :class="draftStatusLabel(d.status).cls">
-                    {{ draftStatusLabel(d.status).text }}
-                  </span>
-                  <span v-if="d.confidence > 0" class="font-mono text-slate-400">置信度 {{ d.confidence }}%</span>
-                  <span v-if="d.note" class="text-amber-300">备注：{{ d.note }}</span>
-                </div>
-                <div class="text-[11px] text-slate-400 font-mono break-all">
-                  <span class="text-slate-500">识别日志：</span>{{ d.evidence || '（无）' }}
-                </div>
-              </div>
+              <AIJobDraftList :drafts="jobLogs[job.id].drafts" />
             </div>
           </div>
         </div>

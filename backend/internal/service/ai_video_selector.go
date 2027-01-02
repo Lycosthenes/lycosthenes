@@ -22,7 +22,16 @@ func PickBestAnalysisVideo(videos []model.Video, preferredBVID string) model.Vid
 }
 
 func pickBestAnalysisVideo(videos []model.Video, preferredBVID string) model.Video {
+	if len(videos) == 0 {
+		return model.Video{}
+	}
 	pref := strings.TrimSpace(preferredBVID)
+	if pref == "" {
+		if daily := DailyRecordings(videos, ""); len(daily) > 0 {
+			videos = daily
+		}
+	}
+	videos = analysisSources(videos)
 	if pref != "" {
 		for _, v := range videos {
 			if strings.EqualFold(v.BVID, pref) {
@@ -93,38 +102,31 @@ func pickBestAnalysisVideo(videos []model.Video, preferredBVID string) model.Vid
 	return best
 }
 
-// computeCoveredDuration 计算一组视频在场次统一时间轴上合并覆盖的总有效时长（避免重叠区间重复计数）
-func computeCoveredDuration(videos []model.Video) float64 {
-	type interval struct{ s, e float64 }
-	ivs := make([]interval, 0, len(videos))
-	for _, v := range videos {
-		if v.Duration <= 0 {
+// 用有效分 P 的总秒数比较分析源，避免把平行版本和断流空档当作内容。
+func analysisSources(videos []model.Video) []model.Video {
+	out := append([]model.Video(nil), videos...)
+	for i := range out {
+		v := &out[i]
+		if len(v.Parts) == 0 {
 			continue
 		}
-		ivs = append(ivs, interval{s: v.OffsetSec, e: v.OffsetSec + float64(v.Duration)})
-	}
-	if len(ivs) == 0 {
-		return 0
-	}
-	sort.Slice(ivs, func(i, j int) bool {
-		if ivs[i].s != ivs[j].s {
-			return ivs[i].s < ivs[j].s
+		v.Parts = timelinePartsForVideo(v)
+		seconds := 0
+		for _, p := range v.Parts {
+			seconds += max(0, p.Duration)
 		}
-		return ivs[i].e < ivs[j].e
-	})
+		if seconds > 0 || len(v.Parts) == 0 {
+			v.Duration = seconds
+		}
+	}
+	return out
+}
+
+func computeCoveredDuration(videos []model.Video) float64 {
 	total := 0.0
-	curS, curE := ivs[0].s, ivs[0].e
-	for _, iv := range ivs[1:] {
-		if iv.s <= curE {
-			if iv.e > curE {
-				curE = iv.e
-			}
-		} else {
-			total += curE - curS
-			curS, curE = iv.s, iv.e
-		}
+	for _, span := range coveredIntervals(videos) {
+		total += span.End - span.Start
 	}
-	total += curE - curS
 	return total
 }
 
@@ -162,7 +164,7 @@ func selectAnalysisVideos(videos []model.Video, preferredBVID string) []model.Vi
 	}
 	// 检查同源/同UP/同变体的顺延串联第三方多稿（如历史录播按上下半场拆稿并已计算 offset_sec）
 	if primary.SourceType != model.SourceOfficial {
-		if chain := collectSequentialSiblingChain(videos, primary); len(chain) > 1 {
+		if chain := collectSequentialSiblingChain(DailyRecordings(videos, primary.StreamDate), primary); len(chain) > 1 {
 			return chain
 		}
 	}
@@ -185,6 +187,7 @@ func collectSequentialSiblingChain(videos []model.Video, primary model.Video) []
 				continue
 			}
 		}
+		EnrichVideoTimeline(&v)
 		siblings = append(siblings, v)
 	}
 	if len(siblings) <= 1 {

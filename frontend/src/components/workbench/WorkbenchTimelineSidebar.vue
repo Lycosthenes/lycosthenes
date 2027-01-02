@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import LoadingButton from '../ui/LoadingButton.vue'
+import { feedbackCategoryLabel } from '../../utils/feedbackMeta'
 import {
   Bot,
   Check,
@@ -24,11 +26,11 @@ import type {
 } from '../../api/client'
 import {
   confidenceBadgeClass,
-  feedbackCategoryLabel,
   mapStreamTsToTimelineVideo,
   shortSlotLabel,
 } from '../../composables/workbench/timelineComposer'
-import type { MappedVideoPosition, UnifiedTimelineItem } from '../../composables/workbench/types'
+import { itemSegmentUUID } from '../../composables/workbench/timelineItems'
+import type { MappedVideoPosition, UnifiedTimelineItem, TimelineSelectionOptions } from '../../composables/workbench/types'
 import { buildBiliVideoLink, getBiliLinkTarget } from '../../utils/biliLink'
 import { formatTimestamp } from '../../utils/format'
 
@@ -52,7 +54,7 @@ const props = defineProps<{
   resolveFeedbackNote: string
   resolvingFeedbackId: number | null
   openSessionFeedbacks: PublicFeedbackItem[]
-  sessionFeedbacks: PublicFeedbackItem[]
+  feedbackBySegment: Map<string, PublicFeedbackItem[]>
   hiddenCompetingCount: number
   showAllVersions: boolean
   lockedItem: UnifiedTimelineItem | null
@@ -77,7 +79,7 @@ const emit = defineEmits<{
     e: 'select-item',
     payload: {
       item: UnifiedTimelineItem
-      opts?: { toggle?: boolean; scrollSprites?: boolean; scrollSidebar?: boolean; targetEnd?: boolean }
+      opts?: TimelineSelectionOptions
     }
   ): void
   (e: 'hover-item', key: string | null): void
@@ -90,16 +92,8 @@ const emit = defineEmits<{
   (e: 'dismiss-draft', draftId: string): void
 }>()
 
-function itemSegmentUUID(item: UnifiedTimelineItem): string {
-  if (item.origin === 'human' && item.segment) return item.segment.uuid
-  if (item.origin === 'ai' && item.draft) return `ai-draft-${item.draft.id}`
-  return ''
-}
-
-function openFeedbacksForItem(item: UnifiedTimelineItem): PublicFeedbackItem[] {
-  const uid = itemSegmentUUID(item)
-  if (!uid) return []
-  return props.sessionFeedbacks.filter((f) => f.segment_uuid === uid && f.status !== 'resolved')
+function openFeedbacksForItem(item: UnifiedTimelineItem) {
+  return props.feedbackBySegment.get(itemSegmentUUID(item)) ?? []
 }
 
 function mapStart(streamTs: number): MappedVideoPosition {
@@ -171,15 +165,16 @@ function mapStart(streamTs: number): MappedVideoPosition {
       v-if="isAdminMode && pendingAIDraftsCount > 0"
       class="flex flex-wrap items-center gap-1.5 p-2 rounded-xl bg-slate-950/75 border border-violet-500/25"
     >
-      <button
+      <LoadingButton
         @click="emit('adopt-ai', {})"
-        :disabled="adoptingAI"
-        class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-semibold text-white inline-flex items-center gap-1 cursor-pointer"
+        :loading="adoptingAI"
+        small
+        :icon="CheckCheck"
+        loading-text="入库中..."
+        class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-[11px] font-semibold text-white gap-1"
       >
-        <Loader2 v-if="adoptingAI" class="w-3 h-3 animate-spin" />
-        <CheckCheck v-else class="w-3 h-3" />
-        <span>{{ adoptingAI ? '入库中...' : `采纳全部 (${pendingAIDraftsCount})` }}</span>
-      </button>
+        采纳全部 ({{ pendingAIDraftsCount }})
+      </LoadingButton>
       <button
         v-if="highConfPendingDraftsCount > 0 && highConfPendingDraftsCount < pendingAIDraftsCount"
         @click="emit('adopt-ai', { minConfidence: 75 })"
@@ -531,6 +526,7 @@ function mapStart(streamTs: number): MappedVideoPosition {
             <div v-if="item.origin === 'human' && item.segment" class="flex items-center gap-1 shrink-0" @click.stop>
               <button
                 @click="emit('vote', { seg: item.segment, dir: 1 })"
+                :aria-label="`赞同此片段，当前 ${item.upvotes ?? 0} 票`"
                 class="px-1.5 py-0.5 rounded-md bg-slate-950/75 hover:bg-emerald-500/25 border border-slate-700/80 text-[10px] text-slate-200 hover:text-emerald-300 flex items-center gap-0.5 cursor-pointer backdrop-blur-[2px]"
               >
                 <ThumbsUp class="w-2.5 h-2.5" />
@@ -538,6 +534,7 @@ function mapStart(streamTs: number): MappedVideoPosition {
               </button>
               <button
                 @click="emit('vote', { seg: item.segment, dir: -1 })"
+                :aria-label="`反对此片段，当前 ${item.downvotes ?? 0} 票`"
                 class="px-1.5 py-0.5 rounded-md bg-slate-950/75 hover:bg-rose-500/25 border border-slate-700/80 text-[10px] text-slate-300 hover:text-rose-300 flex items-center gap-0.5 cursor-pointer backdrop-blur-[2px]"
               >
                 <ThumbsDown class="w-2.5 h-2.5" />

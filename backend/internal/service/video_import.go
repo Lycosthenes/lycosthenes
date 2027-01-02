@@ -241,7 +241,7 @@ func (s *StreamSyncService) UpsertVideoFromView(
 	var firstRoomTitle string
 	hasPartClock := false
 	if len(view.Pages) > 0 {
-		if recT, rt, ok := ParseRecorderPartMetaWithBaseYear(view.Pages[0].Part, baseYear); ok {
+		if recT, rt, ok := firstRecordingClock(view.Pages[0].Part, baseYear); ok {
 			firstPartClock = recT
 			firstRoomTitle = rt
 			hasPartClock = true
@@ -307,8 +307,12 @@ func (s *StreamSyncService) UpsertVideoFromView(
 		if exists {
 			previous = &video
 		}
+		incoming := model.Video{Title: view.Title, PubDate: pubTime, OffsetSec: opts.OffsetSec}
+		if hasPartClock {
+			incoming.RecordingStart = &firstPartClock
+		}
 		status, partsChanged := EvaluateVideoSyncStatus(previous, int(prevPartsCount), len(view.Pages),
-			view.Duration, sess.StreamDate, pubTime, now, policy)
+			view.Duration, sess.StreamDate, pubTime, now, policy, incoming)
 		video.SessionID = sess.ID
 		video.BVID = view.BVID
 		video.AID = view.AID
@@ -343,6 +347,12 @@ func (s *StreamSyncService) UpsertVideoFromView(
 		}
 		if err := syncVideoParts(tx, video.ID, view); err != nil {
 			return err
+		}
+		if !exists || partsChanged {
+			if err := tx.Model(&model.StreamSession{}).Where("id = ?", video.SessionID).
+				UpdateColumn("last_recording_growth_at", now.UTC()).Error; err != nil {
+				return err
+			}
 		}
 		if oldSessionID != 0 && oldSessionID != video.SessionID {
 			if _, err := recomputeSessionOfficialOffsets(tx, oldSessionID); err != nil {

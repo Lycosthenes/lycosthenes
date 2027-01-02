@@ -13,7 +13,7 @@ import (
 const visitRetention = 7 * 24 * time.Hour
 
 // VisitEvent 只存已校验的匿名操作。EventID 每次操作独立生成，只在重试时复用。
-// SessionID 是直播场次编号。游戏访问只填 GameID，回放跳转只填 SessionID 和 Variant。
+// SessionID 是直播场次编号。回放可另带来源游戏，VisitKey 只用于短期匿名会话。
 type VisitEvent struct {
 	EventID    string `gorm:"primaryKey;not null;size:64" json:"-"`
 	OccurredMS int64  `gorm:"not null;index:idx_visit_time"`
@@ -22,6 +22,13 @@ type VisitEvent struct {
 	SessionID  uint   `gorm:"not null"`
 	GameID     uint   `gorm:"not null"`
 	Variant    string `gorm:"not null;size:16"`
+	Entry      string `gorm:"not null;default:'';size:16"`
+	Device     string `gorm:"not null;default:'';size:16"`
+	Action     string `gorm:"not null;default:'';size:16"`
+	BVID       string `gorm:"not null;default:'';size:32"`
+	Part       int    `gorm:"not null;default:0"`
+	StartSec   *int
+	VisitKey   string `gorm:"not null;default:'';size:32;index:idx_visit_key"`
 }
 
 func (VisitEvent) TableName() string { return "visit_events" }
@@ -30,9 +37,13 @@ func AddVisit(ctx context.Context, db *gorm.DB, e VisitEvent) error {
 	if db == nil {
 		return errors.New("访问统计数据库未初始化")
 	}
-	return db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "event_id"}}, DoNothing: true,
-	}).Create(&e).Error
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		inserted := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "event_id"}}, DoNothing: true}).Create(&e)
+		if inserted.Error != nil || inserted.RowsAffected == 0 {
+			return inserted.Error
+		}
+		return addDaily(tx, e)
+	})
 }
 
 // CleanupVisits 每次最多清理一批。满批时通知调用方在下个刷新周期继续。
@@ -44,11 +55,16 @@ func CleanupVisits(ctx context.Context, db *gorm.DB, now time.Time) (bool, error
 	expired := db.Model(&VisitEvent{}).Select("event_id").
 		Where("occurred_ms <= ?", now.Add(-visitRetention).UnixMilli()).Order("occurred_ms").Limit(cleanupBatch)
 	result := db.Where("event_id IN (?)", expired).Delete(&VisitEvent{})
-	return result.RowsAffected == cleanupBatch, result.Error
+	if result.Error != nil {
+		return false, result.Error
+	}
+	more, err := cleanupDaily(db, now)
+	return result.RowsAffected == cleanupBatch || more, err
 }
 
 // ReplayOpens 包含 VersionSelects。按版本分布的分母为全部跳转次数。
 type VisitCounts struct {
+	PageViews      int64 `json:"page_views"`
 	GameOpens      int64 `json:"game_opens"`
 	ReplayOpens    int64 `json:"replay_opens"`
 	VersionSelects int64 `json:"version_selects"`
@@ -58,6 +74,7 @@ type VisitCounts struct {
 }
 
 func (c *VisitCounts) add(v VisitCounts) {
+	c.PageViews += v.PageViews
 	c.GameOpens += v.GameOpens
 	c.ReplayOpens += v.ReplayOpens
 	c.VersionSelects += v.VersionSelects
@@ -88,6 +105,7 @@ type VisitSession struct {
 }
 
 type VisitOverview struct {
+	Audience  VisitAudience     `json:"audience"`
 	AsOf      time.Time         `json:"as_of"`
 	PeriodSec int64             `json:"period_sec"`
 	Summary   VisitCounts       `json:"summary"`
@@ -142,6 +160,7 @@ func ReadVisits(ctx context.Context, db *gorm.DB, now time.Time, window time.Dur
 		}
 		if err := events().Select(`
 			(occurred_ms - ?) / ? AS bucket,
+			COUNT(*) FILTER (WHERE event_kind = 'page_view') AS page_views,
 			COUNT(*) FILTER (WHERE event_kind = 'game_open') AS game_opens,
 			COUNT(*) FILTER (WHERE event_kind IN ('replay_open', 'version_select')) AS replay_opens,
 			COUNT(*) FILTER (WHERE event_kind = 'version_select') AS version_selects, `+visitVersions,
@@ -151,6 +170,9 @@ func ReadVisits(ctx context.Context, db *gorm.DB, now time.Time, window time.Dur
 		for _, p := range points {
 			o.Trend[p.Bucket].VisitCounts = p.VisitCounts
 			o.Summary.add(p.VisitCounts)
+		}
+		if err := readAudience(tx, start*1000, now, &o.Audience); err != nil {
+			return err
 		}
 		if o.Summary.GameOpens > 0 {
 			top := events().Where("event_kind = 'game_open'").Select("game_id, COUNT(*) AS count").

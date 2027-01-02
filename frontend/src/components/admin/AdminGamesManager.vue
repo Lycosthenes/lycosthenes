@@ -1,4 +1,13 @@
 <script setup lang="ts">
+import GameExternalSearch from './GameExternalSearch.vue'
+import GameMetadataFields from './GameMetadataFields.vue'
+import GameParentSelect from '../games/GameParentSelect.vue'
+import { applyGameCandidate, gameMetadataForm, type GameCandidate, type GameMetadataForm } from './gameMetadata'
+import FormModal from '../ui/FormModal.vue'
+import LoadingButton from '../ui/LoadingButton.vue'
+import Pagination from '../ui/Pagination.vue'
+import { usePagination } from '../../composables/usePagination'
+import { subKindBadge } from '../../utils/gameMeta'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   CopyCheck,
@@ -14,7 +23,6 @@ import {
   Trash2,
   Upload,
   Wand2,
-  X,
 } from 'lucide-vue-next'
 import {
   api,
@@ -23,8 +31,6 @@ import {
   type AdminGameItem,
   type AdminGameSummary,
   type AdminMergePreview,
-  type BangumiCandidate,
-  type SteamCandidate,
 } from '../../api/client'
 
 const emit = defineEmits<{
@@ -43,6 +49,7 @@ type HealthFilter =
   | 'no_ext_id'
   | 'english_name'
   | 'has_parent'
+  | 'multi_source'
   | 'orphans'
 type SortKey = 'sessions' | 'ai_drafts' | 'segments' | 'missing' | 'id_desc' | 'name'
 
@@ -66,7 +73,7 @@ const summary = ref<AdminGameSummary>({
   has_parent: 0,
 })
 const standardPlatforms = ref<string[]>([
-  'Steam', 'PC', 'Switch', 'Switch 2', 'PS5', 'PS4', 'PS3', 'Xbox', 'PSP', 'PSV', '3DS', 'NDS', 'GBA', '手游',
+  'Web', 'Android', 'iOS', 'PC', 'Switch', 'Switch 2', 'PS5', 'PS4', 'PS3', 'Xbox', 'PSP', 'PSV', '3DS', 'NDS', 'GBA', '手游',
 ])
 const standardGenres = ref<string[]>([
   '动作', '冒险', '角色扮演', '策略', '肉鸽', '模拟', '生存', '沙盒', '休闲',
@@ -77,13 +84,13 @@ const standardGenres = ref<string[]>([
 const query = ref('')
 const healthFilter = ref<HealthFilter>('all')
 const sortKey = ref<SortKey>('sessions')
-const page = ref(1)
 const PAGE_SIZE = 30
 
 // Multi-select batch
 const selectedIds = ref<Set<number>>(new Set())
 const batchPlatValue = ref('')
 const batchGenreValue = ref('')
+const batchSubKind = ref('')
 const batchParentId = ref<number | ''>('')
 const batchBusy = ref(false)
 
@@ -108,52 +115,24 @@ const editSaving = ref(false)
 const coverUploading = ref(false)
 const coverDragOver = ref(false)
 const coverFileInput = ref<HTMLInputElement | null>(null)
-const editForm = ref({
-  type: 'non_steam' as 'steam' | 'non_steam' | 'category',
-  name: '',
-  name_en: '',
-  aliases: '',
-  steam_appid: '' as number | '',
-  bangumi_id: '' as number | '',
-  platforms: '',
-  genres: '',
-  release_date: '',
-  quick_tags: '',
-  sub_kind: '',
-  parent_id: '' as number | '',
-  header_image: '',
-  color: '#3b82f6',
-})
+const fieldLabels: Record<string, string> = {
+  name_en: '英文 / 原名', aliases: '别名', header_image: '封面', release_date: '发售日期',
+  platforms: '运行平台', genres: '题材',
+}
+const editLocks = ref<string[]>([])
+const extraSources = ref<Array<{ source: string; external_id: string }>>([])
+const enrichWarnings = ref<string[]>([])
+const multiSourceCount = computed(() => games.value.filter(g => (g.sources?.length || 0) > 1).length)
+const editForm = ref(gameMetadataForm())
 
-// External lookup inside Edit / Create modal
-const extSearchQuery = ref('')
-const extSearching = ref(false)
-const extSteamResults = ref<SteamCandidate[]>([])
-const extBangumiResults = ref<BangumiCandidate[]>([])
+watch(() => editForm.value.steam_appid, id => {
+  if (editForm.value.type !== 'category') editForm.value.type = id ? 'steam' : 'non_steam'
+})
 
 // Create Modal
 const showCreateModal = ref(false)
 const createSaving = ref(false)
-const createSearchQuery = ref('')
-const createSearching = ref(false)
-const createSteamResults = ref<SteamCandidate[]>([])
-const createBangumiResults = ref<BangumiCandidate[]>([])
-const createForm = ref({
-  type: 'non_steam' as 'steam' | 'non_steam' | 'category',
-  name: '',
-  name_en: '',
-  aliases: '',
-  steam_appid: '' as number | '',
-  bangumi_id: '' as number | '',
-  platforms: '',
-  genres: '',
-  release_date: '',
-  header_image: '',
-  quick_tags: '',
-  sub_kind: '',
-  parent_id: '' as number | '',
-  color: '',
-})
+const createForm = ref(gameMetadataForm())
 
 function notify(type: 'ok' | 'err', text: string) {
   emit('toast', type, text)
@@ -198,7 +177,9 @@ const filteredGames = computed(() => {
   const list = games.value.filter((g) => {
     if (hf !== 'all') {
       const flags = g.missing_flags || []
-      if (hf === 'orphans') {
+      if (hf === 'multi_source') {
+        if ((g.sources?.length || 0) < 2) return false
+      } else if (hf === 'orphans') {
         if (!g.is_orphan) return false
       } else if (hf === 'has_parent') {
         if (!g.parent_id && !(g.children_count && g.children_count > 0)) return false
@@ -209,7 +190,11 @@ const filteredGames = computed(() => {
     if (!q) return true
     return (
       String(g.id) === q ||
+      g.sources?.some(s => (s.source + ' ' + s.external_id).toLowerCase().includes(q)) ||
       g.name.toLowerCase().includes(q) ||
+      (g.parent?.name || '').toLowerCase().includes(q) ||
+      (g.modrinth_id || '').toLowerCase().includes(q) ||
+      (g.sub_kind && subKindBadge(g.sub_kind).includes(q)) ||
       (g.name_en || '').toLowerCase().includes(q) ||
       (g.aliases || '').toLowerCase().includes(q) ||
       (g.platforms || '').toLowerCase().includes(q) ||
@@ -239,15 +224,9 @@ const filteredGames = computed(() => {
   return copy
 })
 
-const totalPages = computed(() => Math.max(1, Math.ceil(filteredGames.value.length / PAGE_SIZE)))
-const pagedGames = computed(() => {
-  const start = (page.value - 1) * PAGE_SIZE
-  return filteredGames.value.slice(start, start + PAGE_SIZE)
-})
-
-watch([query, healthFilter, sortKey], () => {
-  page.value = 1
-})
+const { page, totalPages, pagedItems: pagedGames } = usePagination(
+  filteredGames, PAGE_SIZE, [query, healthFilter, sortKey]
+)
 
 function toggleSelect(id: number) {
   const next = new Set(selectedIds.value)
@@ -279,95 +258,16 @@ function clearSelection() {
 // --- Edit Modal ---
 function openEdit(g: AdminGameItem) {
   editingGame.value = g
-  editForm.value = {
-    type: g.type,
-    name: g.name || '',
-    name_en: g.name_en || '',
-    aliases: g.aliases || '',
-    steam_appid: g.steam_appid ?? '',
-    bangumi_id: g.bangumi_id ?? '',
-    platforms: g.platforms || '',
-    genres: g.genres || '',
-    release_date: g.release_date || '',
-    quick_tags: g.quick_tags || '',
-    sub_kind: g.sub_kind || '',
-    parent_id: g.parent_id ?? '',
-    header_image: g.header_image || '',
-    color: g.color || '#3b82f6',
-  }
-  extSearchQuery.value = g.name || g.name_en || ''
-  extSteamResults.value = []
-  extBangumiResults.value = []
+  editLocks.value = (g.locked_fields || '').split(',').filter(Boolean)
+  extraSources.value = (g.sources || []).filter(s => !['steam','bangumi','modrinth'].includes(s.source))
+    .map(({ source, external_id }) => ({ source, external_id }))
+  editForm.value = gameMetadataForm(g)
 }
 
-function toggleCSVChip(field: 'platforms' | 'genres', tag: string, target: { platforms: string; genres: string }) {
-  const list = target[field]
-    .split(/[,，、]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const idx = list.findIndex((x) => x.toLowerCase() === tag.toLowerCase())
-  if (idx >= 0) list.splice(idx, 1)
-  else list.push(tag)
-  target[field] = list.join(',')
-}
-
-function hasCSVChip(raw: string, tag: string): boolean {
-  return raw
-    .split(/[,，、]/)
-    .map((s) => s.trim().toLowerCase())
-    .includes(tag.toLowerCase())
-}
-
-async function runExternalSearch(mode: 'edit' | 'create') {
-  const q = (mode === 'edit' ? extSearchQuery.value : createSearchQuery.value).trim()
-  if (!q) return
-  if (mode === 'edit') extSearching.value = true
-  else createSearching.value = true
-  try {
-    const res = await api.searchGamesForTagging(q, true, undefined, '', true)
-    if (mode === 'edit') {
-      extSteamResults.value = (res.steam || []).slice(0, 6)
-      extBangumiResults.value = (res.bangumi || []).slice(0, 6)
-    } else {
-      createSteamResults.value = (res.steam || []).slice(0, 6)
-      createBangumiResults.value = (res.bangumi || []).slice(0, 6)
-    }
-  } catch (e: any) {
-    notify('err', e.message || '外部库检索失败')
-  } finally {
-    if (mode === 'edit') extSearching.value = false
-    else createSearching.value = false
-  }
-}
-
-function applySteamCandidate(cand: SteamCandidate, target: typeof editForm.value, overwrite: boolean) {
-  target.steam_appid = cand.appid
-  target.type = 'steam'
-  if (overwrite || !target.name) target.name = cand.name
-  if (overwrite || !target.name_en) target.name_en = cand.name_en || target.name_en
-  if (overwrite || !target.header_image) target.header_image = cand.header_image
-  if (overwrite || !target.genres) target.genres = cand.genres || target.genres
-  if (overwrite || !target.release_date) target.release_date = cand.release_date || target.release_date
-  if (!hasCSVChip(target.platforms, 'Steam')) {
-    target.platforms = target.platforms ? `${target.platforms},Steam` : 'Steam'
-  }
-  notify('ok', `已回填 Steam #${cand.appid}（点击保存后落盘并本地化封面）`)
-}
-
-function applyBangumiCandidate(cand: BangumiCandidate, target: typeof editForm.value, overwrite: boolean) {
-  target.bangumi_id = cand.bangumi_id
-  if (overwrite || !target.name) target.name = cand.name
-  if (overwrite || !target.name_en) target.name_en = cand.name_en || target.name_en
-  if (overwrite || !target.header_image) target.header_image = cand.header_image || target.header_image
-  const rel = cand.release_date || cand.air_date || ''
-  if (overwrite || !target.release_date) target.release_date = rel || target.release_date
-  if (cand.platforms?.length && (overwrite || !target.platforms)) {
-    target.platforms = cand.platforms.join(',')
-  }
-  if (cand.genres?.length && (overwrite || !target.genres)) {
-    target.genres = cand.genres.join(',')
-  }
-  notify('ok', `已回填 Bangumi #${cand.bangumi_id}（点击保存后落盘并本地化封面）`)
+function applyCandidate(form: GameMetadataForm, candidate: GameCandidate, overwrite: boolean) {
+  applyGameCandidate(form, candidate, overwrite)
+  const source = 'appid' in candidate ? `Steam #${candidate.appid}` : `Bangumi #${candidate.bangumi_id}`
+  notify('ok', `已回填 ${source}（点击保存后落盘并本地化封面）`)
 }
 
 async function saveEdit() {
@@ -384,6 +284,9 @@ async function saveEdit() {
       release_date: editForm.value.release_date,
       quick_tags: editForm.value.quick_tags,
       sub_kind: editForm.value.sub_kind,
+      modrinth_id: editForm.value.modrinth_id.trim(),
+      locked_fields: editLocks.value,
+      extra_sources: extraSources.value,
       header_image: editForm.value.header_image,
       color: editForm.value.color,
     }
@@ -471,25 +374,7 @@ function handleWindowPaste(ev: ClipboardEvent) {
 
 // --- Create Modal ---
 function openCreateModal() {
-  createForm.value = {
-    type: 'non_steam',
-    name: '',
-    name_en: '',
-    aliases: '',
-    steam_appid: '',
-    bangumi_id: '',
-    platforms: '',
-    genres: '',
-    release_date: '',
-    header_image: '',
-    quick_tags: '',
-    sub_kind: '',
-    parent_id: '',
-    color: '',
-  }
-  createSearchQuery.value = ''
-  createSteamResults.value = []
-  createBangumiResults.value = []
+  createForm.value = gameMetadataForm()
   showCreateModal.value = true
 }
 
@@ -512,7 +397,8 @@ async function submitCreate() {
       release_date: createForm.value.release_date.trim(),
       header_image: createForm.value.header_image.trim(),
       quick_tags: createForm.value.quick_tags.trim(),
-      sub_kind: createForm.value.sub_kind,
+      modrinth_id: createForm.value.modrinth_id.trim() || undefined,
+      sub_kind: createForm.value.parent_id ? createForm.value.sub_kind : '',
       parent_id: createForm.value.parent_id ? Number(createForm.value.parent_id) : undefined,
       color: createForm.value.color.trim() || undefined,
     })
@@ -602,12 +488,13 @@ async function runBatch(
       game_ids: ids,
       value: action === 'add_platforms' ? batchPlatValue.value : action === 'add_genres' ? batchGenreValue.value : '',
       parent_id: action === 'set_parent' ? (batchParentId.value ? Number(batchParentId.value) : null) : undefined,
-      sub_kind: action === 'set_parent' && batchParentId.value ? 'modpack' : '',
+      sub_kind: action === 'set_parent' && batchParentId.value ? batchSubKind.value : '',
     })
     notify('ok', `批量操作完成：共更新 ${res.affected} 款游戏`)
     batchPlatValue.value = ''
     batchGenreValue.value = ''
     batchParentId.value = ''
+    batchSubKind.value = ''
     clearSelection()
     await loadGames()
     emit('changed')
@@ -623,13 +510,15 @@ async function scanEnrich(gameIds?: number[]) {
   subTab.value = 'enrich'
   enrichScanning.value = true
   enrichSuggestions.value = []
+  enrichWarnings.value = []
   enrichChecked.value = new Set()
   try {
     const res = await api.admin.previewEnrichGames(gameIds, 25)
     enrichScanned.value = res.scanned
     enrichSuggestions.value = res.suggestions || []
-    enrichChecked.value = new Set(enrichSuggestions.value.map((s) => s.game_id))
-    if (enrichSuggestions.value.length === 0) {
+    enrichWarnings.value = res.warnings || []
+    enrichChecked.value = new Set(enrichSuggestions.value.filter(s => s.confidence === 'high').map(s => s.game_id))
+    if (!enrichWarnings.value.length && enrichSuggestions.value.length === 0) {
       notify('ok', `已扫描 ${res.scanned} 款游戏，暂无新的高置信度外部元数据可补全`)
     }
   } catch (e: any) {
@@ -652,6 +541,7 @@ async function applyEnrichSelected() {
     .map((s) => ({
       game_id: s.game_id,
       proposed: s.proposed,
+      bound_ids: s.bound_ids,
       bangumi_id: s.bangumi_id,
       overwrite: false,
     }))
@@ -795,6 +685,7 @@ onUnmounted(() => {
             { id: 'no_release_date', label: `缺发售日 (${summary.missing_release})`, warn: false },
             { id: 'no_ext_id', label: `无外源ID (${summary.missing_ext_id})`, warn: false },
             { id: 'english_name', label: `纯英文主名 (${summary.english_only_name})`, warn: false },
+            { id: 'multi_source', label: `多来源 (${multiSourceCount})`, warn: false },
             { id: 'has_parent', label: `父子层级 (${summary.has_parent})`, warn: false },
             { id: 'orphans', label: `0引用孤儿 (${summary.orphans})`, warn: summary.orphans > 0 },
           ] as const"
@@ -836,21 +727,7 @@ onUnmounted(() => {
 
         <div class="flex items-center gap-2 text-slate-400">
           <span>匹配 <strong class="text-slate-200">{{ filteredGames.length }}</strong> 款</span>
-          <button
-            @click="page = Math.max(1, page - 1)"
-            :disabled="page <= 1"
-            class="px-2 py-1 rounded bg-slate-900 border border-slate-800 disabled:opacity-40 hover:bg-slate-800 text-slate-200 cursor-pointer"
-          >
-            上一页
-          </button>
-          <span class="font-mono text-slate-300">{{ page }} / {{ totalPages }}</span>
-          <button
-            @click="page = Math.min(totalPages, page + 1)"
-            :disabled="page >= totalPages"
-            class="px-2 py-1 rounded bg-slate-900 border border-slate-800 disabled:opacity-40 hover:bg-slate-800 text-slate-200 cursor-pointer"
-          >
-            下一页
-          </button>
+          <Pagination v-model:page="page" :total-pages="totalPages" />
         </div>
       </div>
 
@@ -873,10 +750,12 @@ onUnmounted(() => {
             <button @click="runBatch('add_genres')" :disabled="batchBusy" class="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white cursor-pointer">追加类型</button>
           </div>
           <div class="flex items-center gap-1">
-            <select v-model="batchParentId" class="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white max-w-[150px]">
-              <option value="">设为顶级游戏</option>
-              <option v-for="pg in parentGameOptions.slice(0, 80)" :key="pg.id" :value="pg.id">#{{ pg.id }} {{ pg.name }}</option>
-            </select>
+            <GameParentSelect
+              v-model:parent-id="batchParentId"
+              v-model:sub-kind="batchSubKind"
+              mode="batch"
+              :games="parentGameOptions"
+            />
             <button @click="runBatch('set_parent')" :disabled="batchBusy" class="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer">设父级</button>
           </div>
           <button
@@ -952,10 +831,11 @@ onUnmounted(() => {
                   <div v-if="g.name_en" class="text-[11px] text-slate-400 truncate">{{ g.name_en }}</div>
                   <div v-if="g.aliases" class="text-[10px] text-slate-500 truncate" :title="g.aliases">别名：{{ g.aliases }}</div>
                   <div class="flex flex-wrap items-center gap-1 mt-1">
-                    <span v-if="g.steam_appid" class="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-300 font-mono text-[10px]">Steam {{ g.steam_appid }}</span>
-                    <span v-if="g.bangumi_id" class="px-1.5 py-0.2 rounded bg-pink-500/15 text-pink-300 font-mono text-[10px]">BGM {{ g.bangumi_id }}</span>
+                    <span v-for="src in g.sources" :key="src.source" class="px-1.5 rounded bg-sky-500/15 text-sky-300 font-mono text-[10px]">
+                      {{ src.source }} {{ src.external_id }}
+                    </span>
                     <span v-if="g.parent?.name" class="px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 text-[10px]">
-                      <Layers class="w-2.5 h-2.5 inline mr-0.5" />{{ g.parent.name }} · {{ g.sub_kind || '子项' }}
+                      <Layers class="w-2.5 h-2.5 inline mr-0.5" />{{ g.parent.name }} · {{ subKindBadge(g.sub_kind) }}
                     </span>
                     <span
                       v-for="f in (g.missing_flags || []).slice(0, 3)"
@@ -985,6 +865,11 @@ onUnmounted(() => {
                   </div>
                 </td>
                 <td class="px-3 py-2.5 align-top text-right whitespace-nowrap space-x-1.5">
+                  <button
+                    v-if="g.type !== 'category' && (g.steam_appid || g.bangumi_id || !g.parent_id)"
+                    class="rounded px-2 py-1 text-xs text-emerald-300 hover:bg-emerald-800/30 cursor-pointer"
+                    @click="scanEnrich([g.id])"
+                  >核对来源</button>
                   <button
                     @click="openEdit(g)"
                     class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 inline-flex items-center gap-1 cursor-pointer"
@@ -1081,33 +966,33 @@ onUnmounted(() => {
       <div class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-4 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <div class="text-sm font-semibold text-white">外部权威库批量补全（Dry-Run 预览 → 勾选应用）</div>
+            <div class="text-sm font-semibold text-white">多来源资料补全</div>
             <div class="text-slate-400 mt-0.5">
-              优先按已有 Steam AppID / Bangumi ID 精确拉取；无外部 ID 时仅采纳标题完全精确命中的 Bangumi 条目，绝不覆盖已有字段。
+              扫描会刷新已绑定的 Steam 与 Bangumi 来源缓存。勾选后补齐空值，追加平台、题材和别名。锁定字段保持原样。同名候选默认不勾选，确认是同一作品后再绑定。
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <button
+            <LoadingButton
               @click="scanEnrich()"
-              :disabled="enrichScanning"
-              class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              :loading="enrichScanning"
+              :icon="Wand2"
+              class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold gap-1.5 disabled:opacity-50"
             >
-              <Loader2 v-if="enrichScanning" class="w-3.5 h-3.5 animate-spin" />
-              <Wand2 v-else class="w-3.5 h-3.5" />
               扫描缺失项（每批 25 款）
-            </button>
-            <button
+            </LoadingButton>
+            <LoadingButton
               v-if="enrichSuggestions.length > 0"
               @click="applyEnrichSelected"
-              :disabled="enrichApplying || enrichChecked.size === 0"
-              class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              :loading="enrichApplying"
+              :disabled="enrichChecked.size === 0"
+              class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold gap-1 disabled:opacity-50"
             >
-              <Loader2 v-if="enrichApplying" class="w-3.5 h-3.5 animate-spin" />
               应用已勾选 ({{ enrichChecked.size }})
-            </button>
+            </LoadingButton>
           </div>
         </div>
 
+        <p v-if="enrichWarnings.length" class="text-xs text-amber-300">{{ enrichWarnings.join(' · ') }}</p>
         <div v-if="enrichSuggestions.length > 0" class="space-y-2.5">
           <div class="text-slate-400">
             本批扫描 {{ enrichScanned }} 款游戏，命中 <strong class="text-emerald-300">{{ enrichSuggestions.length }}</strong> 条可补全建议：
@@ -1132,11 +1017,13 @@ onUnmounted(() => {
               <div class="flex flex-wrap items-center gap-2">
                 <span class="font-semibold text-white">#{{ s.game_id }} {{ s.game_name }}</span>
                 <span class="px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 font-mono text-[10px]">{{ s.source }}</span>
-                <span v-if="s.bangumi_id" class="px-1.5 py-0.5 rounded bg-pink-500/20 text-pink-300 font-mono text-[10px]">+ BGM {{ s.bangumi_id }}</span>
+                <span v-if="s.bangumi_id" class="px-1.5 py-0.5 rounded bg-pink-500/20 text-pink-300 font-mono text-[10px]">待确认 · Bangumi {{ s.bangumi_id }}</span>
+                <a v-if="s.bangumi_id" :href="`https://bgm.tv/subject/${s.bangumi_id}`" target="_blank" rel="noopener noreferrer" class="text-sky-300 underline">核对同名候选</a>
               </div>
               <div class="grid sm:grid-cols-2 gap-1 text-[11px]">
                 <div v-for="(val, key) in s.proposed" :key="key" class="truncate">
-                  <span class="text-slate-500">{{ key }}:</span>
+                  <span class="text-slate-400">{{ fieldLabels[key] || key }} · {{ s.origins?.[key] }}</span>
+                  <span v-if="s.current?.[key]" class="ml-1 text-slate-500">{{ s.current[key] }} →</span>
                   <span class="text-emerald-300 ml-1">{{ val }}</span>
                 </div>
               </div>
@@ -1147,18 +1034,19 @@ onUnmounted(() => {
     </template>
 
     <!-- ============ 游戏全能编辑弹窗 ============ -->
-    <div v-if="editingGame" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto" @click.self="editingGame = null">
-      <div class="w-full max-w-3xl rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4 max-h-[92vh] overflow-y-auto">
-        <div class="flex items-center justify-between">
-          <div>
-            <h3 class="text-sm font-bold text-white">编辑游戏 #{{ editingGame.id }} · {{ editingGame.name }}</h3>
-            <p class="text-[11px] text-slate-400 mt-0.5">
-              支持直接 <kbd class="px-1 rounded bg-slate-800 text-slate-200">Ctrl+V / ⌘V</kbd> 粘贴截图或网页图片替换封面
-            </p>
-          </div>
-          <button @click="editingGame = null" class="text-slate-400 hover:text-white cursor-pointer"><X class="w-4 h-4" /></button>
-        </div>
-
+    <FormModal
+      v-if="editingGame"
+      :title="`编辑游戏 #${editingGame.id} · ${editingGame.name}`"
+      size="3xl"
+      footer-class="pt-2 border-t border-slate-800"
+      @close="editingGame = null"
+    >
+      <template #description>
+        <p class="text-[11px] text-slate-400 mt-0.5">
+          支持直接 <kbd class="px-1 rounded bg-slate-800 text-slate-200">Ctrl+V / ⌘V</kbd> 粘贴截图或网页图片替换封面
+        </p>
+      </template>
+      <template #default>
         <!-- 封面工作台 + 外部库一键检索 -->
         <div class="grid md:grid-cols-2 gap-3">
           <div
@@ -1201,300 +1089,99 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- 外部库一键搜 & 回填 -->
-          <div class="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-2">
-            <div class="text-[11px] text-slate-300 font-semibold">搜 Steam / Bangumi 一键回填元数据</div>
-            <div class="flex gap-1.5">
-              <input
-                v-model="extSearchQuery"
-                @keyup.enter="runExternalSearch('edit')"
-                placeholder="输入游戏名或 Steam AppID..."
-                class="flex-1 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white"
-              />
-              <button
-                @click="runExternalSearch('edit')"
-                :disabled="extSearching"
-                class="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Loader2 v-if="extSearching" class="w-3 h-3 animate-spin" />
-                <Search v-else class="w-3 h-3" /> 检索
-              </button>
-            </div>
-            <div class="max-h-36 overflow-y-auto space-y-1.5 pr-1">
-              <div
-                v-for="sc in extSteamResults"
-                :key="'st-' + sc.appid"
-                class="p-1.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
-              >
-                <div class="flex items-center gap-2 min-w-0">
-                  <img :src="sc.header_image" class="w-12 aspect-[460/215] object-cover rounded shrink-0" />
-                  <div class="truncate">
-                    <div class="text-white truncate">{{ sc.name }}</div>
-                    <div class="text-[10px] text-sky-400 font-mono">Steam {{ sc.appid }}</div>
-                  </div>
-                </div>
-                <div class="flex gap-1 shrink-0">
-                  <button @click="applySteamCandidate(sc, editForm, false)" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 cursor-pointer">补空</button>
-                  <button @click="applySteamCandidate(sc, editForm, true)" class="px-1.5 py-0.5 rounded bg-sky-600/80 hover:bg-sky-500 text-white cursor-pointer">覆盖</button>
-                </div>
-              </div>
-              <div
-                v-for="bc in extBangumiResults"
-                :key="'bg-' + bc.bangumi_id"
-                class="p-1.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
-              >
-                <div class="flex items-center gap-2 min-w-0">
-                  <img v-if="bc.header_image" :src="bc.header_image" class="w-12 aspect-[460/215] object-cover rounded shrink-0" />
-                  <div class="truncate">
-                    <div class="text-white truncate">{{ bc.name }}</div>
-                    <div class="text-[10px] text-pink-400 font-mono">BGM {{ bc.bangumi_id }} · {{ bc.release_date || '-' }}</div>
-                  </div>
-                </div>
-                <div class="flex gap-1 shrink-0">
-                  <button @click="applyBangumiCandidate(bc, editForm, false)" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-emerald-300 cursor-pointer">补空</button>
-                  <button @click="applyBangumiCandidate(bc, editForm, true)" class="px-1.5 py-0.5 rounded bg-pink-600/80 hover:bg-pink-500 text-white cursor-pointer">覆盖</button>
-                </div>
-              </div>
-              <div v-if="!extSearching && extSteamResults.length === 0 && extBangumiResults.length === 0" class="text-[11px] text-slate-500 py-4 text-center">
-                点击「检索」从 Steam 与 Bangumi 拉取候选元数据
-              </div>
-            </div>
+          <GameExternalSearch
+            :key="editingGame.id"
+            mode="edit"
+            :initial-query="editingGame.name || editingGame.name_en"
+            @apply="(item, overwrite) => applyCandidate(editForm, item, overwrite)"
+            @error="notify('err', $event)"
+          />
+        </div>
+
+        <div class="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <strong class="text-slate-100">数据来源</strong>
+            <button type="button" class="text-sky-300 hover:text-white" @click="extraSources.push({source:'',external_id:''})">＋ 关联其他来源</button>
+          </div>
+          <div v-if="editingGame.sources?.length" class="flex flex-wrap gap-1.5">
+            <span v-for="src in editingGame.sources" :key="src.source" class="rounded bg-slate-800 px-2 py-1 text-slate-200">
+              {{ src.source }} · {{ src.external_id }}
+              <span class="text-slate-400">{{ src.match_method === 'legacy' ? '迁移保留' : src.verified ? '已确认' : '导入' }}</span>
+              <span v-if="src.last_synced_at" class="text-slate-400"> · {{ new Date(src.last_synced_at).toLocaleDateString() }}</span>
+            </span>
+          </div>
+          <div v-for="(src, i) in extraSources" :key="i" class="flex gap-2">
+            <input v-model.trim="src.source" aria-label="来源名称" placeholder="如 gog、epic、igdb" maxlength="40" class="w-1/3 rounded bg-slate-900 p-2 text-white" />
+            <input v-model.trim="src.external_id" aria-label="外部条目 ID" placeholder="外部条目 ID" class="min-w-0 flex-1 rounded bg-slate-900 p-2 text-white" />
+            <button type="button" class="text-rose-300" @click="extraSources.splice(i, 1)">解除</button>
+          </div>
+          <p class="text-slate-400">Steam、Bangumi 和 Modrinth 请在下方编辑。其他来源保存关联 ID，暂不自动抓取。</p>
+          <div class="border-t border-slate-800 pt-2 font-semibold text-slate-100">自动补全时锁定</div>
+          <div class="flex flex-wrap gap-x-4 gap-y-2">
+            <label v-for="(label, key) in fieldLabels" :key="key" class="inline-flex items-center gap-1 text-slate-300">
+              <input type="checkbox" v-model="editLocks" :value="key" />{{ label }}
+            </label>
           </div>
         </div>
 
-        <!-- 字段表单 -->
-        <div class="grid grid-cols-2 md:grid-cols-3 gap-3 text-xs">
-          <label class="space-y-1">
-            <span class="text-slate-400">中文主名</span>
-            <input v-model="editForm.name" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">英文 / 原名</span>
-            <input v-model="editForm.name_en" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">条目类型</span>
-            <select v-model="editForm.type" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white">
-              <option value="steam">steam（Steam 游戏）</option>
-              <option value="non_steam">non_steam（非 Steam / 主机 / 独立）</option>
-              <option value="category">category（直播环节分类）</option>
-            </select>
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">Steam AppID</span>
-            <input v-model.number="editForm.steam_appid" type="number" placeholder="留空清除" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">Bangumi ID</span>
-            <input v-model.number="editForm.bangumi_id" type="number" placeholder="留空清除" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">发售日期</span>
-            <input v-model="editForm.release_date" placeholder="YYYY-MM-DD" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-          </label>
-          <label class="col-span-2 space-y-1">
-            <span class="text-slate-400">搜索别名（逗号分隔，用于中英文/俗称/旧名检索）</span>
-            <input v-model="editForm.aliases" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">标签主题色</span>
-            <div class="flex items-center gap-2">
-              <input v-model="editForm.color" type="color" class="w-9 h-8 rounded bg-slate-950 border border-slate-800 cursor-pointer" />
-              <input v-model="editForm.color" class="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-            </div>
-          </label>
-
-          <!-- 平台 Chips -->
-          <div class="col-span-2 md:col-span-3 space-y-1.5">
-            <div class="flex items-center justify-between">
-              <span class="text-slate-400">所属平台</span>
-              <input v-model="editForm.platforms" placeholder="Steam,PC,Switch..." class="w-64 px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-white" />
-            </div>
-            <div class="flex flex-wrap gap-1">
-              <button
-                v-for="p in standardPlatforms"
-                :key="p"
-                type="button"
-                @click="toggleCSVChip('platforms', p, editForm)"
-                class="px-2 py-0.5 rounded border text-[11px] cursor-pointer transition"
-                :class="hasCSVChip(editForm.platforms, p) ? 'bg-sky-500/25 border-sky-400/60 text-sky-200' : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'"
-              >
-                {{ p }}
-              </button>
-            </div>
-          </div>
-
-          <!-- 类型 Chips -->
-          <div class="col-span-2 md:col-span-3 space-y-1.5">
-            <div class="flex items-center justify-between">
-              <span class="text-slate-400">游戏类型（Genres）</span>
-              <input v-model="editForm.genres" placeholder="动作,冒险,角色扮演..." class="w-64 px-2.5 py-1 rounded bg-slate-950 border border-slate-800 text-white" />
-            </div>
-            <div class="flex flex-wrap gap-1">
-              <button
-                v-for="gn in standardGenres"
-                :key="gn"
-                type="button"
-                @click="toggleCSVChip('genres', gn, editForm)"
-                class="px-2 py-0.5 rounded border text-[11px] cursor-pointer transition"
-                :class="hasCSVChip(editForm.genres, gn) ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200' : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'"
-              >
-                {{ gn }}
-              </button>
-            </div>
-          </div>
-
-          <label class="space-y-1">
-            <span class="text-slate-400">父游戏（整合包/衍生归属）</span>
-            <select v-model="editForm.parent_id" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white">
-              <option value="">无父游戏（顶级独立游戏）</option>
-              <option v-for="pg in parentGameOptions" :key="pg.id" :value="pg.id">#{{ pg.id }} {{ pg.name }}</option>
-            </select>
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">子项目形态</span>
-            <select v-model="editForm.sub_kind" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white">
-              <option value="">无</option>
-              <option value="modpack">modpack（整合包/模组）</option>
-              <option value="spinoff">spinoff（衍生模式）</option>
-              <option value="event">event（大型赛事/活动）</option>
-            </select>
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">快捷玩法标签（QuickTags）</span>
-            <input v-model="editForm.quick_tags" placeholder="大乱斗,训练赛..." class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-        </div>
-
-        <div class="flex justify-end gap-2 pt-2 border-t border-slate-800">
-          <button @click="editingGame = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
-          <button
-            @click="saveEdit"
-            :disabled="editSaving"
-            class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-          >
-            <Loader2 v-if="editSaving" class="w-3.5 h-3.5 animate-spin" /> 保存修改
-          </button>
-        </div>
-      </div>
-    </div>
+        <GameMetadataFields
+          mode="edit"
+          :form="editForm"
+          :parents="parentGameOptions"
+          :platforms="standardPlatforms"
+          :genres="standardGenres"
+        />
+      </template>
+      <template #footer>
+        <button @click="editingGame = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
+        <LoadingButton
+          @click="saveEdit"
+          :loading="editSaving"
+          class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white gap-1 disabled:opacity-50"
+        >
+          保存修改
+        </LoadingButton>
+      </template>
+    </FormModal>
 
     <!-- ============ 新建游戏弹窗 ============ -->
-    <div v-if="showCreateModal" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto" @click.self="showCreateModal = false">
-      <div class="w-full max-w-2xl rounded-2xl bg-slate-900 border border-slate-700 p-5 space-y-4 max-h-[92vh] overflow-y-auto">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-bold text-white">后台新建游戏</h3>
-          <button @click="showCreateModal = false" class="text-slate-400 hover:text-white cursor-pointer"><X class="w-4 h-4" /></button>
-        </div>
-
-        <!-- 快速从外部库导入 -->
-        <div class="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-2 text-xs">
-          <div class="text-slate-300 font-semibold">快捷搜索 Steam / Bangumi 填入</div>
-          <div class="flex gap-1.5">
-            <input
-              v-model="createSearchQuery"
-              @keyup.enter="runExternalSearch('create')"
-              placeholder="输入游戏名或 Steam AppID..."
-              class="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-white"
-            />
-            <button
-              @click="runExternalSearch('create')"
-              :disabled="createSearching"
-              class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white inline-flex items-center gap-1 cursor-pointer"
-            >
-              <Loader2 v-if="createSearching" class="w-3 h-3 animate-spin" />
-              <Search v-else class="w-3 h-3" /> 检索
-            </button>
-          </div>
-          <div v-if="createSteamResults.length || createBangumiResults.length" class="max-h-36 overflow-y-auto space-y-1.5">
-            <div
-              v-for="sc in createSteamResults"
-              :key="'cst-' + sc.appid"
-              class="p-1.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
-            >
-              <div class="flex items-center gap-2 min-w-0">
-                <img :src="sc.header_image" class="w-12 aspect-[460/215] object-cover rounded shrink-0" />
-                <span class="text-white truncate">{{ sc.name }} <span class="text-sky-400 font-mono">#{{ sc.appid }}</span></span>
-              </div>
-              <button @click="applySteamCandidate(sc, createForm, true)" class="px-2 py-0.5 rounded bg-sky-600 text-white shrink-0 cursor-pointer">选用</button>
-            </div>
-            <div
-              v-for="bc in createBangumiResults"
-              :key="'cbg-' + bc.bangumi_id"
-              class="p-1.5 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
-            >
-              <div class="flex items-center gap-2 min-w-0">
-                <img v-if="bc.header_image" :src="bc.header_image" class="w-12 aspect-[460/215] object-cover rounded shrink-0" />
-                <span class="text-white truncate">{{ bc.name }} <span class="text-pink-400 font-mono">BGM #{{ bc.bangumi_id }}</span></span>
-              </div>
-              <button @click="applyBangumiCandidate(bc, createForm, true)" class="px-2 py-0.5 rounded bg-pink-600 text-white shrink-0 cursor-pointer">选用</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-2 gap-3 text-xs">
-          <label class="space-y-1">
-            <span class="text-slate-400">中文主名 *</span>
-            <input v-model="createForm.name" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">英文 / 原名</span>
-            <input v-model="createForm.name_en" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">Steam AppID（可选）</span>
-            <input v-model.number="createForm.steam_appid" type="number" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">Bangumi ID（可选）</span>
-            <input v-model.number="createForm.bangumi_id" type="number" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">平台（逗号分隔）</span>
-            <input v-model="createForm.platforms" placeholder="Switch,PS5,PC..." class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">类型（逗号分隔）</span>
-            <input v-model="createForm.genres" placeholder="动作,冒险..." class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white" />
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">父游戏（可选）</span>
-            <select v-model="createForm.parent_id" class="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white">
-              <option value="">顶级独立游戏</option>
-              <option v-for="pg in parentGameOptions" :key="pg.id" :value="pg.id">#{{ pg.id }} {{ pg.name }}</option>
-            </select>
-          </label>
-          <label class="space-y-1">
-            <span class="text-slate-400">发售日期</span>
-            <input v-model="createForm.release_date" placeholder="YYYY-MM-DD" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-          </label>
-          <label class="col-span-2 space-y-1">
-            <span class="text-slate-400">封面 URL（自动本地化）</span>
-            <input v-model="createForm.header_image" class="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-white font-mono" />
-          </label>
-        </div>
-
-        <div class="flex justify-end gap-2 pt-2 border-t border-slate-800">
-          <button @click="showCreateModal = false" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
-          <button
-            @click="submitCreate"
-            :disabled="createSaving"
-            class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-          >
-            <Loader2 v-if="createSaving" class="w-3.5 h-3.5 animate-spin" /> 立即创建
-          </button>
-        </div>
-      </div>
-    </div>
+    <FormModal
+      v-if="showCreateModal"
+      title="后台新建游戏"
+      size="2xl"
+      footer-class="pt-2 border-t border-slate-800"
+      @close="showCreateModal = false"
+    >
+      <template #default>
+        <GameExternalSearch
+          mode="create"
+          @apply="(item, overwrite) => applyCandidate(createForm, item, overwrite)"
+          @error="notify('err', $event)"
+        />
+        <GameMetadataFields mode="create" :form="createForm" :parents="parentGameOptions" />
+      </template>
+      <template #footer>
+        <button @click="showCreateModal = false" class="px-3 py-1.5 rounded-lg bg-slate-800 text-xs text-slate-300 cursor-pointer">取消</button>
+        <LoadingButton
+          @click="submitCreate"
+          :loading="createSaving"
+          class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white gap-1 disabled:opacity-50"
+        >
+          立即创建
+        </LoadingButton>
+      </template>
+    </FormModal>
 
     <!-- ============ 合并影响预览确认弹窗 ============ -->
-    <div v-if="mergePreview" class="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4" @click.self="mergePreview = null">
-      <div class="w-full max-w-lg rounded-2xl bg-slate-900 border border-amber-500/40 p-5 space-y-4 text-xs">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-bold text-amber-200">确认安全合并游戏</h3>
-          <button @click="mergePreview = null" class="text-slate-400 hover:text-white cursor-pointer"><X class="w-4 h-4" /></button>
-        </div>
-
+    <FormModal
+      v-if="mergePreview"
+      title="确认安全合并游戏"
+      size="lg"
+      title-class="text-sm font-bold text-amber-200"
+      panel-class="border-amber-500/40 p-5 text-xs"
+      @close="mergePreview = null"
+    >
+      <template #default>
         <div class="rounded-xl bg-slate-950 border border-slate-800 p-3 space-y-2">
           <div class="flex items-center justify-between gap-2">
             <div>
@@ -1516,18 +1203,17 @@ onUnmounted(() => {
           <div v-if="mergePreview.will_inherit_cover" class="text-emerald-300 text-[11px]">目标游戏暂无封面，将自动继承源游戏的本地封面。</div>
           <div class="text-slate-400 text-[11px] break-all">合并后别名：<span class="text-slate-200">{{ mergePreview.result_aliases || '-' }}</span></div>
         </div>
-
-        <div class="flex justify-end gap-2">
-          <button @click="mergePreview = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 cursor-pointer">取消</button>
-          <button
-            @click="confirmMerge"
-            :disabled="mergeBusy"
-            class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-          >
-            <Loader2 v-if="mergeBusy" class="w-3.5 h-3.5 animate-spin" /> 确认执行全链路合并
-          </button>
-        </div>
-      </div>
-    </div>
+      </template>
+      <template #footer>
+        <button @click="mergePreview = null" class="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 cursor-pointer">取消</button>
+        <LoadingButton
+          @click="confirmMerge"
+          :loading="mergeBusy"
+          class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold gap-1 disabled:opacity-50"
+        >
+          确认执行全链路合并
+        </LoadingButton>
+      </template>
+    </FormModal>
   </div>
 </template>

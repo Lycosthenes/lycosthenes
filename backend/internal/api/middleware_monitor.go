@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -74,6 +75,20 @@ func requestClient(c *gin.Context) observability.Client {
 		return observability.ClientUserscript
 	}
 	return observability.ClientUnknown
+}
+
+func requestPurpose(c *gin.Context) string {
+	if c.Request.Method == http.MethodGet {
+		switch c.GetHeader("X-Lyco-Purpose") {
+		case "init":
+			return "init"
+		case "prefetch":
+			return "prefetch"
+		case "poll":
+			return "poll"
+		}
+	}
+	return ""
 }
 
 func requestDevice(c *gin.Context) observability.Device {
@@ -152,14 +167,24 @@ func resultError(ctx context.Context, status int, kind observability.ErrorKind) 
 	return ""
 }
 
-func (s *Server) monitorMiddleware(adminEnabled, spa bool) gin.HandlerFunc {
-	listener := observability.ListenerPublic
-	if adminEnabled {
-		listener = observability.ListenerAdmin
-		if strings.TrimSpace(s.cfg.AdminPort) == "" {
-			listener = observability.ListenerShared
-		}
+// 仅用于统计分类，不能作为管理权限判断。隧道也从本机连接，须同时核对请求的 Host。
+func (s *Server) isManagementTraffic(c *gin.Context, listener observability.Listener) bool {
+	if listener == observability.ListenerAdmin || (requestClient(c) == observability.ClientAdmin && s.isAdmin(c)) {
+		return true
 	}
+	peer, _, err := net.SplitHostPort(c.Request.RemoteAddr)
+	if err != nil || !net.ParseIP(peer).IsLoopback() {
+		return false
+	}
+	host, _, err := net.SplitHostPort(c.Request.Host)
+	if err != nil {
+		host = strings.Trim(c.Request.Host, "[]")
+	}
+	host = strings.TrimSuffix(host, ".")
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
+}
+
+func (s *Server) monitorMiddleware(listener observability.Listener, spa bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		route := requestRoute(c)
 		if strings.HasPrefix(route, "/api/v1/admin/monitor/") ||
@@ -171,12 +196,11 @@ func (s *Server) monitorMiddleware(adminEnabled, spa bool) gin.HandlerFunc {
 		r := observability.RequestRecord{
 			InFlight: observability.InFlight{
 				RequestID: uuid.NewString(), StartedAt: start.UTC(), Listener: listener, Method: observability.HTTPMethod(c.Request.Method),
-				Traffic: requestTraffic(c, route, spa), Route: route, Client: requestClient(c), Device: requestDevice(c),
+				Traffic: requestTraffic(c, route, spa), Route: route, Client: requestClient(c), Device: requestDevice(c), Purpose: requestPurpose(c),
 			},
 			ResponseCache: observability.CacheBypass, SnapshotCache: observability.CacheBypass,
 		}
-		// 管理页面也会调用站点信息和身份等共用接口。来源声明不能代替鉴权。
-		if r.Traffic == observability.TrafficViewer && r.Client == observability.ClientAdmin && s.isAdmin(c) {
+		if (r.Traffic == observability.TrafficViewer || r.Traffic == observability.TrafficTelemetry) && s.isManagementTraffic(c, listener) {
 			r.Traffic = observability.TrafficAdmin
 		}
 		if r.Traffic == observability.TrafficViewer && !strings.HasPrefix(route, "/api/v1/identity/") {

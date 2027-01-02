@@ -281,63 +281,12 @@ func (a *AIAutoTagService) RunAutoTagPendingSessions(ctx context.Context) int {
 		return 0
 	}
 
-	// 挑选近期已封口（非 updating）且既无人工分段也无完成 AI 草稿的场次
-	var recent []model.StreamSession
-	db := a.db.WithContext(ctx)
-	if err := db.Preload("Videos.Parts").Order("stream_date DESC, id DESC").Limit(12).Find(&recent).Error; err != nil || len(recent) == 0 {
-		return 0
+	n, err := a.enqueuePending(ctx, aiCfg, false, 1)
+	if err != nil {
+		log.Printf("[AIAutoTag] 自动入队失败: %v", err)
 	}
-
-	var segSIDs []uint
-	if err := db.Model(&model.Segment{}).Where("score > ? AND shadow_hidden = ?", HideScoreThreshold, false).Distinct("session_id").Pluck("session_id", &segSIDs).Error; err != nil {
-		return 0
-	}
-	tagged := make(map[uint]bool, len(segSIDs))
-	for _, id := range segSIDs {
-		tagged[id] = true
-	}
-	var jobSIDs []uint
-	if err := db.Model(&model.AIAnalysisJob{}).
-		Where("status IN ? OR (id IN ("+latestAttemptIDs+") AND (error_kind = ? OR status = ?))",
-			[]string{AIJobStatusDone, AIJobStatusQueued, AIJobStatusRunning}, "interrupted", AIJobStatusCanceled).
-		Distinct("session_id").Pluck("session_id", &jobSIDs).Error; err != nil {
-		return 0
-	}
-	for _, id := range jobSIDs {
-		tagged[id] = true
-	}
-
-	started := 0
-	for _, sess := range recent {
-		if ctx.Err() != nil {
-			break
-		}
-		if tagged[sess.ID] || len(sess.Videos) == 0 {
-			continue
-		}
-		// 仍在连载更新中的直播跳过，等封口后再消耗 AI 额度
-		stillUpdating := false
-		for _, v := range sess.Videos {
-			if v.SyncStatus == model.VideoSyncUpdating {
-				stillUpdating = true
-				break
-			}
-		}
-		if stillUpdating {
-			continue
-		}
-		_, created, err := a.enqueueAnalysis(sess, "", "auto", false, 0, aiCfg)
-		if err != nil {
-			log.Printf("⚠️ [AIAutoTag:auto] skip session #%d: %v", sess.ID, err)
-			break
-		}
-		if !created {
-			continue
-		}
+	if n > 0 {
 		a.dispatchQueue()
-		started++
-		// 每次同步周期最多排队启动 1 场，避免并发打爆上游速率与内存
-		break
 	}
-	return started
+	return n
 }

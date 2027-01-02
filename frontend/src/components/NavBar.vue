@@ -1,10 +1,11 @@
 <script setup lang="ts">
+import NavLinks from './NavLinks.vue'
+import FormModal from './ui/FormModal.vue'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { USERSCRIPT_INSTALL_URL } from '../config/links'
 import {
-  Gamepad2,
-  Film,
+  BookOpen,
   KeyRound,
   ShieldCheck,
   ShieldAlert,
@@ -17,35 +18,32 @@ import {
   Loader2,
   X,
   Cloud,
-  Copy,
-  Check,
   PlugZap,
   Download,
   Lock,
-  HelpCircle,
-  MessageSquareText,
 } from 'lucide-vue-next'
 import {
   api,
   getAdminToken,
   getNickname,
-  getOrCreatePrivateUserID,
   getTrustLabel,
   getVoteWeight,
   notifyIdentityChanged,
   setAdminToken,
   setNickname,
-  setPrivateUserID,
   type BiliQRCodeSession,
   type IdentityProfile,
 } from '../api/client'
-import { isBiliBridgeAvailable, syncIdentityToUserscript } from '../lib/biliBridge'
+import { chooseIdentity, currentPrivateID, identityStatus } from '../lib/identity'
+import LocalIdentityPanel from './LocalIdentityPanel.vue'
 import { useIdentityStore, useSiteStore } from '../stores/appStore'
 import { isMobileDevice } from '../utils/biliLink'
 import MyFeedbackWidget from './MyFeedbackWidget.vue'
+import FaqDialog from './FaqDialog.vue'
 
 const router = useRouter()
 const isMobile = isMobileDevice()
+const showFaq = ref(false)
 const {
   siteInfo: site,
   dismissedAnnouncement,
@@ -54,6 +52,7 @@ const {
 } = useSiteStore()
 const {
   identity,
+  can,
   biliAuth,
   bridgeConnected,
   bridgeVersion,
@@ -65,13 +64,7 @@ const {
 // 身份弹窗状态
 const showIdentityModal = ref(false)
 const identityTab = ref<'local' | 'roam' | 'admin'>('local')
-const privateIdInput = ref('')
-const nicknameInput = ref('')
 const adminTokenInput = ref('')
-const savedTip = ref(false)
-const copiedKey = ref(false)
-const bridgeSyncedTip = ref('')
-
 // 云端漫游表单（绑定 / 恢复）
 const roamMode = ref<'bind' | 'recover'>('bind')
 const roamHandle = ref('')
@@ -107,7 +100,7 @@ async function fetchBiliStatus() {
 }
 
 onMounted(async () => {
-  getOrCreatePrivateUserID()
+  window.addEventListener('biliup:open-identity', openIdentity)
   refreshBridgeStatus()
   await Promise.all([ensureSiteInfo(), loadIdentity()])
   // 仅管理员在非纯数据模式下查询后端 B站登录态，避免公网访客触发服务端请求 B站接口
@@ -118,54 +111,28 @@ onMounted(async () => {
   window.setTimeout(refreshBridgeStatus, 800)
 })
 
+function openIdentity() { openModal('local') }
+
+function openFaq(event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLButtonElement
+  trigger.focus({ preventScroll: true })
+  showFaq.value = true
+}
+
 onUnmounted(() => {
+  window.removeEventListener('biliup:open-identity', openIdentity)
   stopQRPolling()
 })
 
 function openModal(initialTab: 'local' | 'roam' | 'admin' = 'local') {
-  privateIdInput.value = getOrCreatePrivateUserID()
-  nicknameInput.value = getNickname() || identity.value?.nickname || ''
   adminTokenInput.value = getAdminToken()
   identityTab.value = initialTab
-  savedTip.value = false
-  bridgeSyncedTip.value = ''
   roamError.value = ''
   roamSuccess.value = ''
   adminMsg.value = ''
   adminErr.value = ''
   showIdentityModal.value = true
   fetchIdentity()
-}
-
-async function copyPrivateId() {
-  try {
-    await navigator.clipboard.writeText(privateIdInput.value)
-    copiedKey.value = true
-    window.setTimeout(() => (copiedKey.value = false), 1500)
-  } catch {
-    // fallback ignore
-  }
-}
-
-async function saveLocalIdentity() {
-  setPrivateUserID(privateIdInput.value)
-  setNickname(nicknameInput.value)
-  notifyIdentityChanged()
-  savedTip.value = true
-  await fetchIdentity()
-  if (isBiliBridgeAvailable()) {
-    const ok = await syncIdentityToUserscript(getOrCreatePrivateUserID())
-    if (ok) bridgeSyncedTip.value = '已自动同步至油猴脚本'
-  }
-  window.setTimeout(() => {
-    savedTip.value = false
-  }, 1500)
-}
-
-async function handleSyncToBridge() {
-  bridgeSyncedTip.value = ''
-  const ok = await syncIdentityToUserscript(getOrCreatePrivateUserID())
-  bridgeSyncedTip.value = ok ? '✓ 已将当前密钥与站点地址同步到油猴脚本' : '未检测到已安装的油猴脚本'
 }
 
 async function submitRoam() {
@@ -181,30 +148,24 @@ async function submitRoam() {
       const res = await api.bindIdentityVault({
         account_handle: roamHandle.value.trim(),
         passphrase: roamPassphrase.value,
-        nickname: nicknameInput.value.trim() || getNickname(),
+        nickname: getNickname(),
       })
       await fetchIdentity()
       roamSuccess.value =
         res.message ||
-        `云端漫游绑定成功！已保存端到端加密保险箱（${res.account_masked || '已绑定'}），当前等级：${getTrustLabel(res.trust_level)}`
+        `云端漫游绑定成功！已保存加密保险箱（${res.account_masked || '已绑定'}），当前等级：${getTrustLabel(res.trust_level)}`
       roamPassphrase.value = ''
       notifyIdentityChanged()
     } else {
+      const before = currentPrivateID()
       const res = await api.recoverIdentityVault({
         account_handle: roamHandle.value.trim(),
         passphrase: roamPassphrase.value,
       })
-      setPrivateUserID(res.private_user_id)
-      privateIdInput.value = res.private_user_id
-      if (res.nickname) {
-        setNickname(res.nickname)
-        nicknameInput.value = res.nickname
-      }
+      if (before && before !== res.private_user_id && !window.confirm('确认使用漫游身份替换当前身份和本地备份？原贡献不会自动合并。')) return
+      await chooseIdentity('import', before, res.private_user_id)
+      setNickname(res.nickname || '')
       await fetchIdentity()
-      notifyIdentityChanged()
-      if (isBiliBridgeAvailable()) {
-        await syncIdentityToUserscript(res.private_user_id)
-      }
       roamSuccess.value =
         res.message ||
         `身份恢复成功！当前设备已无缝接管原贡献者身份（${getTrustLabel(res.trust_level)}）。`
@@ -246,7 +207,8 @@ function goAdminPage() {
 
 function trustBadgeClass(profile: IdentityProfile | null) {
   if (!profile) return 'bg-slate-800 text-slate-300 border-slate-700'
-  if (profile.is_admin || profile.trust_level >= 3) return 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+  if (profile.is_admin || profile.trust_level === 4) return 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+  if (profile.trust_level === 3) return 'bg-teal-500/20 text-teal-300 border-teal-500/40'
   if (profile.trust_level === 2) return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
   if (profile.trust_level === 1) return 'bg-sky-500/20 text-sky-300 border-sky-500/40'
   return 'bg-slate-800 text-slate-300 border-slate-700'
@@ -408,74 +370,25 @@ async function handleBiliLogout() {
       </button>
     </div>
   </div>
-  <header class="shrink-0 sticky top-0 z-30 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
+  <header class="shrink-0 sticky top-[var(--safe-top)] z-30 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
     <div class="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
       <div class="flex items-center gap-5 min-w-0">
-        <RouterLink to="/" class="flex items-center gap-2.5 group shrink-0">
+        <RouterLink to="/" class="flex items-center gap-2.5 group min-w-0">
           <img
             src="/logo.png"
             :alt="site?.site_title || site?.target_up_name || '网站 Logo'"
-            class="w-10 h-10 object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.45)] transition-transform duration-200 group-hover:scale-105"
+            class="w-10 h-10 shrink-0 object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.45)] transition-transform duration-200 group-hover:scale-105"
           />
-          <span class="font-bold text-slate-100 tracking-tight leading-none">
+          <span class="font-bold text-slate-100 tracking-tight leading-none truncate max-w-40" :title="site?.site_title">
             {{ site?.site_title || site?.target_up_name || 'BiliUPVideoClip' }}
           </span>
         </RouterLink>
 
-        <nav class="hidden sm:flex items-center gap-1 bg-slate-900/90 p-1 rounded-lg border border-slate-800">
-          <RouterLink
-            to="/"
-            class="px-3 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-1.5"
-            active-class="bg-sky-500/15 text-sky-400"
-          >
-            <Gamepad2 class="w-4 h-4" />
-            游戏陈列馆
-          </RouterLink>
-          <RouterLink
-            to="/videos"
-            class="px-3 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-1.5"
-            active-class="bg-sky-500/15 text-sky-400"
-          >
-            <Film class="w-4 h-4" />
-            直播回放
-          </RouterLink>
-          <RouterLink
-            to="/identify"
-            class="px-3 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-1.5"
-            active-class="bg-violet-500/20 text-violet-300"
-          >
-            <HelpCircle class="w-4 h-4 text-violet-400" />
-            <span>协作广场</span>
-            <span
-              v-if="site?.stats?.collab_task_count || site?.stats?.unconfirmed_count"
-              class="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-violet-500/25 text-violet-200 border border-violet-400/35 leading-none"
-            >
-              {{ site?.stats?.collab_task_count ?? site?.stats?.unconfirmed_count }}
-            </span>
-          </RouterLink>
-          <RouterLink
-            v-if="site?.guestbook_mode !== 'hidden'"
-            to="/guestbook"
-            class="px-3 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-1.5"
-            active-class="bg-emerald-500/15 text-emerald-300"
-          >
-            <MessageSquareText class="w-4 h-4 text-emerald-400" />
-            <span>提建议</span>
-          </RouterLink>
-          <RouterLink
-            v-if="site?.admin_enabled && identity?.is_admin"
-            to="/admin"
-            class="px-3 py-1.5 rounded-md text-sm font-medium transition flex items-center gap-1.5 text-amber-300"
-            active-class="bg-amber-500/20 text-amber-200"
-          >
-            <ShieldAlert class="w-4 h-4" />
-            后台管理
-          </RouterLink>
-        </nav>
+        <NavLinks />
       </div>
 
-      <div class="flex items-center gap-2">
-        <div v-if="site" class="hidden xl:flex items-center gap-3 text-xs text-slate-400 mr-1">
+      <div class="flex min-h-9 shrink-0 items-stretch gap-2">
+        <div v-if="site && !can('feedback.review')" class="hidden xl:flex items-center gap-3 text-xs text-slate-400 mr-1">
           <span>游戏 <strong class="text-slate-200">{{ site.stats.games }}</strong></span>
           <span>切片 <strong class="text-sky-400">{{ site.stats.segments }}</strong></span>
         </div>
@@ -528,6 +441,19 @@ async function handleBiliLogout() {
         <!-- 我的纠错反馈回执 & 站长处理通知（仅提交过反馈的用户可见） -->
         <MyFeedbackWidget />
 
+        <button
+          type="button"
+          class="inline-flex w-9 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-900 transition hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 cursor-pointer"
+          title="帮助和常见问题"
+          aria-label="帮助和常见问题"
+          aria-haspopup="dialog"
+          aria-controls="site-faq-dialog"
+          :aria-expanded="showFaq"
+          @click="openFaq"
+        >
+          <BookOpen class="size-4 text-sky-300" aria-hidden="true" />
+        </button>
+
         <!-- 贡献者身份 & 信任等级徽章 -->
         <button
           @click="openModal('local')"
@@ -536,7 +462,7 @@ async function handleBiliLogout() {
         >
           <KeyRound class="w-3.5 h-3.5 text-amber-400" />
           <span class="hidden sm:inline max-w-[88px] truncate">
-            {{ identity?.nickname || '贡献者身份' }}
+            {{ identityStatus.conflict || identityStatus.script === 'conflict' || identity?.retired ? '请核对身份' : identity?.nickname || '贡献者身份' }}
           </span>
           <span
             v-if="identity"
@@ -549,64 +475,28 @@ async function handleBiliLogout() {
       </div>
     </div>
 
-    <!-- 移动端导航（支持陈列馆 / 回放 / 协作广场轻量认领与同感 / 提建议） -->
-    <div class="sm:hidden flex border-t border-slate-800/80 bg-slate-900/60">
-      <RouterLink to="/" class="flex-1 py-2 text-center text-xs font-medium" active-class="text-sky-400 bg-sky-500/10">
-        游戏陈列馆
-      </RouterLink>
-      <RouterLink to="/videos" class="flex-1 py-2 text-center text-xs font-medium" active-class="text-sky-400 bg-sky-500/10">
-        直播回放
-      </RouterLink>
-      <RouterLink
-        to="/identify"
-        class="flex-1 py-2 text-center text-xs font-medium inline-flex items-center justify-center gap-1"
-        active-class="text-violet-300 bg-violet-500/15"
-      >
-        <span>协作广场</span>
-        <span
-          v-if="site?.stats?.collab_task_count || site?.stats?.unconfirmed_count"
-          class="px-1 py-0.2 rounded-full text-[9px] font-bold bg-violet-500/30 text-violet-200"
-        >
-          {{ site?.stats?.collab_task_count ?? site?.stats?.unconfirmed_count }}
-        </span>
-      </RouterLink>
-      <RouterLink
-        v-if="site?.guestbook_mode !== 'hidden'"
-        to="/guestbook"
-        class="flex-1 py-2 text-center text-xs font-medium"
-        active-class="text-emerald-300 bg-emerald-500/15"
-      >
-        提建议
-      </RouterLink>
-      <RouterLink
-        v-if="site?.admin_enabled && identity?.is_admin"
-        to="/admin"
-        class="flex-1 py-2 text-center text-xs font-medium text-amber-300"
-        active-class="text-amber-200 bg-amber-500/15"
-      >
-        后台管理
-      </RouterLink>
-    </div>
+    <NavLinks mobile />
   </header>
+
+  <FaqDialog
+    :open="showFaq"
+    :guestbook-available="!!site && site.guestbook_mode !== 'hidden' && site.guestbook_mode !== 'readonly' && !site.readonly_mode"
+    @close="showFaq = false"
+  />
 
   <Teleport to="body">
     <!-- B站登录 / Cookie 配置弹窗（仅管理员） -->
-    <div
+    <FormModal
       v-if="showBiliModal"
-      class="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
-      @click.self="closeBiliModal"
+      title="管理员本机 B站登录态 / Cookie"
+      size="lg"
+      class="backdrop-blur-xs"
+      panel-class="border-slate-800 p-6 shadow-2xl"
+      title-class="text-base font-semibold text-slate-100"
+      @close="closeBiliModal"
     >
-      <div class="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-4 my-auto">
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2 text-base font-semibold text-slate-100">
-            <QrCode class="w-5 h-5 text-pink-400" />
-            <span>管理员本机 B站登录态 / Cookie</span>
-          </div>
-          <button @click="closeBiliModal" class="text-slate-400 hover:text-white cursor-pointer">
-            <X class="w-5 h-5" />
-          </button>
-        </div>
-
+      <template #icon><QrCode class="w-5 h-5 text-pink-400" /></template>
+      <template #default>
         <p class="text-xs text-slate-400 leading-relaxed">
           仅用于管理员本机开发或离线运维，凭据保存在本机 <code class="text-slate-300">dev.db</code> 中，绝不会回传给普通用户。正式公网纯数据模式下（<code class="text-sky-300">PURE_DATA_MODE=true</code>），服务端不会向 B站发送任何请求。
         </p>
@@ -733,26 +623,21 @@ async function handleBiliLogout() {
           <CheckCircle2 class="w-4 h-4 shrink-0" />
           <span>{{ biliSuccess }}</span>
         </div>
-      </div>
-    </div>
+      </template>
+    </FormModal>
 
     <!-- 身份中心 / 跨设备云端漫游 / 管理员解锁弹窗 -->
-    <div
+    <FormModal
       v-if="showIdentityModal"
-      class="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
-      @click.self="showIdentityModal = false"
+      title="贡献者身份 &amp; 跨设备漫游"
+      size="lg"
+      class="backdrop-blur-xs"
+      panel-class="border-slate-800 p-6 shadow-2xl"
+      title-class="text-base font-semibold text-slate-100"
+      @close="showIdentityModal = false"
     >
-      <div class="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-800 p-6 shadow-2xl space-y-4 my-auto">
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2 text-base font-semibold text-slate-100">
-            <ShieldCheck class="w-5 h-5 text-sky-400" />
-            <span>贡献者身份 & 跨设备漫游</span>
-          </div>
-          <button @click="showIdentityModal = false" class="text-slate-400 hover:text-white cursor-pointer">
-            <X class="w-5 h-5" />
-          </button>
-        </div>
-
+      <template #icon><ShieldCheck class="w-5 h-5 text-sky-400" /></template>
+      <template #default>
         <!-- 当前身份状态卡片 -->
         <div v-if="identity" class="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div class="space-y-1">
@@ -768,7 +653,8 @@ async function handleBiliLogout() {
               </span>
             </div>
             <div class="text-[11px] text-slate-400 font-mono">
-              公钥 ID: {{ identity.public_user_id.slice(0, 16) }}… · 贡献 {{ identity.total_segments }} 条 · 投票 {{ identity.total_votes }} 次 · 声誉 {{ identity.reputation }}
+              <template v-if="identity.public_user_id">ID {{ identity.public_user_id.slice(0, 16) }}… · 贡献 {{ identity.total_segments }} 条 · 投票 {{ identity.total_votes }} 次 · 声誉 {{ identity.reputation }}</template>
+              <span v-else>浏览无需创建身份。首次贡献时可新建或恢复已有身份。</span>
             </div>
           </div>
         </div>
@@ -805,78 +691,8 @@ async function handleBiliLogout() {
           </button>
         </div>
 
-        <!-- Tab 1: 个人私钥 & 油猴同步 -->
-        <div v-if="identityTab === 'local'" class="space-y-3.5">
-          <p class="text-xs text-slate-400 leading-relaxed">
-            无需注册即可参与众包。浏览器已自动生成专属私钥，服务端只存它的 SHA-256 公钥哈希。你也可以在更换设备时粘贴原私钥，或切到「跨设备漫游」用口令加密云端同步。
-          </p>
-          <div>
-            <div class="flex items-center justify-between mb-1">
-              <label class="text-xs text-slate-400">本地私有密钥 (PrivateUserID)</label>
-              <button
-                @click="copyPrivateId"
-                class="text-[11px] text-sky-400 hover:text-sky-300 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Check v-if="copiedKey" class="w-3 h-3 text-emerald-400" />
-                <Copy v-else class="w-3 h-3" />
-                {{ copiedKey ? '已复制' : '复制备份' }}
-              </button>
-            </div>
-            <input
-              v-model="privateIdInput"
-              type="text"
-              class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-slate-200 focus:outline-none focus:border-sky-500"
-            />
-          </div>
-          <div>
-            <label class="block text-xs text-slate-400 mb-1">贡献榜展示昵称 (可选)</label>
-            <input
-              v-model="nicknameInput"
-              type="text"
-              placeholder="例如：热心录播人"
-              class="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-200 focus:outline-none focus:border-sky-500"
-            />
-          </div>
-
-          <!-- 一键同步到油猴脚本 -->
-          <div class="p-3 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3">
-            <div class="text-xs">
-              <div class="text-slate-200 font-medium flex items-center gap-1.5">
-                <PlugZap class="w-3.5 h-3.5" :class="bridgeConnected ? 'text-emerald-400' : 'text-slate-500'" />
-                <span>油猴伴侣脚本身份同步</span>
-              </div>
-              <div class="text-[11px] text-slate-400 mt-0.5">
-                {{ bridgeConnected ? '已检测到油猴脚本，可一键让 B站看视频时的打标与网页共享同一身份' : '尚未安装油猴脚本，点击右侧下载安装' }}
-              </div>
-            </div>
-            <button
-              v-if="bridgeConnected"
-              @click="handleSyncToBridge"
-              class="px-3 py-1.5 rounded-lg bg-emerald-600/80 hover:bg-emerald-500 text-xs font-medium text-white shrink-0 cursor-pointer"
-            >
-              一键同步
-            </button>
-            <a
-              v-else
-              :href="USERSCRIPT_INSTALL_URL"
-              target="_blank"
-              class="px-3 py-1.5 rounded-lg bg-violet-600/80 hover:bg-violet-500 text-xs font-medium text-white shrink-0"
-            >
-              安装脚本
-            </a>
-          </div>
-
-          <div v-if="bridgeSyncedTip" class="text-xs text-emerald-300">{{ bridgeSyncedTip }}</div>
-
-          <div class="flex justify-end gap-2 pt-1">
-            <button
-              @click="saveLocalIdentity"
-              class="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white cursor-pointer"
-            >
-              {{ savedTip ? '已保存 ✓' : '保存个人设置' }}
-            </button>
-          </div>
-        </div>
+        <p v-if="identity?.retired" class="text-amber-300 text-xs">此身份的贡献已合并，旧密钥已停用。请导入保留的密钥或通过漫游恢复。</p>
+        <LocalIdentityPanel v-if="identityTab === 'local'" :nickname="identity?.nickname" />
 
         <!-- Tab 2: 跨设备云端漫游（AES-256-GCM 加密保险箱） -->
         <div v-else-if="identityTab === 'roam'" class="space-y-3.5">
@@ -989,7 +805,7 @@ async function handleBiliLogout() {
             </button>
           </div>
         </div>
-      </div>
-    </div>
+      </template>
+    </FormModal>
   </Teleport>
 </template>

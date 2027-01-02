@@ -31,6 +31,7 @@ func setupDataAuditTestServer(t *testing.T) (*Server, *gorm.DB) {
 		&model.VideoPart{},
 		&model.Segment{},
 		&model.AIAnalysisJob{},
+		&model.FeedbackReport{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

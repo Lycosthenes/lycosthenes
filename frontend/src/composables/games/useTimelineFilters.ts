@@ -3,7 +3,7 @@ import type { SessionTimelineNode } from './gameTimeline'
 
 export interface TimelineFilters {
   year: string
-  child: number | 'all' | 'base'
+  child: number | 'all' | 'base' | `kind:${string}`
   subTag: string
   onlyUnwatched: boolean
   keyword: string
@@ -12,7 +12,7 @@ export interface TimelineFilters {
 export type TimelineSort = 'asc' | 'desc' | 'duration'
 
 const batchSize = 40
-function defaultFilters(): TimelineFilters {
+export function defaultFilters(): TimelineFilters {
   return { year: 'all', child: 'all', subTag: '', onlyUnwatched: false, keyword: '' }
 }
 
@@ -61,8 +61,13 @@ export function useTimelineFilters(
     const targetGame = child === 'base' ? gameId() : child
     const list = allNodes.value.filter((n) => {
       if (year !== 'all' && n.year !== year) return false
-      if (targetGame !== 'all' && !n.segments.some((s) => s.game_id === targetGame)) return false
-      if (subTag && !n.segments.some((s) => s.sub_tag === subTag)) return false
+      if (targetGame !== 'all' || subTag) {
+        const hit = n.segments.some((s) =>
+          (targetGame === 'all' || s.game_id === targetGame || targetGame === `kind:${s.sub_kind}`) &&
+          (!subTag || s.sub_tag === subTag)
+        )
+        if (!hit) return false
+      }
       if (onlyUnwatched && watchedNodeKeys.value.has(n.key) && lastWatchedNode.value?.key !== n.key) {
         return false
       }

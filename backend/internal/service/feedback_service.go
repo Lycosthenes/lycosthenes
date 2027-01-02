@@ -34,6 +34,9 @@ func (s *FeedbackService) Patch(id uint, status, adminNote *string) (model.Feedb
 		switch st := strings.TrimSpace(*status); st {
 		case "open", "resolved", "ignored":
 			changes["status"] = st
+			changes["moderator_id"] = ""
+			changes["assigned_until"] = nil
+			changes["escalation"] = ""
 		}
 	}
 	if adminNote != nil {

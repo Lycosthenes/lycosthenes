@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import ToastMessage from '../components/ui/ToastMessage.vue'
+import { useToast } from '../composables/useToast'
 import { defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
 import {
   Activity,
   AlertCircle,
   Bell,
   Bot,
-  CheckCircle2,
   Download,
   Film,
   Gamepad2,
@@ -51,13 +52,10 @@ const communitySubTab = ref<CommunitySubTab>('feedback')
 const overview = ref<AdminOverview | null>(null)
 const loading = ref(false)
 const reloadNonce = ref(0)
-const toast = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
+const { message: toast, show } = useToast(3800, 'queue')
 
 function showToast(type: 'ok' | 'err', text: string) {
-  toast.value = { type, text }
-  window.setTimeout(() => {
-    if (toast.value?.text === text) toast.value = null
-  }, 3800)
+  show(text, type === 'ok' ? 'success' : 'warn')
 }
 
 async function refreshOverviewOnly() {
@@ -189,20 +187,7 @@ onUnmounted(() => {
 
 <template>
   <div class="max-w-7xl mx-auto px-4 py-6 space-y-5">
-    <!-- Toast -->
-    <div
-      v-if="toast"
-      class="fixed bottom-5 right-5 z-50 px-4 py-3 rounded-xl border shadow-2xl text-xs font-medium flex items-center gap-2 max-w-md"
-      :class="
-        toast.type === 'ok'
-          ? 'bg-emerald-950/95 border-emerald-500/50 text-emerald-200'
-          : 'bg-rose-950/95 border-rose-500/50 text-rose-200'
-      "
-    >
-      <CheckCircle2 v-if="toast.type === 'ok'" class="w-4 h-4 shrink-0 text-emerald-400" />
-      <AlertCircle v-else class="w-4 h-4 shrink-0 text-rose-400" />
-      <span>{{ toast.text }}</span>
-    </div>
+    <ToastMessage :message="toast" variant="floating" />
 
     <!-- 未验证 / 非管理员解锁页 -->
     <div v-if="checkingAuth" class="py-20 flex flex-col items-center gap-3 text-slate-400">

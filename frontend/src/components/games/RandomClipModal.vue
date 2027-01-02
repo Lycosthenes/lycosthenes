@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import BaseModal from '../ui/BaseModal.vue'
+import { makeSourceHref } from '../../composables/games/gameTimeline'
+import { computed, ref, watch } from 'vue'
 import {
   Dices,
   X,
@@ -22,11 +24,9 @@ import {
   type RandomClipDeckItem,
   type RandomClipMode,
   type RandomGameClipResponse,
-  type VideoJumpSource,
 } from '../../api/client'
 import { formatHours, formatTimestamp } from '../../utils/format'
 import {
-  buildBiliVideoLink,
   getBiliLinkTarget,
   groupPlaybackSources,
   isMobileDevice,
@@ -131,11 +131,11 @@ function preloadUpcomingCovers(mode: RandomClipMode, count = 2) {
   }
 }
 
-function fetchDeckIntoQueue(mode: RandomClipMode): Promise<boolean> {
+function fetchDeckIntoQueue(mode: RandomClipMode, prefetch = false): Promise<boolean> {
   if (inflightDeck[mode]) return inflightDeck[mode]!
   const bucket = pickNextBucket(mode)
   const p = api
-    .getRandomGameDeck(mode, bucket)
+    .getRandomGameDeck(mode, bucket, prefetch)
     .then((res) => {
       poolMeta[mode] = {
         pool_games: res.pool_games || 0,
@@ -166,7 +166,7 @@ function consumeFromDeck(mode: RandomClipMode): RandomGameClipResponse | null {
   rememberUuid(next.appearance.segment_uuid)
   preloadUpcomingCovers(mode, 2)
   if (queue.length <= REFILL_THRESHOLD) {
-    void fetchDeckIntoQueue(mode)
+    void fetchDeckIntoQueue(mode, true)
   }
   return {
     mode,
@@ -179,7 +179,7 @@ function consumeFromDeck(mode: RandomClipMode): RandomGameClipResponse | null {
 
 function warmup(mode: RandomClipMode = activeMode.value) {
   if (decks[mode].length === 0 && !inflightDeck[mode]) {
-    void fetchDeckIntoQueue(mode)
+    void fetchDeckIntoQueue(mode, true)
   }
 }
 
@@ -208,17 +208,6 @@ const displayNote = computed(() => {
   }
   return raw
 })
-
-function sourceJumpHref(src: VideoJumpSource): string {
-  return buildBiliVideoLink({
-    bvid: src.bvid,
-    aid: src.aid,
-    cid: src.cid,
-    page: src.page,
-    startSec: src.local_start,
-    fallbackWebUrl: src.jump_url,
-  })
-}
 
 const groupedSources = computed(() =>
   groupPlaybackSources(data.value?.appearance?.sources)
@@ -280,24 +269,11 @@ function selectMode(mode: RandomClipMode) {
   void drawRandomClip(mode)
 }
 
-watch(
-  () => props.open,
-  (val) => {
-    if (typeof document !== 'undefined') {
-      document.body.style.overflow = val ? 'hidden' : ''
-    }
-    if (val) {
-      void drawRandomClip(activeMode.value)
-    }
-  }
-)
+watch(() => props.open, open => {
+  if (open) void drawRandomClip(activeMode.value)
+}, { immediate: true })
 
 function onKeydown(e: KeyboardEvent) {
-  if (!props.open) return
-  if (e.key === 'Escape') {
-    emit('close')
-    return
-  }
   // 桌面端支持按 Space 或 R 快捷再抽一次盲盒
   const tag = (e.target as HTMLElement | null)?.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA') return
@@ -306,22 +282,16 @@ function onKeydown(e: KeyboardEvent) {
     void drawRandomClip(activeMode.value)
   }
 }
-
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onUnmounted(() => {
-  window.removeEventListener('keydown', onKeydown)
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = ''
-  }
-})
 </script>
 
 <template>
   <Teleport to="body">
-    <div
+    <BaseModal
       v-if="open"
-      class="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
-      @click.self="emit('close')"
+      label="随机看一场 · 直播盲盒"
+      class="bg-black/80 backdrop-blur-sm"
+      @keydown="onKeydown"
+      @close="emit('close')"
     >
       <div
         class="w-full max-w-xl rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden my-auto"
@@ -494,8 +464,8 @@ onUnmounted(() => {
                     <a
                       v-for="(src, idx) in groupedSources.official"
                       :key="`${src.bvid}-${src.page}`"
-                      :href="sourceJumpHref(src)"
-                      @click="reportReplay('version_select', data.appearance.session_id, src)"
+                      :href="makeSourceHref(src)"
+                      @click="reportReplay('version_select', data.appearance.session_id, src, 'random', data.game.id)"
                       :target="biliTarget"
                       rel="noopener noreferrer"
                       referrerpolicy="no-referrer"
@@ -556,8 +526,8 @@ onUnmounted(() => {
                       <a
                         v-for="src in group.items"
                         :key="`${src.bvid}-${src.page}`"
-                        :href="sourceJumpHref(src)"
-                        @click="reportReplay('version_select', data.appearance.session_id, src)"
+                        :href="makeSourceHref(src)"
+                        @click="reportReplay('version_select', data.appearance.session_id, src, 'random', data.game.id)"
                         :target="biliTarget"
                         rel="noopener noreferrer"
                         referrerpolicy="no-referrer"
@@ -606,6 +576,6 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-    </div>
+    </BaseModal>
   </Teleport>
 </template>

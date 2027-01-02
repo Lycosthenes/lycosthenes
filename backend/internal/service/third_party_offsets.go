@@ -52,16 +52,18 @@ func extractDaypartRank(title string) int {
 // 存在同一 UP 主、同一版本形态（clean/danmaku）的多条重叠视频时，按播出/投稿先后顺序顺延串接 offset_sec，
 // 避免多款游戏的独立投稿在 0 秒重叠冲突。
 // 安全护栏：
-//   - 若场次已有官方回放，直接跳过（以官方时间轴为准）；
+//   - 有官方回放时仅依据同一 UP 的可信首 P 录制时钟调整零偏移源；
 //   - 若同组视频之间已经互不重叠（含人工调整的空档偏移），保持原偏移不变；
 //   - 若同组内存在标题重复或首 P 录制时间相同的回放，跳过该组。
 func RecomputeMultiThirdPartyOffsets(videos []model.Video) map[uint]float64 {
+	videos = DailyRecordings(videos, "")
 	for _, v := range videos {
 		if v.SourceType == model.SourceOfficial {
-			return nil
+			return recorderStartOffsets(videos)
 		}
 	}
 
+	videos = analysisSources(videos)
 	type groupKey struct {
 		ownerMID int64
 		variant  string
@@ -187,6 +189,47 @@ func RecomputeMultiThirdPartyOffsets(videos []model.Video) map[uint]float64 {
 
 	if len(updates) == 0 {
 		return nil
+	}
+	return updates
+}
+
+// 有官方回放时，同 UP 的拆稿和全天版可能并存，不能按投稿时长串接。
+// 只使用可识别的首 P，以该 UP 当日最早的零偏移录像为基准。允许次日凌晨续播。
+func recorderStartOffsets(videos []model.Video) map[uint]float64 {
+	starts := map[uint]time.Time{}
+	earliest := map[int64]time.Time{}
+	for _, v := range videos {
+		if v.SourceType != model.SourceThirdParty || v.OwnerMID <= 0 || v.OffsetSec != 0 || v.Duration <= 0 {
+			continue
+		}
+		for _, p := range v.Parts {
+			if p.Page != 1 || p.TimelineOrder < 0 || partRank(p) != 1 {
+				continue
+			}
+			t, _, ok := recorderClock(p, inferBaseYearForVideo(v.StreamDate, v.PubDate))
+			if !ok {
+				continue
+			}
+			starts[v.ID] = t
+			if v.StreamDate != "" && t.Format("2006-01-02") != v.StreamDate {
+				continue
+			}
+			if first, ok := earliest[v.OwnerMID]; !ok || t.Before(first) {
+				earliest[v.OwnerMID] = t
+			}
+		}
+	}
+	updates := map[uint]float64{}
+	for _, v := range videos {
+		t, ok := starts[v.ID]
+		first, hasFirst := earliest[v.OwnerMID]
+		if !ok || !hasFirst || v.SyncStatus == model.VideoSyncLocked {
+			continue
+		}
+		delta := t.Sub(first)
+		if delta >= time.Hour && delta < 18*time.Hour {
+			updates[v.ID] = delta.Seconds()
+		}
 	}
 	return updates
 }

@@ -23,6 +23,9 @@ import (
 )
 
 type Server struct {
+	contributorWrites  sync.RWMutex
+	moderationSessions sync.Map // 短期网页会话，关闭进程即失效
+
 	monitor       *observability.Collector
 	cfg           *config.Config
 	db            *gorm.DB
@@ -42,6 +45,7 @@ type Server struct {
 	respCache     *responseCache
 	randomPool    *randomClipPoolCache
 	sessionsCache *sessionsSnapshotCache
+	galleryDrafts *snapshotCache[galleryDraftSnapshot]
 	sessionHits   requestTimes
 	sessionMisses requestTimes
 	recentTasks   *snapshotCache[service.RecentTasks]
@@ -72,12 +76,14 @@ func NewServer(app *bootstrap.Application) *Server {
 		respCache:     newResponseCache(),
 		randomPool:    newRandomClipPoolCache(),
 		sessionsCache: newSessionsSnapshotCache(),
+		galleryDrafts: newGalleryDraftCache(),
 		recentTasks:   &snapshotCache[service.RecentTasks]{fresh: func(tasks *service.RecentTasks) bool { return time.Since(tasks.AsOf) < 30*time.Second }},
 		adminToken:    app.AdminToken,
 		ipHashSalt:    app.IPHashSalt,
 		startedAt:     time.Now(),
 	}
 	srv.changes.SetHandler(srv.onChange)
+	srv.respCache.OnInvalidate(srv.galleryDrafts.Invalidate)
 	srv.respCache.OnInvalidate(srv.randomPool.Invalidate)
 	srv.respCache.OnInvalidate(srv.sessionsCache.Invalidate)
 	return srv
@@ -134,6 +140,13 @@ func accessLogMiddleware() gin.HandlerFunc {
 
 func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 	r := gin.New()
+	listener := observability.ListenerPublic
+	if adminEnabled {
+		listener = observability.ListenerAdmin
+		if strings.TrimSpace(s.cfg.AdminPort) == "" {
+			listener = observability.ListenerShared
+		}
+	}
 	distDir := strings.TrimSpace(s.cfg.StaticDistDir)
 	var spa bool
 	if distDir != "" {
@@ -145,7 +158,7 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 		c.Next()
 	})
 	if s.monitor != nil {
-		r.Use(s.monitorMiddleware(adminEnabled, spa))
+		r.Use(s.monitorMiddleware(listener, spa))
 	}
 	r.Use(accessLogMiddleware())
 	r.Use(gin.CustomRecoveryWithWriter(nil, recoverRequest))
@@ -164,7 +177,7 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 		r.HEAD("/"+bf, func(c *gin.Context) { s.handleServeBrandAsset(c, bf) })
 	}
 
-	v1 := r.Group("/api/v1")
+	v1 := r.Group("/api/v1", s.contributorWriteGuard)
 	{
 		v1.GET("/health", func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -189,6 +202,7 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 
 		// 跨环境身份识别与加密漫游接口（换电脑/清浏览器恢复同一贡献者身份）
 		v1.GET("/identity/me", s.handleIdentityMe)
+		s.registerModeration(v1)
 		v1.POST("/identity/bind", s.writeLimitMiddleware(), s.handleIdentityBind)
 		v1.POST("/identity/recover", s.writeLimitMiddleware(), s.handleIdentityRecover)
 
@@ -252,6 +266,8 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 				admin.GET("/tasks/sync-runs", s.handleAdminListSyncTaskRuns)
 				admin.GET("/votes", s.handleAdminListVotes)
 				admin.GET("/contributors", s.handleAdminListContributors)
+				admin.POST("/contributors/merge/preview", s.contributorMerge(true))
+				admin.POST("/contributors/merge", s.contributorMerge(false))
 				admin.PATCH("/contributors/:userId", s.handleAdminPatchContributor)
 				admin.POST("/contributors/:userId/nuke", s.handleAdminNukeContributor)
 				admin.GET("/ip-clusters", s.handleAdminIPClusters)
@@ -359,9 +375,17 @@ func (s *Server) RouterWithMode(adminEnabled bool) *gin.Engine {
 		v1.GET("/contributors/leaderboard", s.handleGetContributorLeaderboard)
 		v1.GET("/annual-report", s.handleGetAnnualReport)
 
-		// 匿名去重 UI 视图偏好统计上报（仅允许白名单枚举写入，绝无删除接口）
-		v1.POST("/telemetry/ui-preference", s.writeLimitMiddleware(), s.handleReportUIPreference)
-		v1.POST("/telemetry/visits", s.handleReportVisit)
+		// 旧网页仍可能上报。在限流和写库前排除管理访问，未启用监控时也生效。
+		telemetry := v1.Group("/telemetry", func(c *gin.Context) {
+			if s.isManagementTraffic(c, listener) {
+				setPrivateNoStore(c)
+				c.AbortWithStatus(http.StatusNoContent)
+				return
+			}
+			c.Next()
+		})
+		telemetry.POST("/ui-preference", s.writeLimitMiddleware(), s.handleReportUIPreference)
+		telemetry.POST("/visits", s.handleReportVisit)
 	}
 
 	// 可选：单端口模式直接托管打包后的 Vue 前端 dist/（便于一键内网穿透或单二进制部署）
@@ -422,7 +446,7 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 		return
 	}
 	var allGames []model.Game
-	if queryFailed(c, db.Select("id,type,name,name_en,aliases,steam_app_id,bangumi_id").Find(&allGames).Error) {
+	if queryFailed(c, db.Select("id,type").Find(&allGames).Error) {
 		return
 	}
 	nonCategoryIDs := make(map[uint]bool, len(allGames))
@@ -441,12 +465,12 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 		bySession[seg.SessionID] = append(bySession[seg.SessionID], seg)
 	}
 	humanSegCount := int64(len(manual))
-	pendingAIDrafts, _, err := service.LoadGalleryAIDrafts(db, allGames)
+	drafts, err := s.galleryDraftsForRequest(c)
 	if queryFailed(c, err) {
 		return
 	}
 	var aiVisibleCount int64
-	for _, entry := range pendingAIDrafts {
+	for _, entry := range drafts.pending {
 		if nonCategoryIDs[entry.GameID] && !aiDraftOverlapsHuman(entry.Draft.StartTime, entry.Draft.EndTime, bySession[entry.SessionID]) {
 			aiVisibleCount++
 		}
@@ -468,6 +492,7 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 	payload, err := marshalMonitored(c, gin.H{
 		"target_up_mid":        srcSnap.TargetUPMID,
 		"target_up_name":       srcSnap.TargetUPName,
+		"official_remark":      srcSnap.OfficialRemark,
 		"site_title":           rtCfg.SiteTitle,
 		"gallery_title":        rtCfg.GalleryTitle,
 		"official_series_id":   srcSnap.OfficialSeriesID,
@@ -496,7 +521,7 @@ func (s *Server) handleSiteInfo(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	s.respCache.SetAndServeJSON(c, cacheKey, payload, 30*time.Second)
+	s.respCache.SetAndServeJSON(c, cacheKey, payload, min(30*time.Second, time.Until(drafts.expiresAt)))
 }
 
 func (s *Server) handleServeBrandAsset(c *gin.Context, filename string) {
@@ -556,7 +581,7 @@ func corsMiddleware() gin.HandlerFunc {
 		}
 		c.Header("Access-Control-Allow-Origin", origin)
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Private-User-ID, X-Admin-Token, X-Lyco-Client")
+		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Private-User-ID, X-Admin-Token, X-Lyco-Client, X-Lyco-Purpose")
 		c.Header("Access-Control-Max-Age", "86400")
 		if c.Request.Method == http.MethodOptions {
 			c.AbortWithStatus(http.StatusNoContent)

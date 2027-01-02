@@ -68,6 +68,12 @@ export function normalizeGameSearchKey(raw?: string): string {
     .replace(/[\s:：\-_·—–/\\()（）[\]【】'’"“”。.,，、!！?？&+~]+/g, '')
 }
 
+export function isMinecraftRoot(g: GameItem): boolean {
+  if (g.parent_id || g.type !== 'non_steam' || g.steam_appid) return false
+  if (g.catalog_key) return g.catalog_key === 'minecraft'
+  return [g.name, g.name_en].some((n) => ['minecraft', '我的世界'].includes(n?.trim().toLowerCase() || ''))
+}
+
 export function matchGamePlatform(g: GameItem, platform: string): boolean {
   const pLow = (platform || '').trim().toLowerCase()
   if (!pLow || pLow === 'all') return true
@@ -76,20 +82,22 @@ export function matchGamePlatform(g: GameItem, platform: string): boolean {
     return Boolean(g.steam_appid) || gPlat.includes('steam')
   }
   if (pLow === 'minecraft') {
-    const inSelf =
-      (g.name || '').toLowerCase().includes('minecraft') ||
-      (g.aliases || '').toLowerCase().includes('minecraft') ||
-      (g.genres || '').toLowerCase().includes('minecraft')
-    const inParent = Boolean(g.parent?.name && g.parent.name.toLowerCase().includes('minecraft'))
-    return inSelf || inParent
+    return Boolean(g.parent_id && g.parent && g.parent.id === g.parent_id && isMinecraftRoot(g.parent))
   }
+  // 陈列馆按父卡片聚合运行平台，子项的渠道和专属分类仍归子项。
+  const deviceList = g.children?.length
+    ? [gPlat, ...g.children.map(ch => ch.platforms?.toLowerCase() || '')].join(',')
+    : gPlat
+  const platforms = deviceList.split(',').map(p => p.trim())
   if (pLow === 'nintendo_handheld') {
-    return gPlat.includes('3ds') || gPlat.includes('nds') || gPlat.includes('gba')
+    return platforms.some(p => ['3ds', 'nds', 'gba'].includes(p))
   }
   if (pLow === 'playstation') {
-    return gPlat.includes('ps5') || gPlat.includes('ps4') || gPlat.includes('ps3')
+    return platforms.some(p => ['ps5', 'ps4', 'ps3'].includes(p))
   }
-  return gPlat.includes(pLow)
+  if (pLow === 'pc' && g.steam_appid) return true
+  if (pLow === '手游' && platforms.some(p => ['android', 'ios', 'mobile'].includes(p))) return true
+  return platforms.includes(pLow)
 }
 
 /**
@@ -130,6 +138,9 @@ export function matchLocalGameScore(g: GameItem, rawQuery: string): number {
       return 380
     }
   }
+
+  if (qLow === 'mc' && g.parent && isMinecraftRoot(g.parent)) return 130
+  if (qLow === 'mc' && !nameLow.startsWith('mc') && !nameEnLow.startsWith('mc')) return 0
 
   if (
     nameLow.startsWith(qLow) ||
@@ -187,6 +198,7 @@ export function matchLocalGameScore(g: GameItem, rawQuery: string): number {
       if (
         chName.includes(qLow) ||
         chEn.includes(qLow) ||
+        (ch.aliases || '').toLowerCase().includes(qLow) ||
         (qNorm && (normalizeGameSearchKey(chName).includes(qNorm) || normalizeGameSearchKey(chEn).includes(qNorm)))
       ) {
         return 140

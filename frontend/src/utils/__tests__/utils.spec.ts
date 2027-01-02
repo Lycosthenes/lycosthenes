@@ -10,6 +10,7 @@ import { getGameRarity, parsePlatforms, platformBadgeClass, shuffleWithSeed, sub
 import {
   getRecentGameRankMap,
   loadRecentGames,
+  isMinecraftRoot,
   matchGamePlatform,
   matchLocalGameScore,
   normalizeGameSearchKey,
@@ -99,6 +100,9 @@ describe('utils/gameMeta', () => {
     expect(parsePlatforms('', undefined)).toEqual([])
     expect(platformBadgeClass('Switch')).toContain('red')
     expect(platformBadgeClass('PS5')).toContain('blue')
+    expect(platformBadgeClass('PS5', 'picker')).toContain('bg-blue-500/20')
+    expect(platformBadgeClass('Switch 2', 'picker')).toContain('bg-red-500/20')
+    expect(platformBadgeClass('PC', 'picker')).toContain('bg-slate-800')
     expect(subKindBadge('modpack')).toBe('整合包')
     expect(subKindBadge('event')).toBe('大型活动')
 
@@ -148,4 +152,46 @@ describe('utils/recentGames', () => {
     expect(rank.get(10)).toBe(0)
     expect(rank.get(20)).toBe(1)
   })
+})
+
+describe('Minecraft catalog', () => {
+  const root = makeGame({ id: 11, type: 'non_steam', steam_appid: undefined, name: '我的世界', name_en: 'Minecraft' })
+  const renamed = { ...root, name: '自定义名称', name_en: '', catalog_key: 'minecraft' }
+  it('finds a localized or renamed root without matching standalone titles', () => {
+    expect(isMinecraftRoot(root)).toBe(true)
+    expect(isMinecraftRoot(renamed)).toBe(true)
+    expect(isMinecraftRoot({ ...root, name: 'Minecraft Dungeons', name_en: '', aliases: 'Minecraft' })).toBe(false)
+    expect(matchGamePlatform(root, 'Minecraft')).toBe(false)
+    expect(matchGamePlatform(makeGame({ name: 'Minecraft Dungeons' }), 'Minecraft')).toBe(false)
+  })
+
+  it('uses parent membership and supports old child names in gallery search', () => {
+    const child = { ...root, id: 507, name: '起床战争', aliases: '起床', name_en: '', parent_id: 11, parent: renamed }
+    expect(matchGamePlatform(child, 'Minecraft')).toBe(true)
+    expect(matchGamePlatform({ ...child, parent_id: 12 }, 'Minecraft')).toBe(false)
+    expect(matchLocalGameScore({ ...root, children: [{ ...child, name: '新标题',
+      total_duration_sec: 0, session_count: 0, segment_count: 0 }] }, '起床')).toBeGreaterThan(0)
+    expect(subKindBadge('mod')).toBe('模组')
+    expect(subKindBadge('minigame')).toBe('小游戏')
+  })
+})
+
+it('keeps the Steam channel separate from device filters', () => {
+  const game = makeGame({ platforms: 'PC,Switch 2,iOS' })
+  expect(matchGamePlatform(game, 'Steam')).toBe(true)
+  expect(matchGamePlatform(game, 'PC')).toBe(true)
+  expect(matchGamePlatform(game, '手游')).toBe(true)
+  expect(matchGamePlatform(game, 'Switch')).toBe(false)
+  expect(matchGamePlatform(game, 'Switch 2')).toBe(true)
+  expect(matchGamePlatform(makeGame({ platforms: 'PC', steam_appid: undefined }), 'Steam')).toBe(false)
+})
+
+it('includes child devices when filtering a parent gallery card', () => {
+  const parent = makeGame({ type: 'non_steam', platforms: 'PC', steam_appid: undefined, children: [
+    { id: 505, name: '云顶之弈', color: '', platforms: 'PC,手游', total_duration_sec: 0, session_count: 0, segment_count: 0 },
+  ] })
+  expect(matchGamePlatform(parent, '手游')).toBe(true)
+  expect(matchGamePlatform(parent, 'PC')).toBe(true)
+  expect(matchGamePlatform(parent, 'Steam')).toBe(false)
+  expect(matchGamePlatform(parent, 'Switch')).toBe(false)
 })

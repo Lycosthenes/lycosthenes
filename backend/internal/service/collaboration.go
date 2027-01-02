@@ -178,11 +178,11 @@ func (s *CollaborationService) CoverRequest(id uint, gameID uint, segmentUUID st
 
 // VoteWeight 按信任等级计算单票权重（Lv.0 新手极低权重，废除小号恶意踩票）
 func VoteWeight(trustLevel int, isAdmin bool) int {
-	if isAdmin || trustLevel >= model.TrustAdmin {
+	if isAdmin || trustLevel == model.TrustAdmin {
 		return 10
 	}
 	switch trustLevel {
-	case model.TrustTrusted:
+	case model.TrustTrusted, model.TrustModerator:
 		return 6
 	case model.TrustRegular:
 		return 2

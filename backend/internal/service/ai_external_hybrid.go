@@ -644,6 +644,10 @@ func (a *AIAutoTagService) ImportAnalysisDrafts(ctx context.Context, sessionID u
 		drafts = append(drafts, d)
 	}
 
+	drafts = clipDraftsToRecordings(drafts, sess.Videos)
+	if len(drafts) == 0 {
+		return nil, errors.New("草稿与已收录的录像没有交集")
+	}
 	draftsBytes, err := json.Marshal(drafts)
 	if err != nil {
 		return nil, err

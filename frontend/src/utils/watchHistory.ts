@@ -1,15 +1,10 @@
 import { ref } from 'vue'
-import { api, type GameAppearance, type GameItem } from '../api/client'
-import { isMobileDevice, isMobileViewport } from './biliLink'
+import type { GameAppearance, GameItem } from '../api/client'
+import { isMobileDevice } from './biliLink'
 
 const WATCH_STORAGE_KEY = 'biliup_watch_history_v1'
-const PREF_SOURCE_KEY = 'biliup_preferred_source_v1'
-const TIMELINE_AB_KEY = 'biliup_timeline_ab_v1'
 const MAX_STORED_GAMES = 200
 const MAX_UUIDS_PER_GAME = 1200
-
-export type SourcePreference = 'auto' | 'official' | 'clean' | 'danmaku'
-export type TimelineViewMode = 'rail' | 'heatmap'
 
 export interface ExactWatchProgress {
   bvid: string
@@ -44,13 +39,6 @@ export interface GameWatchRecord {
   exact?: ExactWatchProgress | null
 }
 
-interface TimelineABState {
-  client_id: string
-  initial_choice: TimelineViewMode
-  current_choice: TimelineViewMode
-  exposed_reported: boolean
-}
-
 function safeReadJSON<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback
   try {
@@ -71,26 +59,6 @@ function safeWriteJSON(key: string, value: unknown) {
   }
 }
 
-function fnv1aHash(str: string): number {
-  let h = 2166136261
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i)
-    h = Math.imul(h, 16777619)
-  }
-  return h >>> 0
-}
-
-function generateClientID(): string {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      return 'cli_' + crypto.randomUUID().replace(/-/g, '').slice(0, 16)
-    }
-  } catch {
-    // fallback below
-  }
-  return 'cli_' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36).slice(-6)
-}
-
 function loadInitialHistory(): Record<number, GameWatchRecord> {
   const raw = safeReadJSON<Record<string, GameWatchRecord>>(WATCH_STORAGE_KEY, {})
   const out: Record<number, GameWatchRecord> = {}
@@ -109,49 +77,8 @@ function loadInitialHistory(): Record<number, GameWatchRecord> {
   return out
 }
 
-function loadInitialSourcePref(): SourcePreference {
-  if (typeof window === 'undefined') return 'auto'
-  try {
-    const v = localStorage.getItem(PREF_SOURCE_KEY)
-    if (v === 'auto' || v === 'official' || v === 'clean' || v === 'danmaku') return v
-  } catch {
-    // ignore
-  }
-  return 'auto'
-}
-
-function loadOrInitABState(): TimelineABState {
-  const saved = safeReadJSON<Partial<TimelineABState> | null>(TIMELINE_AB_KEY, null)
-  if (
-    saved &&
-    typeof saved.client_id === 'string' &&
-    saved.client_id.length >= 6 &&
-    (saved.initial_choice === 'rail' || saved.initial_choice === 'heatmap') &&
-    (saved.current_choice === 'rail' || saved.current_choice === 'heatmap')
-  ) {
-    return {
-      client_id: saved.client_id,
-      initial_choice: saved.initial_choice,
-      current_choice: saved.current_choice,
-      exposed_reported: Boolean(saved.exposed_reported),
-    }
-  }
-  const clientId = generateClientID()
-  const initialChoice: TimelineViewMode = fnv1aHash(clientId) % 2 === 0 ? 'rail' : 'heatmap'
-  const fresh: TimelineABState = {
-    client_id: clientId,
-    initial_choice: initialChoice,
-    current_choice: initialChoice,
-    exposed_reported: false,
-  }
-  safeWriteJSON(TIMELINE_AB_KEY, fresh)
-  return fresh
-}
-
 // ==================== 全局响应式状态 ====================
 const historyMapRef = ref<Record<number, GameWatchRecord>>(loadInitialHistory())
-const preferredSourceRef = ref<SourcePreference>(loadInitialSourcePref())
-const abStateRef = ref<TimelineABState>(loadOrInitABState())
 
 function pruneHistory(records: Record<number, GameWatchRecord>): Record<number, GameWatchRecord> {
   const entries = Object.values(records)
@@ -199,70 +126,6 @@ export function getEffectiveExactProgress(rec: GameWatchRecord | null | undefine
     return rec.exact.from_import ? rec.exact : null
   }
   return rec.exact
-}
-
-export function getPreferredSource(): SourcePreference {
-  return preferredSourceRef.value
-}
-
-export function setPreferredSource(pref: SourcePreference) {
-  preferredSourceRef.value = pref
-  if (typeof window !== 'undefined') {
-    try {
-      localStorage.setItem(PREF_SOURCE_KEY, pref)
-    } catch {
-      // ignore
-    }
-  }
-}
-
-// ==================== 50/50 公平 A/B 视图偏好 & 静默防抖上报 ====================
-let abDebounceTimer: number | undefined
-
-function currentTelemetryDevice(): 'desktop' | 'mobile' {
-  return isMobileViewport() ? 'mobile' : 'desktop'
-}
-
-export function getTimelineViewMode(): TimelineViewMode {
-  return abStateRef.value.current_choice
-}
-
-export function ensureTimelineExposureReported() {
-  const st = abStateRef.value
-  if (st.exposed_reported) return
-  st.exposed_reported = true
-  safeWriteJSON(TIMELINE_AB_KEY, st)
-  api.reportUIPreference({
-    client_id: st.client_id,
-    feature: 'game_timeline_view',
-    choice: st.current_choice,
-    initial_choice: st.initial_choice,
-    device: currentTelemetryDevice(),
-    is_manual_switch: false,
-  })
-}
-
-export function setTimelineViewMode(choice: TimelineViewMode) {
-  const st = abStateRef.value
-  if (st.current_choice === choice) return
-  st.current_choice = choice
-  st.exposed_reported = true
-  abStateRef.value = { ...st }
-  safeWriteJSON(TIMELINE_AB_KEY, abStateRef.value)
-
-  if (typeof window !== 'undefined') {
-    window.clearTimeout(abDebounceTimer)
-    abDebounceTimer = window.setTimeout(() => {
-      api.reportUIPreference({
-        client_id: abStateRef.value.client_id,
-        feature: 'game_timeline_view',
-        choice: abStateRef.value.current_choice,
-        initial_choice: abStateRef.value.initial_choice,
-        device: currentTelemetryDevice(),
-        is_manual_switch: true,
-      })
-    }, 1200)
-  }
 }
 
 // ==================== 策略 2：自动两步流转 + 手动兜底 ====================
@@ -542,7 +405,6 @@ if (typeof window !== 'undefined') {
 export interface WatchExportPayload {
   version: 1
   exported_at: string
-  preferred_source: SourcePreference
   games: Record<number, GameWatchRecord>
 }
 
@@ -550,7 +412,6 @@ export function buildWatchExportPayload(): WatchExportPayload {
   return {
     version: 1,
     exported_at: new Date().toISOString(),
-    preferred_source: preferredSourceRef.value,
     games: historyMapRef.value,
   }
 }
@@ -565,10 +426,6 @@ export function encodeWatchShareCode(): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function isSourcePreference(value: unknown): value is SourcePreference {
-  return value === 'auto' || value === 'official' || value === 'clean' || value === 'danmaku'
 }
 
 function isPositiveInteger(value: unknown): value is number {
@@ -625,7 +482,6 @@ export function restoreBeforeWatchImport(backup: WatchExportPayload, importedGam
     throw new Error('观看记录在导入后已更新，无法直接撤销覆盖。')
   }
   writeImportedHistory(backup.games)
-  setPreferredSource(backup.preferred_source)
 }
 
 export function importWatchProgressText(rawText: string, mode: 'merge' | 'replace' = 'merge'): number {
@@ -689,9 +545,6 @@ export function importWatchProgressText(rawText: string, mode: 'merge' | 'replac
   }
 
   writeImportedHistory(next)
-  if (hasEnvelope && isSourcePreference(parsed.preferred_source)) {
-    setPreferredSource(parsed.preferred_source)
-  }
   return entries.length
 }
 

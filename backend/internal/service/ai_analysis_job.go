@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sort"
 	"strings"
 	"time"
 
@@ -67,9 +66,6 @@ func (a *AIAutoTagService) runAnalysisJob(ctx context.Context, jobID uint, sess 
 	}
 	for i := range analysisVideos {
 		EnrichVideoTimeline(&analysisVideos[i])
-		sort.Slice(analysisVideos[i].Parts, func(aIdx, bIdx int) bool {
-			return analysisVideos[i].Parts[aIdx].Page < analysisVideos[i].Parts[bIdx].Page
-		})
 	}
 	if len(analysisVideos) > 1 {
 		bvs := make([]string, 0, len(analysisVideos))
@@ -103,6 +99,20 @@ func (a *AIAutoTagService) runAnalysisJob(ctx context.Context, jobID uint, sess 
 		})
 		return
 	}
+	if opts.IsAuto && err == nil {
+		// 若分析过程中又补传了分 P，不让不完整的结果替换已有草稿。
+		var current model.StreamSession
+		db := a.db.WithContext(ctx)
+		err = db.Preload("Videos.Parts", PreloadTimelineParts).First(&current, sess.ID).Error
+		if err == nil {
+			var ready bool
+			ready, err = canStartAutoAnalysis(db, &current)
+			if err == nil && (!ready || !sameRecordingGrowth(&sess, &current)) {
+				a.updateRunningJob(jobID, deferredAnalysis())
+				return
+			}
+		}
+	}
 	a.finishAnalysisJob(jobID, &sess, result, err, jobStart)
 }
 
@@ -129,7 +139,13 @@ func (a *AIAutoTagService) updateRunningJob(jobID uint, updates map[string]any) 
 func (a *AIAutoTagService) finishAnalysisJob(jobID uint, sess *model.StreamSession, result analysisResult, err error, started time.Time) {
 	var drafts []byte
 	if err == nil {
-		drafts, err = json.Marshal(result.Drafts)
+		clipped := clipDraftsToRecordings(result.Drafts, sess.Videos)
+		if len(result.Drafts) > 0 && len(clipped) == 0 {
+			err = errors.New("草稿与已收录的录像没有交集")
+		} else {
+			result.Drafts = clipped
+			drafts, err = json.Marshal(clipped)
+		}
 	}
 	if err != nil {
 		kind, msg := "", err.Error()

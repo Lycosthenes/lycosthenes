@@ -132,7 +132,10 @@ func TestPublicSegmentFeedbackAndAgreeFlow(t *testing.T) {
 		Message: "晚了5分钟", SubmitterID: "someone-2", Status: "resolved", AdminNote: "已往回调 5 分钟",
 	})
 
-	fbMap := srv.loadPublicFeedbacksBySegments([]string{"seg-uuid-1"})
+	fbMap, err := loadPublicFeedbacksBySegments(srv.db, []string{"seg-uuid-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	list := fbMap["seg-uuid-1"]
 	if len(list) != 2 {
 		t.Fatalf("expected 2 visible public feedbacks (excluding banned & ignored), got %d: %+v", len(list), list)

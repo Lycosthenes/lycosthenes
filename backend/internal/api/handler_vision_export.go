@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"biliup-clip/backend/internal/model"
 	"biliup-clip/backend/internal/pkg/bilibili"
@@ -65,9 +66,9 @@ func (s *Server) handleAdminVisionTasks(c *gin.Context) {
 		mode = "month"
 	}
 
-	// 计算已存在人工分段或已完成 AI/视觉任务的场次集合
+	// 手动指定场次或月份保留原筛选语义。自动待办与后台定时任务使用同一套条件。
 	taggedSet := map[uint]bool{}
-	if !includeTagged {
+	if !includeTagged && mode != "pending" {
 		var segSIDs []uint
 		s.db.Model(&model.Segment{}).
 			Where("score > ? AND shadow_hidden = ?", service.HideScoreThreshold, false).
@@ -85,8 +86,26 @@ func (s *Server) handleAdminVisionTasks(c *gin.Context) {
 	}
 
 	var sessions []model.StreamSession
-	q := s.db.Preload("Videos.Parts").Order("stream_date DESC, id DESC")
+	now := time.Now()
+	policy := service.DefaultSyncPolicy(30)
+	q := s.db.WithContext(c.Request.Context()).Preload("Videos.Parts").Order("stream_date DESC, id DESC")
 	switch mode {
+	case "pending":
+		if s.syncSvc != nil {
+			policy = s.syncSvc.GetPolicy()
+		}
+		if !includeTagged {
+			candidates, err := service.PendingAnalysisSessions(s.db.WithContext(c.Request.Context()), now, policy, true, limit)
+			if queryFailed(c, err) {
+				return
+			}
+			ids := make([]uint, 0, len(candidates))
+			for _, sess := range candidates {
+				ids = append(ids, sess.ID)
+			}
+			q = q.Where("id IN ?", ids)
+		}
+
 	case "sessions":
 		if len(explicitIDs) == 0 {
 			c.JSON(http.StatusOK, gin.H{"tasks": []visionTaskItem{}, "total": 0})
@@ -106,16 +125,18 @@ func (s *Server) handleAdminVisionTasks(c *gin.Context) {
 		if !includeTagged && taggedSet[sess.ID] {
 			continue
 		}
-		if len(sess.Videos) == 0 {
+		if len(sess.Videos) == 0 || (mode == "pending" && !service.ReadyForAnalysis(&sess, now, policy)) {
 			continue
 		}
 		chosen := service.PickBestAnalysisVideo(sess.Videos, "")
+		service.EnrichVideoTimeline(&chosen)
 
 		// 若同一场次存在同源同版本的顺延串接视频链（如 2018 同日按游戏拆稿或多段断播官方回放），
 		// 按 offset_sec 升序展开全部视频的分P至统一主时间轴，避免漏识别后半场视频。
 		var chain []model.Video
 		for _, v := range sess.Videos {
 			if v.SourceType == chosen.SourceType && v.OwnerMID == chosen.OwnerMID && v.Variant == chosen.Variant {
+				service.EnrichVideoTimeline(&v)
 				chain = append(chain, v)
 			}
 		}
@@ -164,10 +185,6 @@ func (s *Server) handleAdminVisionTasks(c *gin.Context) {
 		seqPage := 0
 		for ci := range chain {
 			v := &chain[ci]
-			service.EnrichVideoTimeline(v)
-			sort.Slice(v.Parts, func(i, j int) bool {
-				return v.Parts[i].Page < v.Parts[j].Page
-			})
 			for _, p := range v.Parts {
 				seqPage++
 				var shot *bilibili.VideoshotData
@@ -286,9 +303,6 @@ func (s *Server) handleAdminVisionLabels(c *gin.Context) {
 				break
 			}
 			gid = next
-		}
-		if gid == 20 {
-			gid = 11 // 兼容历史 Minecraft: 亚特兰蒂斯归并至主 Minecraft 视觉原型
 		}
 		return gid
 	}

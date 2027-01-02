@@ -25,9 +25,12 @@ export interface BiliClipBridgeAPI {
   version: string
   biliGetJson: (url: string) => Promise<any>
   steamGetJson?: (url: string) => Promise<any>
-  getSyncedConfig?: () => Promise<{ privateUserId?: string; apiBase?: string }>
-  syncConfig?: (cfg: { privateUserId?: string; apiBase?: string }) => Promise<boolean>
+  readIdentity?: () => Promise<ScriptIdentity>
+  linkIdentity?: (id?: string) => Promise<ScriptIdentity>
+  unlinkIdentity?: () => Promise<boolean>
 }
+
+export type ScriptIdentity = { state: 'linked'; privateUserId: string } | { state: 'available' | 'unlinked' }
 
 declare global {
   interface Window {
@@ -231,19 +234,6 @@ async function fetchSteamViaClientBridgeRaw(
     }
   }
   return merged
-}
-
-export async function syncIdentityToUserscript(privateUserId: string, apiBase?: string): Promise<boolean> {
-  const bridge = getBiliBridge()
-  if (!bridge?.syncConfig) return false
-  try {
-    return await bridge.syncConfig({
-      privateUserId,
-      apiBase: apiBase || window.location.origin,
-    })
-  } catch {
-    return false
-  }
 }
 
 /**

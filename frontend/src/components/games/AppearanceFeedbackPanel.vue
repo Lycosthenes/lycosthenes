@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import LoadingButton from '../ui/LoadingButton.vue'
+import FeedbackBadge from '../feedback/FeedbackBadge.vue'
+import { feedbackCategoryLabel } from '../../utils/feedbackMeta'
 import { computed, ref, watch } from 'vue'
 import {
   AlertTriangle,
@@ -6,7 +9,6 @@ import {
   ChevronDown,
   ChevronUp,
   Flag,
-  Loader2,
   Send,
   ThumbsUp,
 } from 'lucide-vue-next'
@@ -20,54 +22,20 @@ import {
 
 const props = defineProps<{
   appearance: GameAppearance
+  initiallyOpen?: boolean
 }>()
 
 const AGREED_STORAGE_KEY = 'biliup_agreed_feedback_ids'
 const NICKNAME_STORAGE_KEY = 'biliup_feedback_nickname'
 
-const CATEGORY_OPTIONS: Array<{
-  key: FeedbackCategory
-  label: string
-  placeholder: string
-  badgeClass: string
-}> = [
-  {
-    key: 'too_early',
-    label: '标早了',
-    placeholder: '可选补充：大概早了几分钟？实际大概从几分几秒开始玩？',
-    badgeClass: 'bg-amber-500/20 text-amber-200 border-amber-500/35',
-  },
-  {
-    key: 'too_late',
-    label: '标晚了',
-    placeholder: '可选补充：开头漏了多少？实际大概从几分几秒就开始玩了？',
-    badgeClass: 'bg-orange-500/20 text-orange-200 border-orange-500/35',
-  },
-  {
-    key: 'wrong_end',
-    label: '结束不准',
-    placeholder: '可选补充：实际大约在什么时间点换游戏或结束？',
-    badgeClass: 'bg-sky-500/20 text-sky-200 border-sky-500/35',
-  },
-  {
-    key: 'wrong_game',
-    label: '游戏认错了',
-    placeholder: '可选补充：这段实际玩的是哪款游戏？',
-    badgeClass: 'bg-rose-500/20 text-rose-200 border-rose-500/35',
-  },
-  {
-    key: 'source_issue',
-    label: '跳转/片源有误',
-    placeholder: '可选补充：哪个视频源偏移错位、缺P或跳转不对？',
-    badgeClass: 'bg-violet-500/20 text-violet-200 border-violet-500/35',
-  },
-  {
-    key: 'other',
-    label: '其他补充',
-    placeholder: '请简述遇到的问题或补充线索（至少 2 个字）',
-    badgeClass: 'bg-slate-700/70 text-slate-200 border-slate-600/70',
-  },
-]
+const CATEGORY_OPTIONS = [
+  { key: 'too_early', placeholder: '可选补充：大概早了几分钟？实际大概从几分几秒开始玩？' },
+  { key: 'too_late', placeholder: '可选补充：开头漏了多少？实际大概从几分几秒就开始玩了？' },
+  { key: 'wrong_end', placeholder: '可选补充：实际大约在什么时间点换游戏或结束？' },
+  { key: 'wrong_game', placeholder: '可选补充：这段实际玩的是哪款游戏？' },
+  { key: 'source_issue', placeholder: '可选补充：哪个视频源偏移错位、缺P或跳转不对？' },
+  { key: 'other', placeholder: '请简述遇到的问题或补充线索（至少 2 个字）' },
+] as const satisfies ReadonlyArray<{ key: FeedbackCategory; placeholder: string }>
 
 function loadAgreedSet(): Set<number> {
   try {
@@ -96,8 +64,8 @@ function loadSavedNickname(): string {
 }
 
 const localFeedbacks = ref<PublicFeedbackItem[]>([...(props.appearance.feedbacks || [])])
-const expanded = ref(false)
-const showForm = ref(false)
+const expanded = ref(!!props.initiallyOpen)
+const showForm = ref(!!props.initiallyOpen && localFeedbacks.value.length === 0)
 const agreedIds = ref<Set<number>>(loadAgreedSet())
 const agreeingId = ref<number | null>(null)
 
@@ -132,22 +100,6 @@ const topOpenFeedback = computed(() => openFeedbacks.value[0] || null)
 const activeCategoryOption = computed(
   () => CATEGORY_OPTIONS.find((o) => o.key === selectedCategory.value) || CATEGORY_OPTIONS[0]
 )
-
-function categoryLabel(cat: string): string {
-  const hit = CATEGORY_OPTIONS.find((o) => o.key === cat)
-  if (hit) return hit.label
-  if (cat === 'wrong_time') return '时间不准'
-  if (cat === 'split_session') return '场次需合并'
-  return '其他反馈'
-}
-
-function categoryBadgeClass(cat: string): string {
-  const hit = CATEGORY_OPTIONS.find((o) => o.key === cat)
-  if (hit) return hit.badgeClass
-  if (cat === 'wrong_time') return 'bg-amber-500/20 text-amber-200 border-amber-500/35'
-  if (cat === 'split_session') return 'bg-indigo-500/20 text-indigo-200 border-indigo-500/35'
-  return 'bg-slate-700/70 text-slate-200 border-slate-600/70'
-}
 
 function formatRelativeTime(iso: string): string {
   const ms = Date.parse(iso)
@@ -253,7 +205,7 @@ async function handleSubmit() {
         >
           <AlertTriangle class="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span>{{ openFeedbacks.length }} 条观众纠错</span>
-          <span v-if="topOpenFeedback" class="text-amber-300/90">· {{ categoryLabel(topOpenFeedback.category) }}</span>
+          <span v-if="topOpenFeedback" class="text-amber-300/90">· {{ feedbackCategoryLabel(topOpenFeedback.category, 'appearance') }}</span>
           <ChevronUp v-if="expanded" class="w-3 h-3 opacity-80" />
           <ChevronDown v-else class="w-3 h-3 opacity-80" />
         </button>
@@ -294,12 +246,7 @@ async function handleSubmit() {
       class="w-full text-left px-2.5 py-1.5 rounded-lg bg-amber-950/35 hover:bg-amber-950/55 border border-amber-500/25 text-xs text-amber-100/95 flex items-center justify-between gap-2 transition cursor-pointer"
     >
       <div class="flex items-center gap-1.5 min-w-0">
-        <span
-          class="px-1.5 py-0.5 rounded border text-[10px] font-semibold shrink-0"
-          :class="categoryBadgeClass(topOpenFeedback.category)"
-        >
-          {{ categoryLabel(topOpenFeedback.category) }}
-        </span>
+        <FeedbackBadge :category="topOpenFeedback.category" context="appearance" class="shrink-0" />
         <span class="truncate text-slate-200">{{ topOpenFeedback.message }}</span>
       </div>
       <span class="text-[10px] text-amber-300/90 shrink-0">
@@ -339,12 +286,7 @@ async function handleSubmit() {
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-1.5">
-              <span
-                class="px-1.5 py-0.5 rounded border text-[10px] font-semibold"
-                :class="categoryBadgeClass(fb.category)"
-              >
-                {{ categoryLabel(fb.category) }}
-              </span>
+              <FeedbackBadge :category="fb.category" context="appearance" />
               <span
                 v-if="fb.status === 'resolved'"
                 class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-medium inline-flex items-center gap-0.5"
@@ -416,7 +358,7 @@ async function handleSubmit() {
                 : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-600'
             "
           >
-            {{ opt.label }}
+            {{ feedbackCategoryLabel(opt.key, 'appearance') }}
           </button>
         </div>
 
@@ -446,15 +388,14 @@ async function handleSubmit() {
             >
               取消
             </button>
-            <button
+            <LoadingButton
               type="submit"
-              :disabled="submitting"
-              class="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-xs font-bold text-slate-950 inline-flex items-center gap-1.5 transition cursor-pointer"
+              :loading="submitting"
+              :icon="Send"
+              class="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-xs font-bold text-slate-950 gap-1.5 transition"
             >
-              <Loader2 v-if="submitting" class="w-3.5 h-3.5 animate-spin" />
-              <Send v-else class="w-3.5 h-3.5" />
-              <span>公开提交反馈</span>
-            </button>
+              公开提交反馈
+            </LoadingButton>
           </div>
         </div>
       </form>

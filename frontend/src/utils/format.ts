@@ -1,3 +1,13 @@
+import type { StreamSession, VideoItem } from '../api/sessions'
+
+export function formatUpdatingSession(sess: Pick<StreamSession, 'completeness_override'> & {
+  videos: Pick<VideoItem, 'sync_status'>[]
+}): string {
+  if (sess.completeness_override === 'force_updating') return '管理员指定追更'
+  if (sess.videos.some(video => video.sync_status === 'updating')) return '正在追更分 P'
+  return '等待第三方录播'
+}
+
 export function formatTimestamp(sec: number): string {
   const total = Math.max(0, Math.floor(sec))
   const h = Math.floor(total / 3600)

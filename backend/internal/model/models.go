@@ -49,9 +49,12 @@ const (
 
 // GameSubKind 区分隶属于父游戏的子项目形态（如 Minecraft 整合包、LOL 衍生模式/大型赛事）
 const (
-	SubKindModpack = "modpack" // 整合包 / 大型模组（如 MC 龙与地上村）
-	SubKindSpinoff = "spinoff" // 同宇宙衍生模式（如 LOL 下的云顶之弈）
-	SubKindEvent   = "event"   // 跨多场大型活动/杯赛（如 朋友圈杯）
+	CatalogMinecraft = "minecraft"
+	SubKindModpack   = "modpack"  // 整合包
+	SubKindMod       = "mod"      // 单独模组
+	SubKindMinigame  = "minigame" // 小游戏
+	SubKindSpinoff   = "spinoff"  // 同宇宙衍生模式（如 LOL 下的云顶之弈）
+	SubKindEvent     = "event"    // 跨多场大型活动/杯赛（如 朋友圈杯）
 )
 
 // AppSetting 本地轻量配置持久化表（用于保存 B站登录 Cookie、同步游标等，重启不丢失）
@@ -63,9 +66,10 @@ type AppSetting struct {
 
 // SessionGameChip 录播场次列表卡片上展示的精简游戏标签（避免嵌套完整 Game 结构体膨胀体积）
 type SessionGameChip struct {
-	ID    uint   `json:"id"`
-	Name  string `json:"name"`
-	Color string `json:"color,omitempty"`
+	HeaderImage string `json:"header_image,omitempty"`
+	ID          uint   `json:"id"`
+	Name        string `json:"name"`
+	Color       string `json:"color,omitempty"`
 }
 
 // StreamSession 代表一场真实的直播场次
@@ -88,6 +92,9 @@ type StreamSession struct {
 	Games                []SessionGameChip `gorm:"-" json:"games,omitempty"`
 	CreatedAt            time.Time         `json:"created_at"`
 	UpdatedAt            time.Time         `json:"updated_at"`
+
+	// 只记录同步时发现的新源、分 P 或时长增长。历史回填及普通复查不触发重分析。
+	LastRecordingGrowthAt *time.Time `gorm:"column:last_recording_growth_at;index" json:"-"`
 }
 
 // Video 代表挂载在某场直播下的一个 B站 BV 视频源（可能是多P）
@@ -106,14 +113,15 @@ type Video struct {
 	StreamDate         string      `gorm:"column:stream_date;index;size:16" json:"stream_date"`
 	OwnerMID           int64       `gorm:"column:owner_mid;index" json:"owner_mid"`
 	OwnerName          string      `gorm:"column:owner_name;size:128" json:"owner_name"`
-	SourceType         string      `gorm:"column:source_type;index;size:32;not null" json:"source_type"`         // official | third_party
-	Variant            string      `gorm:"column:variant;size:32;default:'official'" json:"variant"`             // official | danmaku | clean
+	SourceType         string      `gorm:"column:source_type;index;size:32;not null" json:"source_type"`          // official | third_party
+	Variant            string      `gorm:"column:variant;size:32;default:'official'" json:"variant"`              // official | danmaku | clean
 	SyncStatus         string      `gorm:"column:sync_status;index;size:24;default:'settled'" json:"sync_status"` // updating | settled | locked
 	LastPartsChangedAt *time.Time  `gorm:"column:last_parts_changed_at" json:"last_parts_changed_at,omitempty"`
 	LastSyncedAt       *time.Time  `gorm:"column:last_synced_at" json:"last_synced_at,omitempty"`
 	TitleGames         []string    `gorm:"-" json:"title_games,omitempty"` // 从标题括号自动提取的本场游戏清单
 	Parts              []VideoPart `gorm:"foreignKey:VideoID;constraint:OnDelete:CASCADE" json:"parts,omitempty"`
 	PartsCount         int         `gorm:"-" json:"parts_count,omitempty"`
+	RecordingStart     *time.Time  `gorm:"-" json:"-"` // 分 P 时钟推算的录制起点，供列表清除 Parts 后使用
 	SegmentCnt         int64       `gorm:"-" json:"segment_count"`
 	CreatedAt          time.Time   `json:"created_at"`
 	UpdatedAt          time.Time   `json:"updated_at"`
@@ -121,13 +129,16 @@ type Video struct {
 
 // VideoPart 代表视频下的单个分P（CID 是 B站雪碧图与弹幕/进度条的最小单元）
 type VideoPart struct {
-	ID              uint      `gorm:"column:id;primaryKey" json:"id"`
-	VideoID         uint      `gorm:"column:video_id;index;not null" json:"video_id"`
-	BVID            string    `gorm:"column:bvid;index;size:32;not null" json:"bvid"`
-	CID             int64     `gorm:"column:cid;uniqueIndex;not null" json:"cid"`
-	Page            int       `gorm:"column:page" json:"page"`
-	PartTitle       string    `gorm:"column:part_title;size:512" json:"part_title"`
-	Duration        int       `gorm:"column:duration" json:"duration"`
+	ID        uint   `gorm:"column:id;primaryKey" json:"id"`
+	VideoID   uint   `gorm:"column:video_id;index;not null" json:"video_id"`
+	BVID      string `gorm:"column:bvid;index;size:32;not null" json:"bvid"`
+	CID       int64  `gorm:"column:cid;uniqueIndex;not null" json:"cid"`
+	Page      int    `gorm:"column:page" json:"page"`
+	PartTitle string `gorm:"column:part_title;size:512" json:"part_title"`
+	Duration  int    `gorm:"column:duration" json:"duration"`
+	// 按 CID 持久化人工校正，不改写上游页码、标题和时长。0 沿用页码，负数仅从主时间轴排除。
+	TimelineOrder   int       `gorm:"column:timeline_order;not null;default:0" json:"-"`
+	ClockTitle      string    `gorm:"column:clock_title;not null;default:''" json:"-"`
 	StartOffset     int       `gorm:"-" json:"start_offset"`                    // 在本 BV 时间轴上的起始偏移秒数（自动计入断流/休息空隙）
 	GapBeforeSec    int       `gorm:"-" json:"gap_before_sec,omitempty"`        // 与上一P结束时间的真实断流/下播休息间隔秒数
 	RecordedClock   string    `gorm:"-" json:"recorded_clock,omitempty"`        // 解析出的北京时间 HH:MM:SS（如 17:36:11）
@@ -140,43 +151,49 @@ type VideoPart struct {
 
 // Game 代表标准化的游戏、子整合包或直播环节条目（支持 Steam / Switch / PSV / Xbox / PlayStation / 掌机等多平台与父子两级树结构）
 type Game struct {
-	ID          uint      `gorm:"column:id;primaryKey" json:"id"`
-	Type        string    `gorm:"column:type;index;size:32;not null" json:"type"` // steam | non_steam | category
-	ParentID    *uint     `gorm:"column:parent_id;index" json:"parent_id,omitempty"`
-	Parent      *Game     `gorm:"foreignKey:ParentID" json:"parent,omitempty"`
-	SubKind     string    `gorm:"column:sub_kind;size:32" json:"sub_kind,omitempty"`       // modpack | spinoff | event
-	QuickTags   string    `gorm:"column:quick_tags;size:512" json:"quick_tags,omitempty"`  // 逗号分隔的预设快捷玩法模式标签（如 LOL 大乱斗/斗魂竞技场/训练赛）
-	Platforms   string    `gorm:"column:platforms;index;size:256" json:"platforms,omitempty"` // 逗号分隔的所属平台标签（如 Steam,Switch,PSV,Xbox,PS5,PS4,PSP,3DS,GBA,PC,手游）
-	SteamAppID  *int64    `gorm:"column:steam_app_id;uniqueIndex" json:"steam_appid,omitempty"`
-	BangumiID   *int      `gorm:"column:bangumi_id;index" json:"bangumi_id,omitempty"`
-	Name        string    `gorm:"column:name;index;size:256;not null" json:"name"`
-	NameEN      string    `gorm:"column:name_en;size:256" json:"name_en,omitempty"`
-	Aliases     string    `gorm:"column:aliases;size:1024" json:"aliases,omitempty"`
-	HeaderImage string    `gorm:"column:header_image;size:1024" json:"header_image,omitempty"`
-	Genres      string    `gorm:"column:genres;size:512" json:"genres,omitempty"`
-	ReleaseDate string    `gorm:"column:release_date;size:64" json:"release_date,omitempty"`
-	Color       string    `gorm:"column:color;size:16;default:'#3b82f6'" json:"color"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	LockedFields string       `gorm:"size:256;not null;default:''" json:"locked_fields,omitempty"`
+	Sources      []GameSource `gorm:"-" json:"sources,omitempty"`
+	Channels     []string     `gorm:"-" json:"channels,omitempty"`
+	EntityType   string       `gorm:"-" json:"entity_type,omitempty"`
+	CatalogKey   *string      `gorm:"column:catalog_key;uniqueIndex;size:64" json:"catalog_key,omitempty"` // 不随显示名变化的内置目录标识
+	ModrinthID   *string      `gorm:"column:modrinth_id;uniqueIndex;size:64" json:"modrinth_id,omitempty"` // 区分大小写的项目 ID
+	ID           uint         `gorm:"column:id;primaryKey" json:"id"`
+	Type         string       `gorm:"column:type;index;size:32;not null" json:"type"` // steam | non_steam | category
+	ParentID     *uint        `gorm:"column:parent_id;index" json:"parent_id,omitempty"`
+	Parent       *Game        `gorm:"foreignKey:ParentID" json:"parent,omitempty"`
+	SubKind      string       `gorm:"column:sub_kind;size:32" json:"sub_kind,omitempty"`          // modpack | mod | minigame | spinoff | event
+	QuickTags    string       `gorm:"column:quick_tags;size:512" json:"quick_tags,omitempty"`     // 逗号分隔的预设快捷玩法模式标签（如 LOL 大乱斗/斗魂竞技场/训练赛）
+	Platforms    string       `gorm:"column:platforms;index;size:256" json:"platforms,omitempty"` // 逗号分隔的所属平台标签（如 Steam,Switch,PSV,Xbox,PS5,PS4,PSP,3DS,GBA,PC,手游）
+	SteamAppID   *int64       `gorm:"column:steam_app_id;uniqueIndex" json:"steam_appid,omitempty"`
+	BangumiID    *int         `gorm:"column:bangumi_id;index" json:"bangumi_id,omitempty"`
+	Name         string       `gorm:"column:name;index;size:256;not null" json:"name"`
+	NameEN       string       `gorm:"column:name_en;size:256" json:"name_en,omitempty"`
+	Aliases      string       `gorm:"column:aliases;size:1024" json:"aliases,omitempty"`
+	HeaderImage  string       `gorm:"column:header_image;size:1024" json:"header_image,omitempty"`
+	Genres       string       `gorm:"column:genres;size:512" json:"genres,omitempty"`
+	ReleaseDate  string       `gorm:"column:release_date;size:64" json:"release_date,omitempty"`
+	Color        string       `gorm:"column:color;size:16;default:'#3b82f6'" json:"color"`
+	CreatedAt    time.Time    `json:"created_at"`
+	UpdatedAt    time.Time    `json:"updated_at"`
 }
 
 // Segment 众包打标时间段（锚定在 StreamSession 场次统一时间轴上，天然跨分P & 多源共享）
 type Segment struct {
-	UUID         string    `gorm:"column:uuid;primaryKey;size:36" json:"uuid"`
-	SessionID    uint      `gorm:"column:session_id;index;not null" json:"session_id"`
-	BVID         string    `gorm:"column:bvid;index;size:32" json:"bvid"` // 提交时参考的源 BV 号
-	CID          int64     `gorm:"column:cid;index" json:"cid"`           // 可选：单P提交时的 CID，跨P时为 0
-	StartTime    float64   `gorm:"column:start_time;not null" json:"start_time"` // 场次基准时间轴秒数 (T_stream)
-	EndTime      float64   `gorm:"column:end_time;not null" json:"end_time"`     // 场次基准时间轴秒数 (T_stream)
-	GameID       uint      `gorm:"column:game_id;index;not null" json:"game_id"`
-	Game         *Game     `gorm:"foreignKey:GameID" json:"game,omitempty"`
-	SubTag       string    `gorm:"column:sub_tag;index;size:64" json:"sub_tag,omitempty"` // 结构化模式/活动快捷标签（如 大乱斗 / 训练赛 / 选人大会）
-	Note         string    `gorm:"column:note;size:256" json:"note,omitempty"`
-	SubmitterID  string    `gorm:"column:submitter_id;index;size:64;not null" json:"submitter_id"`
-	Upvotes      int       `gorm:"column:upvotes;default:1" json:"upvotes"`
-	Downvotes    int       `gorm:"column:downvotes;default:0" json:"downvotes"`
-	Score        int       `gorm:"column:score;index;default:1" json:"score"`
-	Locked       bool      `gorm:"column:locked;default:false" json:"locked"`
+	UUID         string         `gorm:"column:uuid;primaryKey;size:36" json:"uuid"`
+	SessionID    uint           `gorm:"column:session_id;index;not null" json:"session_id"`
+	BVID         string         `gorm:"column:bvid;index;size:32" json:"bvid"`        // 提交时参考的源 BV 号
+	CID          int64          `gorm:"column:cid;index" json:"cid"`                  // 可选：单P提交时的 CID，跨P时为 0
+	StartTime    float64        `gorm:"column:start_time;not null" json:"start_time"` // 场次基准时间轴秒数 (T_stream)
+	EndTime      float64        `gorm:"column:end_time;not null" json:"end_time"`     // 场次基准时间轴秒数 (T_stream)
+	GameID       uint           `gorm:"column:game_id;index;not null" json:"game_id"`
+	Game         *Game          `gorm:"foreignKey:GameID" json:"game,omitempty"`
+	SubTag       string         `gorm:"column:sub_tag;index;size:64" json:"sub_tag,omitempty"` // 结构化模式/活动快捷标签（如 大乱斗 / 训练赛 / 选人大会）
+	Note         string         `gorm:"column:note;size:256" json:"note,omitempty"`
+	SubmitterID  string         `gorm:"column:submitter_id;index;size:64;not null" json:"submitter_id"`
+	Upvotes      int            `gorm:"column:upvotes;default:1" json:"upvotes"`
+	Downvotes    int            `gorm:"column:downvotes;default:0" json:"downvotes"`
+	Score        int            `gorm:"column:score;index;default:1" json:"score"`
+	Locked       bool           `gorm:"column:locked;default:false" json:"locked"`
 	ShadowHidden bool           `gorm:"column:shadow_hidden;default:false" json:"shadow_hidden,omitempty"`
 	Adopted      bool           `gorm:"-" json:"adopted"`
 	DeletedAt    gorm.DeletedAt `gorm:"column:deleted_at;index" json:"deleted_at,omitempty"`
@@ -199,10 +216,11 @@ type SegmentVote struct {
 
 // TrustLevel 贡献者信任分级
 const (
-	TrustNewbie  = 0 // Lv.0 新手沙盒
-	TrustRegular = 1 // Lv.1 常规贡献者
-	TrustTrusted = 2 // Lv.2 认证协作者
-	TrustAdmin   = 3 // Lv.3 管理员
+	TrustNewbie    = 0 // Lv.0 新手沙盒
+	TrustRegular   = 1 // Lv.1 常规贡献者
+	TrustTrusted   = 2 // Lv.2 认证协作者
+	TrustModerator = 3 // Lv.3 观众管理者
+	TrustAdmin     = 4 // Lv.4 站长管理员。后台授权仍须单独验证管理端口和凭据。
 )
 
 // Contributor 用户信誉、防捣乱状态与跨环境加密漫游凭据
@@ -330,25 +348,29 @@ type SystemAlert struct {
 
 // FeedbackReport 普通观众/贡献者提交的纠错与问题反馈（公网允许查看脱敏公开反馈、提交与同感+1，处理/忽略/回复仅限本机管理后台）
 type FeedbackReport struct {
-	ID          uint      `gorm:"column:id;primaryKey" json:"id"`
-	SessionID   uint      `gorm:"column:session_id;index" json:"session_id"`
-	GameID      uint      `gorm:"column:game_id;index" json:"game_id,omitempty"`
-	BVID        string    `gorm:"column:bvid;index;size:32" json:"bvid"`
-	SegmentUUID string    `gorm:"column:segment_uuid;index;size:64" json:"segment_uuid,omitempty"`
-	Category    string    `gorm:"column:category;index;size:32;not null" json:"category"` // too_early | too_late | wrong_end | wrong_game | source_issue | wrong_time | split_session | other
-	Message     string    `gorm:"column:message;type:text;not null" json:"message"`
-	SubmitterID string    `gorm:"column:submitter_id;index;size:64" json:"submitter_id"`
-	Nickname    string    `gorm:"column:nickname;size:64" json:"nickname,omitempty"`
-	IPHash      string    `gorm:"column:ip_hash;size:64" json:"-"`
-	AgreeCount          int       `gorm:"column:agree_count;default:0" json:"agree_count"`
-	Status              string    `gorm:"column:status;index;size:24;default:'open'" json:"status"` // open | resolved | ignored
-	AdminNote           string    `gorm:"column:admin_note;type:text" json:"admin_note,omitempty"`
-	ProposedSegmentUUID string    `gorm:"column:proposed_segment_uuid;size:64" json:"proposed_segment_uuid,omitempty"`
-	ProposedGameName    string    `gorm:"column:proposed_game_name;size:256" json:"proposed_game_name,omitempty"`
-	ProposedBy          string    `gorm:"column:proposed_by;size:64" json:"-"`
-	ResolvedBy          string    `gorm:"column:resolved_by;index;size:64" json:"-"`
-	CreatedAt           time.Time `json:"created_at"`
-	UpdatedAt           time.Time `json:"updated_at"`
+	// 接手与转交仅用于协作管理。对外反馈状态和公开回复不承载内部备注。
+	ModeratorID         string     `gorm:"size:64" json:"-"`
+	AssignedUntil       *time.Time `json:"-"`
+	Escalation          string     `gorm:"type:text" json:"-"`
+	ID                  uint       `gorm:"column:id;primaryKey" json:"id"`
+	SessionID           uint       `gorm:"column:session_id;index" json:"session_id"`
+	GameID              uint       `gorm:"column:game_id;index" json:"game_id,omitempty"`
+	BVID                string     `gorm:"column:bvid;index;size:32" json:"bvid"`
+	SegmentUUID         string     `gorm:"column:segment_uuid;index;size:64" json:"segment_uuid,omitempty"`
+	Category            string     `gorm:"column:category;index;size:32;not null" json:"category"` // too_early | too_late | wrong_end | wrong_game | source_issue | wrong_time | split_session | other
+	Message             string     `gorm:"column:message;type:text;not null" json:"message"`
+	SubmitterID         string     `gorm:"column:submitter_id;index;size:64" json:"submitter_id"`
+	Nickname            string     `gorm:"column:nickname;size:64" json:"nickname,omitempty"`
+	IPHash              string     `gorm:"column:ip_hash;size:64" json:"-"`
+	AgreeCount          int        `gorm:"column:agree_count;default:0" json:"agree_count"`
+	Status              string     `gorm:"column:status;index;size:24;default:'open'" json:"status"` // open | resolved | ignored
+	AdminNote           string     `gorm:"column:admin_note;type:text" json:"admin_note,omitempty"`
+	ProposedSegmentUUID string     `gorm:"column:proposed_segment_uuid;size:64" json:"proposed_segment_uuid,omitempty"`
+	ProposedGameName    string     `gorm:"column:proposed_game_name;size:256" json:"proposed_game_name,omitempty"`
+	ProposedBy          string     `gorm:"column:proposed_by;size:64" json:"-"`
+	ResolvedBy          string     `gorm:"column:resolved_by;index;size:64" json:"-"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 }
 
 // FeedbackAgreement 记录观众对某条公开纠错反馈的「同感 +1」（唯一索引防止重复刷票）

@@ -1,6 +1,5 @@
 import type { GameAppearance } from '../../api/client'
 import { buildBiliVideoLink } from '../../utils/biliLink'
-import type { SourcePreference } from '../../utils/watchHistory'
 
 export interface PlaybackSource {
   source_type?: string
@@ -35,12 +34,6 @@ export interface NextEpisodeTarget {
   appearance: GameAppearance
   source: PlaybackSource
   href: string
-}
-
-export interface DetailStickySummary {
-  totalSessions: number
-  watchedSessions: number
-  nextEpisode: NextEpisodeTarget | null
 }
 
 // 按直播场次聚合，旧记录缺少场次 ID 时按日期聚合。期号不随筛选、排序变化。
@@ -80,16 +73,12 @@ export function groupGameSessions(appearances: GameAppearance[]): SessionTimelin
   return nodes
 }
 
-export function orderSourcesByPref(sources: PlaybackSource[] | undefined, pref: SourcePreference): PlaybackSource[] {
-  const list = [...(sources || [])]
-  const score = (s: PlaybackSource) => {
-    const v = s.source_type === 'official' ? 'official' : s.variant === 'danmaku' ? 'danmaku' : 'clean'
-    if (pref !== 'auto' && v === pref) return 100
-    if (v === 'official') return 60
-    if (v === 'clean') return 40
-    return 20
+export function orderSources(sources: PlaybackSource[] | undefined): PlaybackSource[] {
+  const rank = (source: PlaybackSource) => {
+    if (source.source_type === 'official') return 0
+    return source.variant === 'danmaku' ? 2 : 1
   }
-  return list.sort((a, b) => score(b) - score(a))
+  return [...(sources ?? [])].sort((a, b) => rank(a) - rank(b))
 }
 
 export function makeSourceHref(src: PlaybackSource, opts?: { overrideStartSec?: number; omitProgress?: boolean }): string {

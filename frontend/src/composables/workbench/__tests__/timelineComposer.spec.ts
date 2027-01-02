@@ -1,10 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { buildCommentTimeline } from '../commentTimeline'
+import type { UnifiedTimelineItem } from '../types'
+import { feedbackCategoryLabel } from '../../../utils/feedbackMeta'
 import type { AIDraftSegment, TimelineShotsPayload, UnifiedTimelineFrame, VideoItem, VideoPart } from '../../../api/client'
 import {
   buildOfficialSlotLabels,
+  captureRangeThumbDataURL,
   composeMultiOfficialTimeline,
   confidenceBadgeClass,
-  feedbackCategoryLabel,
   findNearestFrameIndex,
   isDraftUnconfirmed,
   mapStreamTsToTimelineVideo,
@@ -124,6 +127,30 @@ describe('timelineComposer', () => {
     expect(findNearestFrameIndex(frames, 500)).toBe(3)
   })
 
+  it('帮认预览直连 CDN 并复用同一张雪碧图生成四帧', async () => {
+    const sheet = 'https://bimp.hdslb.com/sheet.jpg'
+    const frames = [15, 38, 62, 85].map((stream_ts, index) => makeFrame({ stream_ts, offset_x: 160 * index }))
+    const timeline = {
+      ...makeVideo({ bvid: 'BV1' }), parts: [], total_duration: 100, total_frames: frames.length, frames,
+      sheets: ['/api/v1/proxy/image?url=' + encodeURIComponent(sheet)],
+    }
+    const load = vi.spyOn(HTMLImageElement.prototype, 'src', 'set').mockImplementation(function (this: HTMLImageElement) {
+      Object.defineProperties(this, { naturalWidth: { value: 1600 }, naturalHeight: { value: 900 } })
+      this.dispatchEvent(new Event('load'))
+    })
+    const drawImage = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      drawImage, fillText: vi.fn(), fillRect: vi.fn(),
+    } as unknown as CanvasRenderingContext2D)
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/jpeg;base64,AAAA')
+    expect(await captureRangeThumbDataURL(timeline, 0, 100)).toBe('data:image/jpeg;base64,AAAA')
+    expect(load).toHaveBeenCalledExactlyOnceWith(sheet)
+    expect(drawImage.mock.calls[0][0]).toMatchObject({
+      crossOrigin: 'anonymous', referrerPolicy: 'no-referrer', fetchPriority: 'high',
+    })
+    expect(drawImage.mock.calls.map(call => call[1])).toEqual([0, 160, 320, 480])
+  })
+
   it('maps stream timestamp to local part and handles offsets & composite gaps', () => {
     const video = makeVideo({ bvid: 'BV1MAIN', aid: 555 })
     const tl: TimelineShotsPayload = {
@@ -162,6 +189,15 @@ describe('timelineComposer', () => {
     const inGap = mapStreamTsToTimelineVideo(tl, video, true, 1600) // videoTs = 1500, next part starts at 2000 (gapAhead = 500)
     expect(inGap.inRange).toBe(false)
 
+    expect(mapStreamTsToTimelineVideo(tl, video, false, 2099).inRange).toBe(false)
+    const reordered = {
+      ...tl,
+      parts: [makePart({ page: 20, cid: 200 }), makePart({ page: 3, cid: 30, start_offset: 1800 })],
+    }
+    expect(mapStreamTsToTimelineVideo(reordered, video, false, 50)).toMatchObject({ page: 20, cid: 200, inRange: false })
+    expect(mapStreamTsToTimelineVideo(reordered, video, false, 1899)).toMatchObject({ page: 20, localSec: 1799 })
+    expect(mapStreamTsToTimelineVideo(reordered, video, false, 1900)).toMatchObject({ page: 3, cid: 30, localSec: 0 })
+
     // Inside second part: videoTs = 2400 - 100 = 2300 => localSec = 300
     const hit2 = mapStreamTsToTimelineVideo(tl, video, true, 2400)
     expect(hit2).toMatchObject({
@@ -171,6 +207,19 @@ describe('timelineComposer', () => {
       localSec: 300,
       inRange: true,
     })
+  })
+
+  it('exports only reachable third-party cuts and excludes internal AI notes', () => {
+    const video = makeVideo({ bvid: 'BV1', source_type: 'third_party', owner_name: '录播组', offset_sec: 80 })
+    const timeline: TimelineShotsPayload = {
+      ...video, total_duration: 1800, parts: [makePart({ bvid: video.bvid })], sheets: [], total_frames: 0, frames: [],
+    }
+    const item: UnifiedTimelineItem = {
+      key: 'ai-1', origin: 'ai', start_time: 150, end_time: 200, game_id: 3,
+      game_name: '游戏甲', game_color: '#abcdef', adopted: true, is_unconfirmed: false, note: '模型判断依据',
+    }
+    expect(buildCommentTimeline(timeline, video, [item])).toBe('【本场直播指路时间轴 · 适配录播(录播组)】\n01:10 游戏甲')
+    expect(buildCommentTimeline(timeline, video, [{ ...item, start_time: 10 }])).toBe('')
   })
 
   it('composes multi-official timelines with shifted sheet indices, cross-video gaps, and sorted global frames', () => {

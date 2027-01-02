@@ -199,6 +199,11 @@ func (s *Server) handleAdminPatchSourcesConfig(c *gin.Context) {
 		return
 	}
 	req.TargetUPName = strings.TrimSpace(req.TargetUPName)
+	req.OfficialRemark = strings.TrimSpace(req.OfficialRemark)
+	if len([]rune(req.OfficialRemark)) > 20 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "官方源公开备注不能超过 20 个字符"})
+		return
+	}
 	req.OfficialTitleRules = req.OfficialTitleRules.Normalize()
 	if err := req.OfficialTitleRules.Validate(); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "官方源标题规则错误: " + err.Error()})
@@ -220,6 +225,11 @@ func (s *Server) handleAdminPatchSourcesConfig(c *gin.Context) {
 		src.ShortName = strings.TrimSpace(src.ShortName)
 		if src.ShortName == "" {
 			src.ShortName = src.Name
+		}
+		src.Remark = strings.TrimSpace(src.Remark)
+		if len([]rune(src.Remark)) > 20 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "录播源「" + src.Name + "」的公开备注不能超过 20 个字符"})
+			return
 		}
 		if src.ListType <= 0 {
 			src.ListType = 1

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BaseModal from '../ui/BaseModal.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { Copy, Download, Upload, X, CheckCircle2, AlertCircle, ArrowLeftRight } from 'lucide-vue-next'
 import {
@@ -127,10 +128,11 @@ function undoReplaceImport() {
 
 <template>
   <Teleport to="body">
-    <div
+    <BaseModal
       v-if="open"
-      class="fixed inset-0 z-[70] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
-      @click.self="emit('close')"
+      label="导出 / 导入观看进度"
+      class="bg-slate-950/80 backdrop-blur-sm"
+      @close="emit('close')"
     >
       <div class="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden flex flex-col">
         <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between gap-2">
@@ -255,6 +257,6 @@ function undoReplaceImport() {
           </div>
         </div>
       </div>
-    </div>
+    </BaseModal>
   </Teleport>
 </template>

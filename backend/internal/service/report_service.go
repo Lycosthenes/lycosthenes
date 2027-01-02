@@ -64,27 +64,32 @@ func AIDraftOverlapsHuman(draftStart, draftEnd float64, adopted []model.Segment)
 	return totalCovered/draftDur >= 0.35
 }
 
-// LoadGalleryAIDrafts extracts pending AI drafts from the latest completed AI job of each session,
-// alongside the set of all adopted AI segment UUIDs across completed jobs.
-func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEntry, map[string]bool, error) {
+// GalleryDraftSource 只解码任务一次。游戏名和别名由各调用方的目录解析，
+// 避免结构化游戏列表与旧版目录互相覆盖匹配结果。
+type GalleryDraftSource struct {
+	pending []GalleryAIDraftEntry
+	Adopted map[string]bool
+}
+
+func LoadGalleryDraftSource(db *gorm.DB) (*GalleryDraftSource, error) {
 	adoptedUUIDs := make(map[string]bool)
 	var jobs []model.AIAnalysisJob
 	// 仅最近成功的任务贡献待审草稿，历史任务只需保留已采纳切片的来源标记。
 	if err := db.Select("id,session_id,bvid,created_at,drafts_json").Scopes(LatestSuccessfulAIJobs).Order("id DESC").Find(&jobs).Error; err != nil || len(jobs) == 0 {
-		return nil, adoptedUUIDs, err
+		return &GalleryDraftSource{Adopted: adoptedUUIDs}, err
 	}
 	var history []string
 	if err := db.Model(&model.AIAnalysisJob{}).Where("status = ? AND drafts_json LIKE ?", AIJobStatusDone, `%"adopted_segment_uuid"%`).
 		Where("id NOT IN (?)", db.Model(&model.AIAnalysisJob{}).Select("MAX(id)").Where("status = ?", AIJobStatusDone).Group("session_id")).
 		Pluck("drafts_json", &history).Error; err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	for _, raw := range history {
 		var links []struct {
 			UUID string `json:"adopted_segment_uuid"`
 		}
 		if err := json.Unmarshal([]byte(raw), &links); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		for _, link := range links {
 			if link.UUID != "" {
@@ -93,8 +98,40 @@ func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEn
 		}
 	}
 
+	var pending []GalleryAIDraftEntry
+	for _, job := range jobs {
+		var drafts []model.AIDraftSegment
+		if job.DraftsJSON == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
+			return nil, fmt.Errorf("读取任务 #%d 草稿: %w", job.ID, err)
+		}
+		for _, d := range drafts {
+			if d.AdoptedSegmentUUID != "" {
+				adoptedUUIDs[d.AdoptedSegmentUUID] = true
+			}
+		}
+		for _, d := range drafts {
+			if !VisiblePendingDraft(d, nil) || d.EndTime <= d.StartTime+3 {
+				continue
+			}
+			pending = append(pending, GalleryAIDraftEntry{
+				SessionID: job.SessionID, BVID: job.BVID, JobCreated: job.CreatedAt, Draft: d,
+			})
+		}
+	}
+	return &GalleryDraftSource{pending: pending, Adopted: adoptedUUIDs}, nil
+}
+
+// Resolve 不修改原始草稿，保留最近任务优先的遍历顺序。
+func (source *GalleryDraftSource) Resolve(allGames []model.Game) []GalleryAIDraftEntry {
+	if len(source.pending) == 0 {
+		return nil
+	}
 	steamToGameID := make(map[int64]uint, len(allGames))
 	bgmToGameID := make(map[int]uint, len(allGames))
+	modrinthToGameID := make(map[string]uint)
 	nameToGameID := make(map[string]uint, len(allGames))
 	for _, g := range allGames {
 		if g.SteamAppID != nil && *g.SteamAppID > 0 {
@@ -102,6 +139,9 @@ func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEn
 		}
 		if g.BangumiID != nil && *g.BangumiID > 0 {
 			bgmToGameID[*g.BangumiID] = g.ID
+		}
+		if g.ModrinthID != nil {
+			modrinthToGameID[*g.ModrinthID] = g.ID
 		}
 		if n := strings.ToLower(strings.TrimSpace(g.Name)); n != "" {
 			nameToGameID[n] = g.ID
@@ -123,55 +163,44 @@ func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEn
 		}
 	}
 
-	var pending []GalleryAIDraftEntry
-	for _, job := range jobs {
-		var drafts []model.AIDraftSegment
-		if job.DraftsJSON == "" {
+	pending := make([]GalleryAIDraftEntry, 0, len(source.pending))
+	for _, entry := range source.pending {
+		d := entry.Draft
+		var gid uint
+		if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
+			gid = *d.MatchedGameID
+		} else if d.SuggestedSteamAppID != nil && *d.SuggestedSteamAppID > 0 {
+			gid = steamToGameID[*d.SuggestedSteamAppID]
+		} else if d.SuggestedBangumiID != nil && *d.SuggestedBangumiID > 0 {
+			gid = bgmToGameID[*d.SuggestedBangumiID]
+		} else if d.SuggestedModrinthID != "" {
+			gid = modrinthToGameID[d.SuggestedModrinthID]
+		}
+		if gid == 0 {
+			if n := strings.ToLower(strings.TrimSpace(d.SuggestedName)); n != "" {
+				gid = nameToGameID[n]
+			}
+		}
+		if gid == 0 {
+			if n := strings.ToLower(strings.TrimSpace(d.GameName)); n != "" {
+				gid = nameToGameID[n]
+			}
+		}
+		if gid == 0 {
 			continue
 		}
-		if err := json.Unmarshal([]byte(job.DraftsJSON), &drafts); err != nil {
-			return nil, nil, fmt.Errorf("读取任务 #%d 草稿: %w", job.ID, err)
-		}
-		for _, d := range drafts {
-			if d.AdoptedSegmentUUID != "" {
-				adoptedUUIDs[d.AdoptedSegmentUUID] = true
-			}
-		}
-		for _, d := range drafts {
-			if !VisiblePendingDraft(d, nil) || d.EndTime <= d.StartTime+3 {
-				continue
-			}
-			var gid uint
-			if d.MatchedGameID != nil && *d.MatchedGameID > 0 {
-				gid = *d.MatchedGameID
-			} else if d.SuggestedSteamAppID != nil && *d.SuggestedSteamAppID > 0 {
-				gid = steamToGameID[*d.SuggestedSteamAppID]
-			} else if d.SuggestedBangumiID != nil && *d.SuggestedBangumiID > 0 {
-				gid = bgmToGameID[*d.SuggestedBangumiID]
-			}
-			if gid == 0 {
-				if n := strings.ToLower(strings.TrimSpace(d.SuggestedName)); n != "" {
-					gid = nameToGameID[n]
-				}
-			}
-			if gid == 0 {
-				if n := strings.ToLower(strings.TrimSpace(d.GameName)); n != "" {
-					gid = nameToGameID[n]
-				}
-			}
-			if gid == 0 {
-				continue
-			}
-			pending = append(pending, GalleryAIDraftEntry{
-				SessionID:  job.SessionID,
-				BVID:       job.BVID,
-				JobCreated: job.CreatedAt,
-				Draft:      d,
-				GameID:     gid,
-			})
-		}
+		entry.GameID = gid
+		pending = append(pending, entry)
 	}
-	return pending, adoptedUUIDs, nil
+	return pending
+}
+
+func LoadGalleryAIDrafts(db *gorm.DB, allGames []model.Game) ([]GalleryAIDraftEntry, map[string]bool, error) {
+	source, err := LoadGalleryDraftSource(db)
+	if err != nil {
+		return nil, nil, err
+	}
+	return source.Resolve(allGames), source.Adopted, nil
 }
 
 type ReportBucketDTO struct {
@@ -274,6 +303,9 @@ func (r *ReportService) BuildAnnualReport() (*AnnualReportResponse, error) {
 	if err := r.db.Find(&allGames).Error; err != nil {
 		return nil, err
 	}
+	if err := model.LoadCatalog(r.db, allGames); err != nil {
+		return nil, err
+	}
 	gameByID := make(map[uint]model.Game, len(allGames))
 	childrenByParent := make(map[uint][]uint)
 	for _, g := range allGames {
@@ -284,13 +316,15 @@ func (r *ReportService) BuildAnnualReport() (*AnnualReportResponse, error) {
 	}
 
 	var sessions []model.StreamSession
-	if err := r.db.Find(&sessions).Error; err != nil {
+	if err := r.db.Preload("Videos.Parts", PreloadTimelineParts).Find(&sessions).Error; err != nil {
 		return nil, err
 	}
+	coverage := make(map[uint]recordingCoverage, len(sessions))
 	sessMap := make(map[uint]model.StreamSession, len(sessions))
 	yearlySessions := make(map[string]int)
 	anchorDate := ""
 	for _, sess := range sessions {
+		coverage[sess.ID] = coveredIntervals(sess.Videos)
 		sessMap[sess.ID] = sess
 		if len(sess.StreamDate) >= 4 {
 			yr := sess.StreamDate[:4]
@@ -345,7 +379,7 @@ func (r *ReportService) BuildAnnualReport() (*AnnualReportResponse, error) {
 			if !exists || g.Type == model.GameTypeCategory {
 				continue
 			}
-			dur := seg.EndTime - seg.StartTime
+			dur := coverage[sid].duration(seg.StartTime, seg.EndTime)
 			if dur <= 3 || dur > 86400 {
 				continue
 			}
@@ -380,7 +414,7 @@ func (r *ReportService) BuildAnnualReport() (*AnnualReportResponse, error) {
 		if AIDraftOverlapsHuman(entry.Draft.StartTime, entry.Draft.EndTime, adoptedBySession[entry.SessionID]) {
 			continue
 		}
-		dur := entry.Draft.EndTime - entry.Draft.StartTime
+		dur := coverage[entry.SessionID].duration(entry.Draft.StartTime, entry.Draft.EndTime)
 		if dur <= 3 || dur > 86400 {
 			continue
 		}
@@ -602,7 +636,7 @@ func (r *ReportService) BuildAnnualReport() (*AnnualReportResponse, error) {
 		g := gameByID[gid]
 		platforms := splitReportCSV(g.Platforms)
 		if len(platforms) == 0 && g.SteamAppID != nil && *g.SteamAppID > 0 {
-			platforms = []string{"Steam"}
+			platforms = []string{"PC"}
 		}
 		var childNames []string
 		for _, cid := range childrenByParent[gid] {

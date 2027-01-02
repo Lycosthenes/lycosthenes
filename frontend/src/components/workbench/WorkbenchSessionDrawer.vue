@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import LoadingButton from '../ui/LoadingButton.vue'
 import { computed, ref } from 'vue'
-import { History, Loader2, Search } from 'lucide-vue-next'
+import { History, Search } from 'lucide-vue-next'
 import type { StreamSession } from '../../api/client'
 import { formatTimestamp } from '../../utils/format'
 
@@ -131,16 +132,18 @@ function handleDrawerScroll(e: Event) {
 
     <div class="flex items-center justify-between pt-1 text-[11px] text-slate-400">
       <span>共 {{ filteredDrawerSessions.length }} / {{ sessions.length }} 场直播</span>
-      <button
+      <LoadingButton
         v-if="canServerSync && canLoadOlder"
         @click="emit('fetch-older')"
-        :disabled="Boolean(fetchingMoreMode)"
-        class="text-sky-400 hover:text-sky-300 font-medium inline-flex items-center gap-1 cursor-pointer"
+        :loading="fetchingMoreMode === 'older'"
+        small
+        :icon="History"
+        loading-text="拉取中..."
+        :disabled="Boolean(fetchingMoreMode) || syncRunning"
+        class="text-sky-400 hover:text-sky-300 font-medium gap-1"
       >
-        <Loader2 v-if="fetchingMoreMode === 'older'" class="w-3 h-3 animate-spin" />
-        <History v-else class="w-3 h-3" />
-        <span>{{ fetchingMoreMode === 'older' ? '拉取中...' : '加载更早 +12 场' }}</span>
-      </button>
+        加载更早 +12 场
+      </LoadingButton>
     </div>
   </div>
 </template>

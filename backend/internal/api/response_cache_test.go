@@ -119,7 +119,7 @@ func TestCacheScopesPreserveUnrelatedEntries(t *testing.T) {
 		s.respCache.Set(key, []byte("payload"), time.Minute)
 	}
 	s.sessionsCache.snap = &sessionsSnapshot{builtAt: time.Now()}
-	s.randomPool.snap = &randomClipPoolSnapshot{builtAt: time.Now()}
+	s.randomPool.snap = &randomClipPoolSnapshot{builtAt: time.Now(), draftsExpire: time.Now().Add(galleryDraftTTL)}
 	request := func(path string, handler gin.HandlerFunc, body string) {
 		router := gin.New()
 		router.Use(s.cacheInvalidationMiddleware())

@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import LoadingButton from '../ui/LoadingButton.vue'
 import { computed, ref, watch } from 'vue'
-import { Loader2, Sparkles } from 'lucide-vue-next'
+import { Sparkles } from 'lucide-vue-next'
 import {
   api,
   type StreamSession,
@@ -8,7 +9,7 @@ import {
   type VideoItem,
   type VisualAlignResult,
 } from '../../api/client'
-import { fetchLocalTimelineShotsForExistingVideo, isBiliBridgeAvailable } from '../../lib/biliBridge'
+import { loadSourceTimeline } from '../../composables/workbench/timelineSources'
 import { findNearestFrameIndex } from '../../composables/workbench/timelineComposer'
 import { formatTimestamp } from '../../utils/format'
 import SpriteThumb from '../SpriteThumb.vue'
@@ -72,27 +73,21 @@ watch(
 
 watch(
   () => [props.showAlignPanel, refVideoBvid.value] as const,
-  async ([open, refBv]) => {
+  async ([open, refBv], _, onCleanup) => {
     if (!open || !refBv || refBv === props.video.bvid) return
-    if (refTimeline.value?.bvid === refBv) return
-    try {
-      let data = await api.getVideoTimelineShots(refBv)
-      if (data.frames.length === 0 && data.parts.length > 0 && isBiliBridgeAvailable()) {
-        const localRes = await fetchLocalTimelineShotsForExistingVideo(data)
-        if (localRes.rawPartShots.length > 0) {
-          void api.cacheVideoShots(refBv, localRes.rawPartShots).catch(() => {})
-        }
-        if (localRes.timeline.frames.length > 0) {
-          data = localRes.timeline
-        }
-      }
-      refTimeline.value = data
-      refFrameIdx.value = Math.min(10, Math.max(0, data.frames.length - 1))
-      curAlignFrameIdx.value = Math.min(10, Math.max(0, (props.alignTimeline?.frames.length || 1) - 1))
-    } catch {
-      refTimeline.value = null
-    }
-  }
+    if (refTimeline.value?.bvid === refBv && refTimeline.value.frames.length) return
+    refTimeline.value = null
+    const source = props.session.videos.find(video => video.bvid === refBv)
+    if (!source) return
+    let active = true
+    onCleanup(() => { active = false })
+    const { timeline } = await loadSourceTimeline(source, { current: () => active })
+    if (!active || !timeline) return
+    refTimeline.value = timeline
+    refFrameIdx.value = Math.min(10, Math.max(0, timeline.frames.length - 1))
+    curAlignFrameIdx.value = Math.min(10, Math.max(0, (props.alignTimeline?.frames.length || 1) - 1))
+  },
+  { immediate: true }
 )
 
 const dualAnchorComputedOffset = computed(() => {
@@ -268,15 +263,15 @@ async function applyDualAnchorSync() {
           </div>
         </div>
 
-        <button
+        <LoadingButton
           @click="runAutoSpriteAlign(true)"
-          :disabled="runningVisualAlign"
-          class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-xs font-bold text-slate-950 flex items-center gap-1.5 shrink-0 cursor-pointer shadow-lg shadow-sky-500/20"
+          :loading="runningVisualAlign"
+          :icon="Sparkles"
+          loading-text="正在扫描比对两边雪碧图..."
+          class="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-xs font-bold text-slate-950 gap-1.5 shrink-0 shadow-lg shadow-sky-500/20"
         >
-          <Loader2 v-if="runningVisualAlign" class="w-3.5 h-3.5 animate-spin" />
-          <Sparkles v-else class="w-3.5 h-3.5" />
-          <span>{{ runningVisualAlign ? '正在扫描比对两边雪碧图...' : '一键缩略图视觉自动对齐' }}</span>
-        </button>
+          一键缩略图视觉自动对齐
+        </LoadingButton>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 text-xs">

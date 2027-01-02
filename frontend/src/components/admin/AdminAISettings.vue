@@ -93,6 +93,7 @@ const channelTestResults = ref<
 const sourcesForm = ref<AdminSourcesConfig>({
   target_up_mid: 0,
   target_up_name: '',
+  official_remark: '',
   official_series_id: 0,
   official_title_rules: {},
   backup_sources: [],
@@ -252,6 +253,7 @@ async function loadAll() {
     sourcesForm.value = {
       target_up_mid: srcRes.target_up_mid || 0,
       target_up_name: srcRes.target_up_name || '',
+      official_remark: srcRes.official_remark || '',
       official_series_id: srcRes.official_series_id || 0,
       official_title_rules: normalizeTitleRules(srcRes.official_title_rules),
       backup_sources: (srcRes.backup_sources || []).map((b) => ({
@@ -440,6 +442,7 @@ function addBackupSource() {
     mid: 0,
     name: '',
     short_name: '',
+    remark: '',
     list_type: 1,
     biz_id: 0,
     title_include: '',
@@ -481,6 +484,7 @@ async function saveSources() {
         title_rules: normalizeTitleRules(b.title_rules),
       })),
     }
+    window.dispatchEvent(new CustomEvent('biliup:site-info-updated'))
     emit('toast', { type: 'ok', text: '主播与第三方录播数据源已保存并热生效' })
     emit('changed')
   } catch (e: any) {
@@ -860,8 +864,8 @@ onMounted(() => {
           <div class="flex flex-wrap items-center justify-between gap-3">
             <label class="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
               <input v-model="aiForm.auto_tag_enabled" type="checkbox" class="rounded accent-violet-500" />
-              <span class="font-semibold">启用同步后自动 AI 识别</span>
-              <span class="text-slate-500">（仅对已封口且未打标的新场次自动触发，受下方日/月预算与熔断保护）</span>
+              <span class="font-semibold">封口后自动识别</span>
+              <span class="text-slate-500">补传后自动更新草稿。跳过已有人工分段的场次，缺源等待中或时长异常时暂缓识别。</span>
             </label>
 
             <div class="flex items-center gap-2 text-xs">
@@ -1126,7 +1130,7 @@ onMounted(() => {
             <div>
               <h3 class="text-sm font-bold text-white">主播官方源 & 第三方录播源配置（热生效）</h3>
               <p class="text-[11px] text-slate-400">
-                可在此直接修改目标 B 站 UP 主、官方回放 Series ID 及多个第三方录播备份号，无需改 .env 或重启 Docker
+                公开备注最多 20 个字符。游戏场次的播放按钮将只显示备注，留空显示 UP 主原名。
               </p>
             </div>
           </div>
@@ -1138,7 +1142,7 @@ onMounted(() => {
           </button>
         </div>
 
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
           <label class="space-y-1">
             <span class="text-slate-400">目标主播 UID (TARGET_UP_MID)</span>
             <input v-model.number="sourcesForm.target_up_mid" type="number" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 font-mono text-slate-100" />
@@ -1146,6 +1150,10 @@ onMounted(() => {
           <label class="space-y-1">
             <span class="text-slate-400">目标主播名称</span>
             <input v-model="sourcesForm.target_up_name" type="text" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100" />
+          </label>
+          <label class="space-y-1">
+            <span class="text-slate-400">官方源公开备注</span>
+            <input v-model.trim="sourcesForm.official_remark" type="text" maxlength="20" placeholder="留空显示原名" class="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-slate-100" />
           </label>
           <label class="space-y-1">
             <span class="text-slate-400">官方直播回放系列 ID (Series ID)</span>
@@ -1215,9 +1223,21 @@ onMounted(() => {
             :key="src.id || idx"
             class="rounded-xl bg-slate-950/70 border border-slate-800 p-3 space-y-2.5 text-xs"
           >
-            <div class="grid grid-cols-1 md:grid-cols-6 gap-2">
-              <input v-model.number="src.mid" type="number" placeholder="录播号 UID" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
-              <input v-model="src.name" type="text" placeholder="录播号名称" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+              <label class="space-y-1">
+                <span class="text-slate-400">录播号 UID</span>
+                <input v-model.number="src.mid" type="number" placeholder="录播号 UID" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono text-slate-100" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-slate-400">录播号名称</span>
+                <input v-model="src.name" type="text" placeholder="录播号名称" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
+              </label>
+              <label class="space-y-1">
+                <span class="text-slate-400">第三方源公开备注</span>
+                <input v-model.trim="src.remark" type="text" maxlength="20" placeholder="留空显示原名" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
+              </label>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto_auto] gap-2">
               <input v-model="src.title_include" type="text" placeholder="标题必须包含词(可选)" class="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
               <input
                 :value="excludeStr(src)"

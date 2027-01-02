@@ -15,6 +15,7 @@ import (
 
 // 实时流按进程和入队序号翻页，历史留档按完成时间和事件 ID 翻页。
 type monitorFilter struct {
+	hideAuto        bool
 	traffic         observability.Traffic
 	stream          observability.Stream
 	window          time.Duration
@@ -72,6 +73,7 @@ func parseMonitorFilter(c *gin.Context, endpoint string) (monitorFilter, bool) {
 		return f, false
 	}
 	f.limit = limit
+	f.hideAuto = c.Query("hide_auto") == "1"
 	if endpoint == "active" {
 		return f, true
 	}
@@ -202,6 +204,9 @@ func (f *monitorFilter) matchID(id uint) bool {
 }
 
 func (f *monitorFilter) request(r *observability.RequestRecord) bool {
+	if f.hideAuto && r.Purpose != "" {
+		return false
+	}
 	if !f.matches(r.Traffic, r.Method, r.Result) || (f.operation != "" && r.Route != f.operation) {
 		return false
 	}
@@ -226,6 +231,7 @@ func (s *Server) registerMonitoring(admin *gin.RouterGroup) {
 		return
 	}
 	admin.GET("/monitor/visits", s.handleVisitOverview)
+	admin.GET("/monitor/visits/:section", s.handleVisitDetails)
 	admin.GET("/monitor/trace", s.handleMonitorTrace)
 	for _, endpoint := range []string{"requests", "calls", "active", "exceptions", "overview"} {
 		admin.GET("/monitor/"+endpoint, func(c *gin.Context) {
@@ -237,7 +243,10 @@ func (s *Server) registerMonitoring(admin *gin.RouterGroup) {
 			ctx := c.Request.Context()
 			switch endpoint {
 			case "requests":
-				c.JSON(http.StatusOK, s.monitor.Requests(f.cursor, f.limit, f.request))
+				page := s.monitor.Requests(f.cursor, f.limit, f.request)
+				if !queryFailed(c, s.requestNames(c, page.Items)) {
+					c.JSON(http.StatusOK, page)
+				}
 			case "calls":
 				c.JSON(http.StatusOK, s.monitor.Calls(f.cursor, f.limit, f.call))
 			case "active":
@@ -274,4 +283,51 @@ func (s *Server) handleMonitorTrace(c *gin.Context) {
 	if !queryFailed(c, err) {
 		c.JSON(http.StatusOK, trace)
 	}
+}
+
+// 仅在管理员读取时对当前页批量查名，不修改采集器与追踪记录共享的 Target。
+func (s *Server) requestNames(c *gin.Context, items []observability.RequestRecord) error {
+	games, sessions := map[uint]string{}, map[uint]string{}
+	for _, r := range items {
+		if t := r.Target; t != nil {
+			if t.GameID > 0 {
+				games[t.GameID] = ""
+			}
+			if t.SessionID > 0 {
+				sessions[t.SessionID] = ""
+			}
+		}
+	}
+	for _, group := range []struct {
+		table, column string
+		names         map[uint]string
+	}{{"games", "name", games}, {"stream_sessions", "title", sessions}} {
+		if len(group.names) == 0 {
+			continue
+		}
+		ids := make([]uint, 0, len(group.names))
+		for id := range group.names {
+			ids = append(ids, id)
+		}
+		var rows []struct {
+			ID   uint
+			Name string
+		}
+		if err := s.db.WithContext(c.Request.Context()).Table(group.table).Select("id,"+group.column+" AS name").Where("id IN ?", ids).Scan(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			group.names[row.ID] = row.Name
+		}
+	}
+	for i, r := range items {
+		if t := r.Target; t != nil {
+			if t.GameID != 0 {
+				items[i].TargetName = games[t.GameID]
+			} else {
+				items[i].TargetName = sessions[t.SessionID]
+			}
+		}
+	}
+	return nil
 }

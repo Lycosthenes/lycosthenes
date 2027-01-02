@@ -1,11 +1,9 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
 import {
   Search,
   Sparkles,
   Film,
-  Gamepad2,
   Shuffle,
   CalendarClock,
   LayoutGrid,
@@ -20,36 +18,35 @@ import {
   Play,
 } from 'lucide-vue-next'
 import { api, type GameItem } from '../api/client'
-import { useGameDetail } from '../composables/games/useGameDetail'
+import { useGameSessions } from '../composables/games/useGameSessions'
 import { useSiteStore } from '../stores/appStore'
 import { isMobileViewport } from '../utils/biliLink'
-import { getGameRarity, parsePlatforms, shuffleWithSeed, type GameRarityKey } from '../utils/gameMeta'
-import { matchLocalGameScore } from '../utils/recentGames'
+import { getGameRarity, shuffleWithSeed, type GameRarityKey } from '../utils/gameMeta'
+import { matchGamePlatform, matchLocalGameScore } from '../utils/recentGames'
 import {
   formatRelativeWatchTime,
   getRecentWatchRecords,
   removeGameWatchRecord,
   type GameWatchRecord,
 } from '../utils/watchHistory'
-import GameDetailContent from '../components/games/GameDetailContent.vue'
+import GameSessionsModal from '../components/games/GameSessionsModal.vue'
 import HoloGameCard from '../components/games/HoloGameCard.vue'
+import GamePlatformFilter from '../components/games/GamePlatformFilter.vue'
 import GameChronicleTimeline from '../components/games/GameChronicleTimeline.vue'
 import RandomClipModal from '../components/games/RandomClipModal.vue'
 import WatchProgressSyncModal from '../components/games/WatchProgressSyncModal.vue'
 
 defineOptions({ name: 'GamesGalleryView' })
 
-const router = useRouter()
+const { sessionModal, openGameSessions } = useGameSessions()
 const isMobile = isMobileViewport()
-
-function shouldUseDetailPage(): boolean {
-  return isMobileViewport()
-}
 
 const PLATFORM_FILTERS = [
   { key: '', label: '全部平台' },
-  { key: 'Steam', label: 'Steam' },
+  { key: 'Steam', label: 'Steam 渠道' },
   { key: 'Switch', label: 'Switch' },
+  { key: 'Switch 2', label: 'Switch 2' },
+  { key: 'Web', label: 'Web' },
   { key: 'PSV', label: 'PSV' },
   { key: 'Xbox', label: 'Xbox' },
   { key: 'PS5', label: 'PS5' },
@@ -120,20 +117,11 @@ const shuffling = ref(false)
 const showRandomModal = ref(false)
 const randomModalRef = ref<{ warmup?: () => void } | null>(null)
 
-const activeAutoLocateLast = ref(false)
-const {
-  game: activeGame, children: activeChildren, subTags: activeSubTags, appearances,
-  loading: loadingDetail, loadDetail, closeDetail,
-} = useGameDetail()
 const showWatchSyncModal = ref(false)
 
 const recentWatchRecords = computed(() => getRecentWatchRecords(8))
 
 function openFromWatchHistory(rec: GameWatchRecord) {
-  if (shouldUseDetailPage()) {
-    router.push({ path: `/games/${rec.game_id}`, query: { locate: 'last' } })
-    return
-  }
   const hit = allGamesCatalog.value.find((g) => g.id === rec.game_id)
   const fallback: GameItem = hit || {
     id: rec.game_id,
@@ -142,7 +130,7 @@ function openFromWatchHistory(rec: GameWatchRecord) {
     color: '#1e3a8a',
     header_image: rec.header_image,
   }
-  void openGameDetail(fallback, { autoLocateLast: true })
+  void openGameSessions(fallback, true)
 }
 
 // 渐进分批挂载（首屏 48 张秒开，向下滚动距底 600px 无感续加载；筛选/搜索仍对全量实时生效）
@@ -196,23 +184,10 @@ async function loadGames() {
   }
 }
 
-function onModalKeydown(e: KeyboardEvent) {
-  if (e.key === 'Escape' && activeGame.value) {
-    closeDetail()
-  }
-}
-
-watch(activeGame, (val) => {
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = val ? 'hidden' : ''
-  }
-})
-
 onMounted(() => {
   loadGames()
   void ensureSiteInfo()
   evaluateAnnualReportBanner()
-  window.addEventListener('keydown', onModalKeydown)
 })
 
 onActivated(() => {
@@ -225,22 +200,12 @@ onUnmounted(() => {
     loadMoreObserver.disconnect()
     loadMoreObserver = null
   }
-  window.removeEventListener('keydown', onModalKeydown)
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = ''
-  }
 })
 
 onDeactivated(() => {
   if (loadMoreObserver) {
     loadMoreObserver.disconnect()
     loadMoreObserver = null
-  }
-  if (activeGame.value) {
-    closeDetail()
-  }
-  if (typeof document !== 'undefined') {
-    document.body.style.overflow = ''
   }
 })
 
@@ -265,10 +230,7 @@ const games = computed<GameItem[]>(() => {
 
   return allGamesCatalog.value.filter((g) => {
     if (enforceOnlyPlayed && !hasPlayedRecords(g)) return false
-    if (pf) {
-      const pList = parsePlatforms(g.platforms, g.steam_appid).map((x) => x.toLowerCase())
-      if (!pList.includes(pf)) return false
-    }
+    if (pf && !matchGamePlatform(g, pf)) return false
     if (genre) {
       const gTags = (g.genres || '')
         .split(',')
@@ -378,19 +340,6 @@ function rarityPillClass(key: 'all' | GameRarityKey): string {
   return active
     ? `${meta.pillActiveClass} font-bold`
     : 'bg-slate-950/75 text-slate-300 border-slate-800 hover:border-slate-600 hover:text-white'
-}
-
-async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) {
-  if (shouldUseDetailPage()) {
-    router.push(
-      opts?.autoLocateLast
-        ? { path: `/games/${g.id}`, query: { locate: 'last' } }
-        : `/games/${g.id}`
-    )
-    return
-  }
-  activeAutoLocateLast.value = Boolean(opts?.autoLocateLast)
-  await loadDetail(g.id, g)
 }
 </script>
 
@@ -605,25 +554,7 @@ async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) 
 
       <!-- 可折叠的平台 & 类型高级筛选区 -->
       <div v-if="showMoreFilters" class="mt-4 pt-4 border-t border-slate-800/70 space-y-3">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="text-xs text-slate-400 inline-flex items-center gap-1 mr-1">
-            <Gamepad2 class="w-3.5 h-3.5 text-sky-400" />
-            平台：
-          </span>
-          <button
-            v-for="pf in PLATFORM_FILTERS"
-            :key="pf.key || 'all-pf'"
-            @click="selectedPlatform = selectedPlatform === pf.key ? '' : pf.key"
-            class="px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer"
-            :class="
-              selectedPlatform === pf.key
-                ? 'bg-sky-500 text-white border-sky-400'
-                : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-600 hover:text-white'
-            "
-          >
-            {{ pf.label }}
-          </button>
-        </div>
+        <GamePlatformFilter v-model="selectedPlatform" variant="gallery" :options="PLATFORM_FILTERS" />
 
         <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/50">
           <div class="flex flex-wrap items-center gap-1.5">
@@ -811,7 +742,7 @@ async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) 
           v-for="g in visibleFoilGames"
           :key="g.id"
           :game="g"
-          @select="openGameDetail"
+          @select="openGameSessions"
         />
       </div>
       <div
@@ -828,61 +759,20 @@ async function openGameDetail(g: GameItem, opts?: { autoLocateLast?: boolean }) 
       v-else
       :games="rarityFilteredGames"
       :order="timelineOrder"
-      @select="openGameDetail"
+      @select="openGameSessions"
     />
 
-    <!-- 游戏出场场次 & 多源对齐空降弹窗（桌面左右分栏全高 + 纯 GPU 缩放淡入） -->
-    <Transition name="game-modal">
-      <div
-        v-if="activeGame"
-        class="fixed inset-0 z-50 bg-slate-950/80 flex items-start justify-center pt-[4vh] px-4 pb-4"
-        @click.self="closeDetail"
-      >
-        <GameDetailContent
-          :game="activeGame"
-          :children="activeChildren"
-          :sub-tags="activeSubTags"
-          :appearances="appearances"
-          :loading="loadingDetail"
-          :auto-locate-last="activeAutoLocateLast"
-          mode="modal"
-          @close="closeDetail"
-        />
-      </div>
-    </Transition>
+    <GameSessionsModal :request="sessionModal" @close="sessionModal = null" />
 
     <!-- 🎲 随机看一场盲盒弹窗 -->
     <RandomClipModal
       ref="randomModalRef"
       :open="showRandomModal"
       @close="showRandomModal = false"
-      @open-game="openGameDetail"
+      @open-game="openGameSessions"
     />
 
     <!-- 跨设备本地观看进度迁移弹窗 -->
     <WatchProgressSyncModal :open="showWatchSyncModal" @close="showWatchSyncModal = false" />
   </div>
 </template>
-
-<style scoped>
-.game-modal-enter-active,
-.game-modal-leave-active {
-  transition: opacity 0.18s ease-out;
-}
-
-.game-modal-enter-from,
-.game-modal-leave-to {
-  opacity: 0;
-}
-
-.game-modal-enter-active :deep(.game-modal-panel),
-.game-modal-leave-active :deep(.game-modal-panel) {
-  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease-out;
-}
-
-.game-modal-enter-from :deep(.game-modal-panel),
-.game-modal-leave-to :deep(.game-modal-panel) {
-  opacity: 0;
-  transform: translate3d(0, 10px, 0) scale(0.975);
-}
-</style>

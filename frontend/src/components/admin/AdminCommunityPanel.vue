@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FeedbackBadge from '../feedback/FeedbackBadge.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   ExternalLink,
@@ -12,6 +13,8 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  notifyIdentityChanged,
+  notifyUnconfirmedUpdated,
   type AdminAuditLog,
   type AdminContributor,
   type AdminIPClustersPayload,
@@ -21,6 +24,7 @@ import {
   type FeedbackItem,
   type GuestbookMessageItem,
 } from '../../api/client'
+import ContributorMergeDialog from './ContributorMergeDialog.vue'
 import { formatTimestamp } from '../../utils/format'
 
 export type CommunitySubTab = 'feedback' | 'requests' | 'guestbook' | 'users' | 'clusters' | 'radar' | 'votes' | 'audit'
@@ -51,6 +55,14 @@ const guestbookReplyDrafts = ref<Record<number, string>>({})
 
 const contributors = ref<AdminContributor[]>([])
 const contribQuery = ref('')
+const mergeFrom = ref<AdminContributor | null>(null)
+
+function onMerged() {
+  mergeFrom.value = null
+  emit('refresh-overview')
+  emit('toast', { type: 'ok', text: '贡献已合并，旧密钥已停用，操作已记入审计日志' })
+  void loadData()
+}
 const ipClustersData = ref<AdminIPClustersPayload>({ clusters: [], radar: [] })
 
 const votes = ref<AdminVoteItem[]>([])
@@ -127,17 +139,6 @@ onMounted(() => {
   void loadData()
 })
 
-function feedbackCategoryLabel(cat: string): string {
-  if (cat === 'too_early') return '标早了'
-  if (cat === 'too_late') return '标晚了'
-  if (cat === 'wrong_end') return '结束不准'
-  if (cat === 'wrong_game') return '游戏名称有误'
-  if (cat === 'source_issue') return '跳转/片源有误'
-  if (cat === 'wrong_time') return '起止时间不准'
-  if (cat === 'split_session') return '断播/场次需合并'
-  return '其他异常/建议'
-}
-
 function feedbackWorkbenchHref(fb: FeedbackItem): string {
   if (!fb.bvid) return ''
   const sp = new URLSearchParams()
@@ -194,7 +195,7 @@ async function dismissCommunityRequest(req: AdminUnconfirmedRequestItem) {
     await api.admin.dismissUnconfirmedRequest(req.id)
     emit('toast', { type: 'ok', text: `已驳回社区帮认求助 #${req.id}` })
     await loadData()
-    window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+    notifyUnconfirmedUpdated()
   } catch (e: any) {
     emit('toast', { type: 'err', text: e.message || '驳回失败' })
   }
@@ -210,7 +211,7 @@ async function changeGuestbookMode(nextMode: 'open' | 'readonly' | 'hidden') {
   try {
     const res = await api.admin.setGuestbookMode(nextMode)
     guestbookMode.value = res.mode
-    window.dispatchEvent(new CustomEvent('biliup-unconfirmed-updated'))
+    notifyUnconfirmedUpdated()
     emit('toast', {
       type: 'ok',
       text:
@@ -273,14 +274,26 @@ async function deleteGuestbookMsg(item: GuestbookMessageItem) {
   }
 }
 
-async function updateContributorTrust(c: AdminContributor, newLevel: number) {
+async function updateContributorTrust(c: AdminContributor, select: HTMLSelectElement) {
+  const newLevel = Number(select.value)
+  select.value = String(c.trust_level)
+  if (newLevel === c.trust_level) return
+  if (newLevel >= 3 || c.trust_level >= 3) {
+    const role = newLevel === 4 ? '站长管理员' : newLevel === 3 ? '观众管理者' : '普通贡献者'
+    const effect = newLevel >= 3 ? '可以在前台协作管理。完整后台仍需要本机管理员密钥。' : '将立即撤销协作管理权限。'
+    if (!window.confirm(`将 ${c.nickname || '未命名'}（${c.user_id.slice(0, 12)}）调整为 Lv.${newLevel} ${role}？\n${effect}`)) return
+  }
+  select.disabled = true
   try {
     const updated = await api.admin.patchContributor(c.user_id, { trust_level: newLevel })
     const idx = contributors.value.findIndex((x) => x.user_id === c.user_id)
     if (idx >= 0) contributors.value[idx] = updated
+    notifyIdentityChanged()
     emit('toast', { type: 'ok', text: `已将 ${c.nickname || c.user_id.slice(0, 10)} 调整为 Lv.${newLevel}` })
   } catch (e: any) {
     emit('toast', { type: 'err', text: e.message || '修改信任等级失败' })
+  } finally {
+    select.disabled = false
   }
 }
 
@@ -448,9 +461,12 @@ async function toggleIPClusterShadowban(ipHash: string, shadowbanned: boolean) {
         当前筛选下无用户反馈。
       </div>
       <div v-for="fb in feedbackItems" :key="fb.id" class="rounded-2xl bg-slate-900 border border-slate-800 p-4 space-y-2.5">
+        <div v-if="fb.escalation_note && fb.status === 'open'" class="rounded-lg bg-teal-500/10 p-3 text-sm text-teal-200 break-words">
+          <strong class="mr-2">协作管理转交 · 仅站长可见</strong>{{ fb.escalation_note }}
+        </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 font-semibold">{{ feedbackCategoryLabel(fb.category) }}</span>
+            <FeedbackBadge :category="fb.category" context="report" />
             <span
               v-if="(fb.agree_count || 0) > 0"
               class="px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 font-semibold"
@@ -614,6 +630,8 @@ async function toggleIPClusterShadowban(ipHash: string, shadowbanned: boolean) {
 
     <!-- 子视图 3：常规贡献者治理 -->
     <div v-else-if="subTab === 'users'" class="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
+      <ContributorMergeDialog v-if="mergeFrom" :source="mergeFrom" :users="contributors"
+        @close="mergeFrom = null" @merged="onMerged" />
       <div class="overflow-x-auto">
         <table class="w-full text-left text-xs">
           <thead class="bg-slate-950/80 text-slate-400 border-b border-slate-800">
@@ -637,13 +655,14 @@ async function toggleIPClusterShadowban(ipHash: string, shadowbanned: boolean) {
               <td class="px-4 py-2.5">
                 <select
                   :value="c.trust_level"
-                  @change="updateContributorTrust(c, Number(($event.target as HTMLSelectElement).value))"
+                  @change="updateContributorTrust(c, $event.target as HTMLSelectElement)"
                   class="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-xs text-slate-200"
                 >
                   <option :value="0">Lv.0 新手沙盒</option>
                   <option :value="1">Lv.1 常规贡献者</option>
                   <option :value="2">Lv.2 认证协作者</option>
-                  <option :value="3">Lv.3 管理员</option>
+                  <option :value="3">Lv.3 观众管理者</option>
+                  <option :value="4">Lv.4 站长管理员</option>
                 </select>
               </td>
               <td class="px-4 py-2.5 font-mono text-slate-300">
@@ -651,6 +670,10 @@ async function toggleIPClusterShadowban(ipHash: string, shadowbanned: boolean) {
               </td>
               <td class="px-4 py-2.5 font-mono text-[11px] text-slate-500">{{ c.last_ip_hash ? c.last_ip_hash.slice(0, 12) : '-' }}</td>
               <td class="px-4 py-2.5 text-right space-x-1.5">
+                <button v-if="!c.shadowbanned && c.trust_level < 3" @click="mergeFrom = c"
+                  class="px-2.5 py-1 rounded bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 cursor-pointer">
+                  合并至…
+                </button>
                 <button
                   @click="toggleShadowban(c)"
                   class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-amber-300 cursor-pointer"

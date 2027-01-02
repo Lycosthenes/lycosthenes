@@ -70,27 +70,26 @@ func TestTTLCacheConcurrentAccess(t *testing.T) {
 	}
 }
 
-func newMockClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Server) {
-	t.Helper()
-	ts := httptest.NewServer(handler)
-	t.Cleanup(ts.Close)
+type mockTransport struct{ handler http.HandlerFunc }
 
+func (m mockTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	m.handler(w, req)
+	resp := w.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func newMockClient(handler http.HandlerFunc) *Client {
 	c := NewClient()
-	c.httpClient = ts.Client()
-	c.directClient = ts.Client()
-	c.endpoints = endpoints{
-		steamStoreBase: ts.URL,
-		cheapSharkBase: ts.URL,
-		steamCMDBase:   ts.URL,
-		bangumiBase:    ts.URL,
-		modrinthBase:   ts.URL,
-	}
-	return c, ts
+	c.httpClient.Transport = mockTransport{handler}
+	c.directClient.Transport = mockTransport{handler}
+	return c
 }
 
 func TestSearchStoreMergesSourcesAndCaches(t *testing.T) {
 	var storeHits atomic.Int32
-	client, _ := newMockClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client := newMockClient(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/storesearch/":
 			storeHits.Add(1)
@@ -141,7 +140,7 @@ func TestSearchStoreMergesSourcesAndCaches(t *testing.T) {
 }
 
 func TestGetAppDetailsFallsBackToSteamCMDMirror(t *testing.T) {
-	client, _ := newMockClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client := newMockClient(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/appdetails":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -193,7 +192,7 @@ func TestGetAppDetailsFallsBackToSteamCMDMirror(t *testing.T) {
 }
 
 func TestBangumiSearchAndSubjectParsing(t *testing.T) {
-	client, _ := newMockClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client := newMockClient(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/v0/search/subjects" && r.Method == http.MethodPost:
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -251,7 +250,7 @@ func TestBangumiSearchAndSubjectParsing(t *testing.T) {
 
 func TestSearchModrinthModpacks(t *testing.T) {
 	var hits atomic.Int32
-	client, _ := newMockClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client := newMockClient(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v2/search" {
 			hits.Add(1)
 			fmt.Fprint(w, `{"hits":[{"project_id":"abc","slug":"rlcraft","title":"RLCraft","description":"Hardcore","icon_url":"https://cdn.modrinth.com/icon.png","downloads":12345}]}`)
@@ -272,5 +271,50 @@ func TestSearchModrinthModpacks(t *testing.T) {
 	_ = client.SearchModrinthModpacks(context.Background(), "", true)
 	if hits.Load() != 1 {
 		t.Fatalf("expected 1 HTTP call due to cache, got %d", hits.Load())
+	}
+}
+
+func TestPartialSearchRecovery(t *testing.T) {
+	var recovered atomic.Bool
+	client := newMockClient(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/storesearch/":
+			if r.URL.Query().Get("cc") == "US" {
+				if !recovered.Load() {
+					w.WriteHeader(503)
+				}
+				fmt.Fprint(w, `{"items":[{"id":2,"name":"second"}]}`)
+			} else {
+				fmt.Fprint(w, `{"items":[{"id":1,"name":"first"}]}`)
+			}
+		case "/search/results/":
+			fmt.Fprint(w, `{"results_html":""}`)
+		case "/api/1.0/games":
+			fmt.Fprint(w, "[]")
+		case "/v2/search":
+			if !recovered.Load() {
+				w.WriteHeader(429)
+			}
+			fmt.Fprint(w, `{"hits":[]}`)
+		default:
+			if !recovered.Load() {
+				w.WriteHeader(503)
+			}
+			fmt.Fprint(w, `{"data":[]}`)
+		}
+	})
+	ctx := context.Background()
+	for i, ok := range []bool{false, true} {
+		recovered.Store(ok)
+		items, err := client.SearchStore(ctx, "example")
+		if (err == nil) != ok || len(items) != 1+i {
+			t.Fatalf("recovered=%v items=%v err=%v", ok, items, err)
+		}
+		if _, complete := client.SearchBangumiGamesWithStatus(ctx, "example", "switch"); complete != ok {
+			t.Fatal("wrong Bangumi status")
+		}
+		if (client.SearchModrinthModpacks(ctx, "example", false) != nil) != ok {
+			t.Fatal("wrong Modrinth status")
+		}
 	}
 }

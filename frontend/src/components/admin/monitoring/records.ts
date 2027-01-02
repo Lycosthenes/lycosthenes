@@ -59,6 +59,8 @@ export function toRow(record: InFlight | RequestRecord | OutboundCall | HTTPExce
     listener: inbound?.listener ?? archived?.listener,
     client: inbound?.client ?? archived?.client,
     device: inbound?.device,
+    purpose: inbound?.purpose,
+    target_name: request?.target_name,
     client_tag: inbound?.client_tag,
     session_id: target?.session_id ?? archived?.session_id,
     game_id: target?.game_id ?? archived?.game_id,

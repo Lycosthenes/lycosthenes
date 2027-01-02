@@ -235,3 +235,65 @@ func TestMigrateTaskFinishIndexes(t *testing.T) {
 		}
 	}
 }
+
+func TestModerationRolesUpgradeOnce(t *testing.T) {
+	db := migrationDB(t, filepath.Join(t.TempDir(), "moderation.db"))
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DELETE FROM schema_migrations WHERE version>=13").Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"moderator_id", "assigned_until", "escalation"} {
+		if err := db.Exec("ALTER TABLE feedback_reports DROP COLUMN " + field).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Create(&[]model.Contributor{{UserID: "old", TrustLevel: 3, Reputation: 373}, {UserID: "member", TrustLevel: 2}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.Contributor{UserID: "new", TrustLevel: model.TrustModerator}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	var users []model.Contributor
+	if err := db.Order("user_id").Find(&users).Error; err != nil || len(users) != 3 || users[0].TrustLevel != 2 || users[1].TrustLevel != 3 || users[2].TrustLevel != 4 || users[2].Reputation != 373 {
+		t.Fatalf("roles %+v %v", users, err)
+	}
+	for _, field := range []string{"ModeratorID", "AssignedUntil", "Escalation"} {
+		if !db.Migrator().HasColumn(&model.FeedbackReport{}, field) {
+			t.Fatal("missing", field)
+		}
+	}
+}
+
+func TestRecordingGrowthUpgradeDoesNotRetagExistingSessions(t *testing.T) {
+	db := migrationDB(t, filepath.Join(t.TempDir(), "growth.db"))
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	sess := model.StreamSession{StreamDate: "2020-01-01", Title: "history"}
+	if err := db.Create(&sess).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Migrator().DropIndex(&sess, "LastRecordingGrowthAt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("ALTER TABLE stream_sessions DROP COLUMN last_recording_growth_at").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DELETE FROM schema_migrations WHERE version >= 14").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&sess, sess.ID).Error; err != nil || sess.LastRecordingGrowthAt != nil || !db.Migrator().HasIndex(&sess, "LastRecordingGrowthAt") {
+		t.Fatalf("unexpected growth after upgrade: %+v %v", sess, err)
+	}
+}

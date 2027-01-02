@@ -49,10 +49,11 @@ function setup() {
   const session = ref({ id: 1 } as StreamSession)
   const showToast = vi.fn()
   const refreshAllSessions = vi.fn(async () => {})
+  const reloadSegments = vi.fn(async () => true)
   const ai = scope.run(() => useWorkbenchAI({
-    session, video: ref(null), showToast, refreshAllSessions, reloadSegments: async () => {}, onDismiss: vi.fn(),
+    session, video: ref(null), showToast, refreshAllSessions, reloadSegments, onDismiss: vi.fn(),
   }))!
-  return { ai, scope, session, showToast, refreshAllSessions }
+  return { ai, scope, session, showToast, refreshAllSessions, reloadSegments }
 }
 
 afterEach(() => {
@@ -179,6 +180,17 @@ describe('工作台 AI 请求生命周期', () => {
     expect(dismiss).toHaveBeenCalledWith(1, 'b', 8)
     expect(adopt).toHaveBeenCalledWith(1, expect.objectContaining({ draft_job_id: 8 }))
     expect(ai.aiJob.value).toMatchObject({ id: 9, status: 'failed', draft_job_id: 8 })
+  })
+
+  it('部分采纳后刷新失败也能看见实际成功与失败数量', async () => {
+    const { ai, showToast, reloadSegments } = setup()
+    reloadSegments.mockResolvedValueOnce(false)
+    vi.spyOn(api, 'getSessionAIDrafts').mockResolvedValue(response(1, 'done'))
+    vi.spyOn(api, 'adoptSessionAIDrafts').mockResolvedValueOnce({
+      job: response(1, 'done').job!, adopted_count: 1, failed_draft_ids: ['b'], segments: [],
+    })
+    await ai.adoptAIDrafts(['a', 'b'])
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('已采纳 1 个片段，另有 1 条未提交，时间轴刷新失败'), 'warn')
   })
 
   it('离开工作台时清理定时器', async () => {

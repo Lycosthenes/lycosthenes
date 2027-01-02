@@ -43,3 +43,10 @@ export interface WorkbenchFeedbackForm {
   game_id?: number
   context_label: string
 }
+
+export interface TimelineSelectionOptions {
+  toggle?: boolean
+  scrollSprites?: boolean
+  scrollSidebar?: boolean
+  targetEnd?: boolean
+}
